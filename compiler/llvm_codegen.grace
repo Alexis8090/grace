@@ -1635,6 +1635,12 @@ fn infer_expr_kind(e: i64) -> i64 {
         if rk == LK_UI_APP && str.eq(mth, "window") {
             g_infer_owned = 0; return LK_UI_WINDOW
         }
+        if rk == LK_UI_COLOR {
+            g_infer_owned = 0; return LK_UI_COLOR
+        }
+        if rk == LK_UI_STYLE {
+            g_infer_owned = 0; return LK_UI_STYLE
+        }
         if (lk_is_str(rk) && (str.eq(mth, "parse_f64") || str.eq(mth, "parse_f64_or"))) ||
             ((rk == LK_TOML || rk == LK_YAML) && (str.eq(mth, "get_f64") || str.eq(mth, "get_path_f64"))) ||
             (rk == LK_UINODE && str.eq(mth, "prop_f64")) ||
@@ -3395,6 +3401,9 @@ fn emit_ui_node_into(parent: str, vn: i64) {
                     ir_s("  call void @grace_ui_set_prop_bool(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", i64 "); ir_s(val); ir_ln(")")
                 } else if ak == LK_FLOAT {
                     ir_s("  call void @grace_ui_set_prop_f64(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", i64 "); ir_s(val); ir_ln(")")
+                } else if ak == LK_UI_STYLE {
+                    let sp = to_ptr(val)
+                    ir_s("  call void @grace_ui_set_style(ptr "); ir_s(el); ir_s(", ptr "); ir_s(sp); ir_ln(")")
                 } else if ak == LK_FN {
                     var arity: i64 = 0
                     if g_n_kind[av] == NK_CLOSURE { arity = ast_clen(av) }
@@ -5541,8 +5550,21 @@ fn emit_expr(e: i64) -> str {
                     var av = StrVec.with_capacity(nargs)
                     var i: i64 = 0
                     while i < nargs {
-                        av.push(emit_expr(g_n_i0[ast_child(e, i)]))
-                        if g_terminated != 0 { return "0" }
+                        let ax: i64 = g_n_i0[ast_child(e, i)]
+                        let need_f64 = (str.eq(static_rt_name, "Color") && str.eq(mth, "rgba") && i == 3) ||
+                            (str.eq(static_rt_name, "Signal") && str.eq(mth, "from_f64") && i == 0)
+                        if need_f64 && infer_expr_kind(ax) != LK_FLOAT {
+                            let iv = emit_expr(ax)
+                            if g_terminated != 0 { return "0" }
+                            let ft = next_tmp()
+                            ir_s("  "); ir_s(ft); ir_s(" = sitofp i64 "); ir_s(iv); ir_ln(" to double")
+                            let bt = next_tmp()
+                            ir_s("  "); ir_s(bt); ir_s(" = bitcast double "); ir_s(ft); ir_ln(" to i64")
+                            av.push(bt)
+                        } else {
+                            av.push(emit_expr(ax))
+                            if g_terminated != 0 { return "0" }
+                        }
                         i += 1
                     }
                     let st_res = cg_emit_static_stdlib(static_rt_name, mth, av)
@@ -5610,13 +5632,58 @@ fn emit_expr(e: i64) -> str {
         var av = StrVec.with_capacity(nargs)
         var i: i64 = 0
         while i < nargs {
+            let ax: i64 = g_n_i0[ast_child(e, i)]
             let saved_hint = g_closure_hint_p0
             if is_http_route && i == nargs - 1 { g_closure_hint_p0 = LK_HTTP_REQ }
             else if rk == LK_UI_WINDOW && str.eq(mth, "on_key") && i == 0 { g_closure_hint_p0 = LK_UI_EVENT }
             else if rk == LK_UI_STR_SIGNAL && str.eq(mth, "on_change") && i == 0 { g_closure_hint_p0 = LK_STR }
-            av.push(emit_expr(g_n_i0[ast_child(e, i)]))
-            g_closure_hint_p0 = saved_hint
-            if g_terminated != 0 { return "0" }
+            let want_f64 = (rk == LK_UI_COLOR && str.eq(mth, "alpha") && i == 0) ||
+                (rk == LK_UI_STYLE && (
+                    (i == 0 && (str.eq(mth, "w") || str.eq(mth, "h") || str.eq(mth, "size") || str.eq(mth, "w_pct") ||
+                        str.eq(mth, "h_pct") || str.eq(mth, "min_w") || str.eq(mth, "max_w") || str.eq(mth, "min_h") ||
+                        str.eq(mth, "max_h") || str.eq(mth, "p") || str.eq(mth, "px") || str.eq(mth, "py") ||
+                        str.eq(mth, "pt") || str.eq(mth, "pr") || str.eq(mth, "pb") || str.eq(mth, "pl") ||
+                        str.eq(mth, "m") || str.eq(mth, "mx") || str.eq(mth, "my") || str.eq(mth, "mt") ||
+                        str.eq(mth, "mr") || str.eq(mth, "mb") || str.eq(mth, "ml") || str.eq(mth, "gap") ||
+                        str.eq(mth, "gap_xy") || str.eq(mth, "flex") || str.eq(mth, "grow") || str.eq(mth, "shrink") ||
+                        str.eq(mth, "top") || str.eq(mth, "right") || str.eq(mth, "bottom") || str.eq(mth, "left") ||
+                        str.eq(mth, "inset") || str.eq(mth, "bg_gradient") || str.eq(mth, "radius") ||
+                        str.eq(mth, "border") || str.eq(mth, "border_t") || str.eq(mth, "border_r") ||
+                        str.eq(mth, "border_b") || str.eq(mth, "border_l") || str.eq(mth, "shadow") ||
+                        str.eq(mth, "font_size") || str.eq(mth, "opacity") || str.eq(mth, "scale") ||
+                        str.eq(mth, "translate") || str.eq(mth, "rotate") || str.eq(mth, "transition") ||
+                        str.eq(mth, "spring"))) ||
+                    (i == 1 && (str.eq(mth, "size") || str.eq(mth, "gap_xy") || str.eq(mth, "shadow") ||
+                        str.eq(mth, "translate") || str.eq(mth, "spring"))) ||
+                    (i == 2 && str.eq(mth, "shadow"))
+                )) ||
+                (rk == LK_UI_CANVAS && (
+                    ((str.eq(mth, "fill_rect") || str.eq(mth, "stroke_rect") || str.eq(mth, "fill_rounded_rect") ||
+                      str.eq(mth, "stroke_rounded_rect") || str.eq(mth, "line") || str.eq(mth, "fill_gradient_rect")) && i < 4) ||
+                    ((str.eq(mth, "stroke_rect") || str.eq(mth, "fill_rounded_rect") || str.eq(mth, "stroke_rounded_rect") ||
+                      str.eq(mth, "line") || str.eq(mth, "fill_gradient_rect")) && i == 4) ||
+                    (str.eq(mth, "stroke_rounded_rect") && i == 5) ||
+                    (str.eq(mth, "fill_gradient_rect") && i == 7) ||
+                    ((str.eq(mth, "fill_circle") || str.eq(mth, "stroke_circle")) && i < 3) ||
+                    (str.eq(mth, "stroke_circle") && i == 3) ||
+                    (str.eq(mth, "fill_text") && (i == 0 || i == 1 || i == 3)) ||
+                    ((str.eq(mth, "move_to") || str.eq(mth, "line_to") || str.eq(mth, "translate") || str.eq(mth, "scale")) && i < 2) ||
+                    ((str.eq(mth, "stroke_path") || str.eq(mth, "rotate")) && i == 0)
+                ))
+            if want_f64 && infer_expr_kind(ax) != LK_FLOAT {
+                let iv = emit_expr(ax)
+                g_closure_hint_p0 = saved_hint
+                if g_terminated != 0 { return "0" }
+                let ft = next_tmp()
+                ir_s("  "); ir_s(ft); ir_s(" = sitofp i64 "); ir_s(iv); ir_ln(" to double")
+                let bt = next_tmp()
+                ir_s("  "); ir_s(bt); ir_s(" = bitcast double "); ir_s(ft); ir_ln(" to i64")
+                av.push(bt)
+            } else {
+                av.push(emit_expr(ax))
+                g_closure_hint_p0 = saved_hint
+                if g_terminated != 0 { return "0" }
+            }
             i += 1
         }
         let inst_res = cg_emit_instance_stdlib(rk, rv, mth, av)

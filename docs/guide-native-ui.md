@@ -9,7 +9,7 @@ Grace includes a **100% native, zero-JS-VM, zero-external-toolchain desktop UI f
 ## Quick Start
 
 ```grace
-use std.ui.{App, Signal, StrSignal}
+use std.ui.{App, Signal, StrSignal, Color, Style}
 use std.web.{UiNode}
 
 fn main() -> i64 {
@@ -19,21 +19,25 @@ fn main() -> i64 {
     let app = App.new("Counter")
     let win = app.window("Grace Counter", 640, 420)
 
+    let root = Style.new().fill().p(32).center().bg(Color.hex(0x09090b)).color(Color.hex(0xf4f4f5))
+    let btn  = Style.new().px(16).py(8).radius(10).bg(Color.hex(0x27272a)).hover(Style.new().bg(Color.hex(0x3f3f46)))
+    let pri  = btn.bg(Color.hex(0x4f46e5)).color(Color.white()).hover(Style.new().bg(Color.hex(0x6366f1)))
+
     win.render(|| {
         let c = count.get()
         let nm = name.get()
         ui {
-            VStack(class: "w-full h-full p-8 gap-5 bg-zinc-950 text-zinc-100 justify-center items-center") {
-                Text(class: "text-3xl font-bold") { "Hello, $nm! ($c)" }
+            VStack(gap: 20, style: root) {
+                Text(style: Style.new().font_size(30).bold()) { "Hello, $nm! ($c)" }
                 Input(
                     value: nm,
                     placeholder: "Your name...",
-                    class: "w-64 rounded-lg bg-zinc-900 border border-zinc-700",
+                    style: Style.new().w(260).radius(10).bg(Color.hex(0x18181b)).border(1, Color.hex(0x3f3f46)),
                     on_change: |v| { name.set(v) }
                 )
-                HStack(class: "gap-3") {
-                    Button(class: "px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700", on_click: || { let _ = count.add(-1) }) { "-" }
-                    Button(class: "px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white", on_click: || { let _ = count.add(1) }) { "+" }
+                HStack(gap: 12) {
+                    Button(style: btn, on_click: || { let _ = count.add(-1) }) { "-" }
+                    Button(style: pri, on_click: || { let _ = count.add(1) }) { "+" }
                 }
             }
         }
@@ -52,9 +56,15 @@ grace build examples/native_ui_studio.grace --release -o grace-studio
 
 ## Core Architecture
 
-1. **Compile-Time `ui { ... }` DSL + Tailwind Utility Classes:**
+1. **Compile-Time `ui { ... }` DSL + Order-Independent `Style` & `Color`:**
    - Supports semantic elements (`VStack`, `HStack`, `ZStack`, `Grid`, `Box`, `Card`, `ScrollView`, `Spacer`, `Divider`, `Badge`, `Text`, `Button`, `Input`, `PasswordInput`, `TextArea`, `Switch`, `Checkbox`, `Slider`, `Progress`, `Image`, `Canvas`, `WebView`).
-   - Full Tailwind CSS utility parser: Flexbox (`flex-row`, `flex-col`, `flex-1`, `flex-wrap`, `justify-*`, `items-*`, `self-*`, `gap-*`), CSS Grid (`grid-cols-1..12`), spacing (`p-*`, `px-*`, `py-*`, `m-*`), sizing (`w-*`, `h-*`, `w-full`, `w-1/2`, `w-[320px]`), full Tailwind v3/v4 color palettes (`50..950` + `/opacity` + `[#hex]`), linear gradients (`bg-gradient-to-br from-... to-...`), borders, rounded corners, shadows, transforms, transitions (`duration-*`, `spring`), and composable state variants (`dark:`, `light:`, `hover:`, `active:`, `focus:`).
+   - **First-class immutable `Style` values** (`style: Style.new().p(16).bg(Color.hex(0x18181b)).radius(12)`):
+     - **Zero runtime string parsing** — every dimension, color, border, shadow, gradient, transform, and transition is a typed value, so arbitrary dynamic runtime values (`w(user_width)`, `bg(Color.parse(user_hex))`) work identically to static constants.
+     - **Order-independent box model** — `p()`/`px()`/`py()` is always inner padding, `m()` is always outer margin, and `bg`/`radius`/`border`/`shadow` always composite in the proper visual order regardless of method call order.
+     - **No receiver-scope traps** — `.flex(1)`, `.align_self("center")`, `.absolute().top(12).right(16)`, and `.z_index(20)` live directly on `Style`.
+     - **Built-in state & theme overrides** — `.hover(st)`, `.active(st)`, `.focus(st)`, `.dark(st)`, `.light(st)` (including nested `.dark(Style.new()...hover(...))`) and `.merge(other)` for composable design systems.
+     - **Container `gap` ergonomics** — pass `gap:` / `gap_x:` / `gap_y:` directly on `VStack`, `HStack`, `Grid`, and `ScrollView` (plus `cols:` on `Grid`).
+   - **Zero-allocation packed `Color`:** `Color.hex(0x6366f1)`, `Color.hexa(0x6366f1cc)`, `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, `Color.parse(str)`, `Color.white()`, `Color.black()`, `Color.transparent()`, and `c.alpha(0.5)` — shared cleanly by both `Style` and `UiCanvas`.
    - Inline capturing closures directly in attributes (`on_click: || { ... }`, `on_change: |v| { ... }`, `on_toggle: |b| { ... }`, `on_slide: |v| { ... }`, `on_draw: |ctx| { ... }`, `on_message: |m| { ... }`).
 
 2. **Fine-Grained Reactivity & Keyed Reconciliation:**

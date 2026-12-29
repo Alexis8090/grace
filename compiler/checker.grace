@@ -259,7 +259,8 @@ fn chk_is_module_owned_rt_type(name: str) -> bool {
         str.eq(name, "BinaryHeap") || str.eq(name, "BitSet") || str.eq(name, "Html") ||
         str.eq(name, "UiNode") || str.eq(name, "App") || str.eq(name, "Window") ||
         str.eq(name, "Signal") || str.eq(name, "StrSignal") || str.eq(name, "UiCanvas") ||
-        str.eq(name, "UiEvent") || str.eq(name, "HttpServer") || str.eq(name, "Request") ||
+        str.eq(name, "UiEvent") || str.eq(name, "Color") || str.eq(name, "Style") ||
+        str.eq(name, "HttpServer") || str.eq(name, "Request") ||
         str.eq(name, "Response") || str.eq(name, "HttpResp") || str.eq(name, "JsonDoc") ||
         str.eq(name, "JsonBuilder") || str.eq(name, "TomlDoc") || str.eq(name, "TomlBuilder") ||
         str.eq(name, "YamlDoc") || str.eq(name, "YamlBuilder") || str.eq(name, "Regex") || str.eq(name, "Cli") ||
@@ -381,6 +382,16 @@ fn chk_infer_expr_tname(e: i64) -> str {
         if idx >= 0 { return g_loc_tname.get(idx) }
         return ""
     }
+    if k == NK_IF {
+        let tb: i64 = g_n_i1[e]
+        if tb >= 0 && g_n_i0[tb] >= 0 { return chk_infer_expr_tname(g_n_i0[tb]) }
+        return ""
+    }
+    if k == NK_BLOCK {
+        let t: i64 = g_n_i0[e]
+        if t >= 0 { return chk_infer_expr_tname(t) }
+        return ""
+    }
     if k == NK_UNARY && (g_n_i0[e] == UOP_MUT || g_n_i0[e] == UOP_TAKE) {
         return chk_infer_expr_tname(g_n_i1[e])
     }
@@ -409,7 +420,11 @@ fn chk_infer_expr_tname(e: i64) -> str {
         if r >= 0 && g_n_kind[r] == NK_PATH {
             let rn = g_n_s0.get(r)
             if chk_is_simd_type_name(rn) { return rn }
-            if str.eq(rn, "App") || str.eq(rn, "Signal") || str.eq(rn, "StrSignal") { return rn }
+            if str.eq(rn, "App") || str.eq(rn, "Signal") || str.eq(rn, "StrSignal") ||
+                str.eq(rn, "Color") || str.eq(rn, "Style")
+            {
+                return rn
+            }
             if loc_find(rn) < 0 {
                 let tmod = mod_resolve_alias(g_cur_mod, rn)
                 if tmod >= 0 {
@@ -420,7 +435,9 @@ fn chk_infer_expr_tname(e: i64) -> str {
                 }
             }
         }
-        if str.eq(mth, "window") && str.eq(chk_infer_expr_tname(r), "App") { return "Window" }
+        let rt_rec = chk_infer_expr_tname(r)
+        if str.eq(mth, "window") && str.eq(rt_rec, "App") { return "Window" }
+        if str.eq(rt_rec, "Style") || str.eq(rt_rec, "Color") { return rt_rec }
         return ""
     }
     ""
@@ -2179,7 +2196,8 @@ fn check_expr(e: i64, discarded: bool) {
         if !is_mod_call {
             let r_tn = chk_infer_expr_tname(recv)
             if str.eq(r_tn, "Signal") || str.eq(r_tn, "StrSignal") || str.eq(r_tn, "App") ||
-                str.eq(r_tn, "Window") || str.eq(r_tn, "UiCanvas") || str.eq(r_tn, "UiEvent")
+                str.eq(r_tn, "Window") || str.eq(r_tn, "UiCanvas") || str.eq(r_tn, "UiEvent") ||
+                str.eq(r_tn, "Color") || str.eq(r_tn, "Style")
             {
                 is_ui_handle = true
             }

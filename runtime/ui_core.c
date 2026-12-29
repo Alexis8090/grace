@@ -3,7 +3,8 @@
  *
  * Platform-agnostic core powering Linux (GDK 4 / GTK 4 + GSK + WebKitGTK 6.0),
  * macOS (AppKit + QuartzCore + CoreText + WKWebView), and deterministic Headless mode:
- *   - Full Tailwind CSS utility class + typed prop style resolver (with dark/hover/active/focus variants)
+ *   - Order-independent, zero-parsing `Style` & packed `Color` builder engine
+ *     (with built-in hover/active/focus/dark/light overrides and per-frame sweep)
  *   - Multi-pass Flexbox + CSS Grid + ZStack + Absolute layout engine with intrinsic text measurement
  *   - Fine-grained reactive Signal & StrSignal dependency graph with batched dirty commits
  *   - Keyed / ID-based retained element reconciler (preserves native widgets, focus, scroll, animations)
@@ -102,7 +103,7 @@ static int nui_has_fn_prop(GraceUiNode *node, const char *key) {
     return 0;
 }
 
-/* ---------- Color & Tailwind Palette Engine ---------- */
+/* ---------- Packed Color Engine (`Color`) ---------- */
 
 typedef struct NuiColor {
     float r, g, b, a;
@@ -124,6 +125,31 @@ static inline NuiColor nui_hex_u32(uint32_t rgb, float a) {
     return c;
 }
 
+/* Packed Color in int64_t: bit 32 = set flag, bits 24..31 = R, 16..23 = G, 8..15 = B, 0..7 = A */
+static inline int64_t nui_color_pack_u8(int r, int g, int b, int a) {
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    if (a < 0) a = 0; else if (a > 255) a = 255;
+    uint64_t v = ((uint64_t)1 << 32) | ((uint64_t)r << 24) | ((uint64_t)g << 16) | ((uint64_t)b << 8) | (uint64_t)a;
+    return (int64_t)v;
+}
+
+static inline NuiColor nui_color_unpack(int64_t packed) {
+    uint64_t v = (uint64_t)packed;
+    if ((v & ((uint64_t)1 << 32)) == 0) {
+        NuiColor empty = { 0.0f, 0.0f, 0.0f, 0.0f, 0 };
+        return empty;
+    }
+    NuiColor c;
+    c.r = (float)((v >> 24) & 0xFF) / 255.0f;
+    c.g = (float)((v >> 16) & 0xFF) / 255.0f;
+    c.b = (float)((v >> 8)  & 0xFF) / 255.0f;
+    c.a = (float)(v & 0xFF) / 255.0f;
+    c.set = 1;
+    return c;
+}
+
 static int nui_hex_nibble(char ch) {
     if (ch >= '0' && ch <= '9') return ch - '0';
     if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
@@ -131,104 +157,33 @@ static int nui_hex_nibble(char ch) {
     return -1;
 }
 
-typedef struct NuiTwPalette {
-    const char *name;
-    uint32_t shades[11]; /* 50,100,200,300,400,500,600,700,800,900,950 */
-} NuiTwPalette;
+static int64_t nui_color_parse_str(const char *raw) {
+    if (!raw) return 0;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') raw++;
+    if (!raw[0]) return 0;
 
-static const NuiTwPalette g_nui_tw_palettes[] = {
-    { "slate",   { 0xf8fafc, 0xf1f5f9, 0xe2e8f0, 0xcbd5e1, 0x94a3b8, 0x64748b, 0x475569, 0x334155, 0x1e293b, 0x0f172a, 0x020617 } },
-    { "gray",    { 0xf9fafb, 0xf3f4f6, 0xe5e7eb, 0xd1d5db, 0x9ca3af, 0x6b7280, 0x4b5563, 0x374151, 0x1f2937, 0x111827, 0x030712 } },
-    { "zinc",    { 0xfafafa, 0xf4f4f5, 0xe4e4e7, 0xd4d4d8, 0xa1a1aa, 0x71717a, 0x52525b, 0x3f3f46, 0x27272a, 0x18181b, 0x09090b } },
-    { "neutral", { 0xfafafa, 0xf5f5f5, 0xe5e5e5, 0xd4d4d4, 0xa3a3a3, 0x737373, 0x525252, 0x404040, 0x262626, 0x171717, 0x0a0a0a } },
-    { "stone",   { 0xfafaf9, 0xf5f5f4, 0xe7e5e4, 0xd6d3d1, 0xa8a29e, 0x78716c, 0x57534e, 0x44403c, 0x292524, 0x1c1917, 0x0c0a09 } },
-    { "red",     { 0xfef2f2, 0xfee2e2, 0xfecaca, 0xfca5a5, 0xf87171, 0xef4444, 0xdc2626, 0xb91c1c, 0x991b1b, 0x7f1d1d, 0x450a0a } },
-    { "orange",  { 0xfff7ed, 0xffedd5, 0xfed7aa, 0xfdba74, 0xfb923c, 0xf97316, 0xea580c, 0xc2410c, 0x9a3412, 0x7c2d12, 0x431407 } },
-    { "amber",   { 0xfffbeb, 0xfef3c7, 0xfde68a, 0xfcd34d, 0xfbbf24, 0xf59e0b, 0xd97706, 0xb45309, 0x92400e, 0x78350f, 0x451a03 } },
-    { "yellow",  { 0xfefce8, 0xfef9c3, 0xfef08a, 0xfde047, 0xfacc15, 0xeab308, 0xca8a04, 0xa16207, 0x854d0e, 0x713f12, 0x422006 } },
-    { "lime",    { 0xf7fee7, 0xecfccb, 0xd9f99d, 0xbef264, 0xa3e635, 0x84cc16, 0x65a30d, 0x4d7c0f, 0x3f6212, 0x365314, 0x1a2e05 } },
-    { "green",   { 0xf0fdf4, 0xdcfce7, 0xbbf7d0, 0x86efac, 0x4ade80, 0x22c55e, 0x16a34a, 0x15803d, 0x166534, 0x14532d, 0x052e16 } },
-    { "emerald", { 0xecfdf5, 0xd1fae5, 0xa7f3d0, 0x6ee7b7, 0x34d399, 0x10b981, 0x059669, 0x047857, 0x065f46, 0x064e3b, 0x022c22 } },
-    { "teal",    { 0xf0fdfa, 0xccfbf1, 0x99f6e4, 0x5eead4, 0x2dd4bf, 0x14b8a6, 0x0d9488, 0x0f766e, 0x115e59, 0x134e4a, 0x042f2e } },
-    { "cyan",    { 0xecfeff, 0xcffafe, 0xa5f3fc, 0x67e8f9, 0x22d3ee, 0x06b6d4, 0x0891b2, 0x0e7490, 0x155e75, 0x164e63, 0x083344 } },
-    { "sky",     { 0xf0f9ff, 0xe0f2fe, 0xbae6fd, 0x7dd3fc, 0x38bdf8, 0x0ea5e9, 0x0284c7, 0x0369a1, 0x075985, 0x0c4a6e, 0x082f49 } },
-    { "blue",    { 0xeff6ff, 0xdbeafe, 0xbfdbfe, 0x93c5fd, 0x60a5fa, 0x3b82f6, 0x2563eb, 0x1d4ed8, 0x1e40af, 0x1e3a8a, 0x172554 } },
-    { "indigo",  { 0xeef2ff, 0xe0e7ff, 0xc7d2fe, 0xa5b4fc, 0x818cf8, 0x6366f1, 0x4f46e5, 0x4338ca, 0x3730a3, 0x312e81, 0x1e1b4b } },
-    { "violet",  { 0xf5f3ff, 0xede9fe, 0xddd6fe, 0xc4b5fd, 0xa78bfa, 0x8b5cf6, 0x7c3aed, 0x6d28d9, 0x5b21b6, 0x4c1d95, 0x2e1065 } },
-    { "purple",  { 0xfaf5ff, 0xf3e8ff, 0xe9d5ff, 0xd8b4fe, 0xc084fc, 0xa855f7, 0x9333ea, 0x7e22ce, 0x6b21a8, 0x581c87, 0x3b0764 } },
-    { "fuchsia", { 0xfdf4ff, 0xfae8ff, 0xf5d0fe, 0xf0abfc, 0xe879f9, 0xd946ef, 0xc026d3, 0xa21caf, 0x86198f, 0x701a75, 0x4a044e } },
-    { "pink",    { 0xfdf2f8, 0xfce7f3, 0xfbcfe8, 0xf9a8d4, 0xf472b6, 0xec4899, 0xdb2777, 0xbe185d, 0x9d174d, 0x831843, 0x500724 } },
-    { "rose",    { 0xfff1f2, 0xffe4e6, 0xfecdd3, 0xfda4af, 0xfb7185, 0xf43f5e, 0xe11d48, 0xbe123c, 0x9f1239, 0x881337, 0x4c0519 } },
-};
-
-static int nui_tw_shade_idx(int shade) {
-    switch (shade) {
-        case 50:  return 0;
-        case 100: return 1;
-        case 200: return 2;
-        case 300: return 3;
-        case 400: return 4;
-        case 500: return 5;
-        case 600: return 6;
-        case 700: return 7;
-        case 800: return 8;
-        case 900: return 9;
-        case 950: return 10;
-        default:  return -1;
-    }
-}
-
-static int nui_parse_color_token(const char *raw, NuiColor *out) {
-    if (!raw || !raw[0]) return 0;
     char buf[96];
     size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' || raw[len - 1] == '\n' || raw[len - 1] == '\r')) {
+        len--;
+    }
+    if (len == 0) return 0;
     if (len >= sizeof(buf)) len = sizeof(buf) - 1;
     memcpy(buf, raw, len);
     buf[len] = '\0';
 
-    /* Strip optional opacity suffix `/80` or `/0.5` */
-    float alpha_mul = 1.0f;
-    char *slash = strchr(buf, '/');
-    if (slash) {
-        *slash = '\0';
-        const char *as = slash + 1;
-        double av = strtod(as, NULL);
-        if (strchr(as, '.')) alpha_mul = (float)nui_clampd(av, 0.0, 1.0);
-        else alpha_mul = (float)nui_clampd(av / 100.0, 0.0, 1.0);
-    }
+    if (strcmp(buf, "transparent") == 0) return nui_color_pack_u8(0, 0, 0, 0);
+    if (strcmp(buf, "white") == 0) return nui_color_pack_u8(255, 255, 255, 255);
+    if (strcmp(buf, "black") == 0) return nui_color_pack_u8(0, 0, 0, 255);
 
-    /* Strip arbitrary bracket syntax `[#18181b]` */
-    char *s = buf;
-    size_t slen = strlen(s);
-    if (slen >= 2 && s[0] == '[' && s[slen - 1] == ']') {
-        s[slen - 1] = '\0';
-        s++;
-        slen -= 2;
-    }
-
-    if (strcmp(s, "transparent") == 0) {
-        *out = nui_rgba_f(0, 0, 0, 0);
-        return 1;
-    }
-    if (strcmp(s, "white") == 0) {
-        *out = nui_rgba_f(1, 1, 1, alpha_mul);
-        return 1;
-    }
-    if (strcmp(s, "black") == 0) {
-        *out = nui_rgba_f(0, 0, 0, alpha_mul);
-        return 1;
-    }
-
-    /* Hex colors: #rgb, #rgba, #rrggbb, #rrggbbaa */
-    if (s[0] == '#') {
-        const char *h = s + 1;
+    if (buf[0] == '#') {
+        const char *h = buf + 1;
         size_t hl = strlen(h);
         if (hl == 3 || hl == 4) {
             int r = nui_hex_nibble(h[0]), g = nui_hex_nibble(h[1]), b = nui_hex_nibble(h[2]);
             int a = (hl == 4) ? nui_hex_nibble(h[3]) : 15;
             if (r >= 0 && g >= 0 && b >= 0 && a >= 0) {
-                *out = nui_rgba_f((r * 17) / 255.0f, (g * 17) / 255.0f, (b * 17) / 255.0f, ((a * 17) / 255.0f) * alpha_mul);
-                return 1;
+                return nui_color_pack_u8(r * 17, g * 17, b * 17, a * 17);
             }
         } else if (hl == 6 || hl == 8) {
             int r0 = nui_hex_nibble(h[0]), r1 = nui_hex_nibble(h[1]);
@@ -237,60 +192,20 @@ static int nui_parse_color_token(const char *raw, NuiColor *out) {
             int a0 = (hl == 8) ? nui_hex_nibble(h[6]) : 15;
             int a1 = (hl == 8) ? nui_hex_nibble(h[7]) : 15;
             if (r0 >= 0 && r1 >= 0 && g0 >= 0 && g1 >= 0 && b0 >= 0 && b1 >= 0 && a0 >= 0 && a1 >= 0) {
-                *out = nui_rgba_f(
-                    ((r0 << 4) | r1) / 255.0f,
-                    ((g0 << 4) | g1) / 255.0f,
-                    ((b0 << 4) | b1) / 255.0f,
-                    (((a0 << 4) | a1) / 255.0f) * alpha_mul
-                );
-                return 1;
+                return nui_color_pack_u8((r0 << 4) | r1, (g0 << 4) | g1, (b0 << 4) | b1, (a0 << 4) | a1);
             }
         }
         return 0;
     }
 
-    /* rgb(r,g,b) / rgba(r,g,b,a) */
-    if (nui_starts_with(s, "rgb(") || nui_starts_with(s, "rgba(")) {
-        const char *p = strchr(s, '(');
+    if (nui_starts_with(buf, "rgb(") || nui_starts_with(buf, "rgba(")) {
+        const char *p = strchr(buf, '(');
         if (p) {
-            double r = 0, g = 0, b = 0, a = 1.0;
+            double r = 0.0, g = 0.0, b = 0.0, a = 1.0;
             int cnt = sscanf(p + 1, " %lf , %lf , %lf , %lf", &r, &g, &b, &a);
             if (cnt >= 3) {
-                *out = nui_rgba_f(
-                    (float)nui_clampd(r / 255.0, 0.0, 1.0),
-                    (float)nui_clampd(g / 255.0, 0.0, 1.0),
-                    (float)nui_clampd(b / 255.0, 0.0, 1.0),
-                    (float)nui_clampd(a * alpha_mul, 0.0, 1.0)
-                );
-                return 1;
-            }
-        }
-        return 0;
-    }
-
-    /* Tailwind palette: `indigo-600`, `zinc-900`, etc. */
-    char *dash = strchr(s, '-');
-    if (dash) {
-        size_t nlen = (size_t)(dash - s);
-        int shade = atoi(dash + 1);
-        int idx = nui_tw_shade_idx(shade);
-        if (idx >= 0) {
-            size_t npal = sizeof(g_nui_tw_palettes) / sizeof(g_nui_tw_palettes[0]);
-            for (size_t i = 0; i < npal; i++) {
-                if (strlen(g_nui_tw_palettes[i].name) == nlen &&
-                    strncmp(g_nui_tw_palettes[i].name, s, nlen) == 0) {
-                    *out = nui_hex_u32(g_nui_tw_palettes[i].shades[idx], alpha_mul);
-                    return 1;
-                }
-            }
-        }
-    } else {
-        /* Bare palette name defaults to shade 500 */
-        size_t npal = sizeof(g_nui_tw_palettes) / sizeof(g_nui_tw_palettes[0]);
-        for (size_t i = 0; i < npal; i++) {
-            if (strcmp(g_nui_tw_palettes[i].name, s) == 0) {
-                *out = nui_hex_u32(g_nui_tw_palettes[i].shades[5], alpha_mul);
-                return 1;
+                int ai = (int)llround(nui_clampd(a, 0.0, 1.0) * 255.0);
+                return nui_color_pack_u8((int)llround(r), (int)llround(g), (int)llround(b), ai);
             }
         }
     }
@@ -418,6 +333,224 @@ typedef struct NuiStyle {
     double spring_stiffness;
     double spring_damping;
 } NuiStyle;
+
+/* ---------- Immutable Order-Independent Style Builder (`Style`) ---------- */
+
+enum {
+    NUI_SB_HIDDEN        = 0,
+    NUI_SB_DIR           = 1,
+    NUI_SB_WRAP          = 2,
+    NUI_SB_JUSTIFY       = 3,
+    NUI_SB_ALIGN_ITEMS   = 4,
+    NUI_SB_ALIGN_SELF    = 5,
+    NUI_SB_POSITION      = 6,
+    NUI_SB_TOP           = 7,
+    NUI_SB_RIGHT         = 8,
+    NUI_SB_BOTTOM        = 9,
+    NUI_SB_LEFT          = 10,
+    NUI_SB_Z_INDEX       = 11,
+    NUI_SB_OVERFLOW      = 12,
+    NUI_SB_CURSOR_PTR    = 13,
+    NUI_SB_POINTER_NONE  = 14,
+    NUI_SB_FLEX_GROW     = 15,
+    NUI_SB_FLEX_SHRINK   = 16,
+    NUI_SB_FLEX_BASIS    = 17,
+    NUI_SB_W             = 18,
+    NUI_SB_H             = 19,
+    NUI_SB_MIN_W         = 20,
+    NUI_SB_MAX_W         = 21,
+    NUI_SB_MIN_H         = 22,
+    NUI_SB_MAX_H         = 23,
+    NUI_SB_PT            = 24,
+    NUI_SB_PR            = 25,
+    NUI_SB_PB            = 26,
+    NUI_SB_PL            = 27,
+    NUI_SB_MT            = 28,
+    NUI_SB_MR            = 29,
+    NUI_SB_MB            = 30,
+    NUI_SB_ML            = 31,
+    NUI_SB_GAP_X         = 32,
+    NUI_SB_GAP_Y         = 33,
+    NUI_SB_BG            = 34,
+    NUI_SB_GRAD          = 35,
+    NUI_SB_COLOR         = 36,
+    NUI_SB_RADIUS        = 37,
+    NUI_SB_BORDER_T      = 38,
+    NUI_SB_BORDER_R      = 39,
+    NUI_SB_BORDER_B      = 40,
+    NUI_SB_BORDER_L      = 41,
+    NUI_SB_BORDER_COLOR  = 42,
+    NUI_SB_SHADOW        = 43,
+    NUI_SB_FONT_SIZE     = 44,
+    NUI_SB_FONT_WEIGHT   = 45,
+    NUI_SB_FONT_MONO     = 46,
+    NUI_SB_TEXT_ALIGN    = 47,
+    NUI_SB_TRUNCATE      = 48,
+    NUI_SB_OPACITY       = 49,
+    NUI_SB_SCALE         = 50,
+    NUI_SB_TRANSLATE     = 51,
+    NUI_SB_ROTATE        = 52,
+    NUI_SB_TRANSITION    = 53,
+    NUI_SB_SPRING        = 54
+};
+
+#define NUI_SM(b) ((uint64_t)1ULL << (b))
+
+enum {
+    NUI_ST_HOVER        = 0,
+    NUI_ST_ACTIVE       = 1,
+    NUI_ST_FOCUS        = 2,
+    NUI_ST_DARK         = 3,
+    NUI_ST_LIGHT        = 4,
+    NUI_ST_DARK_HOVER   = 5,
+    NUI_ST_DARK_ACTIVE  = 6,
+    NUI_ST_DARK_FOCUS   = 7,
+    NUI_ST_LIGHT_HOVER  = 8,
+    NUI_ST_LIGHT_ACTIVE = 9,
+    NUI_ST_LIGHT_FOCUS  = 10,
+    NUI_ST_COUNT        = 11
+};
+
+typedef struct NuiStyleBase {
+    uint64_t mask;
+    uint8_t hidden;
+    uint8_t dir;
+    uint8_t wrap;
+    uint8_t justify;
+    uint8_t align_items;
+    uint8_t align_self;
+    uint8_t position;
+    uint8_t overflow_mode;
+    uint8_t cursor_pointer;
+    uint8_t pointer_none;
+    uint8_t radius_full;
+    uint8_t shadow_mode; /* 0=none, 1=sm, 2=md, 3=lg, 4=custom */
+    uint8_t font_mono;
+    uint8_t text_align;
+    uint8_t truncate;
+    uint8_t use_spring;
+    int32_t z_index;
+    int32_t font_weight;
+
+    uint8_t flex_basis_kind;
+    uint8_t w_kind, h_kind, min_w_kind, max_w_kind, min_h_kind, max_h_kind;
+    float flex_grow, flex_shrink, flex_basis_val;
+    float w_val, h_val, min_w_val, max_w_val, min_h_val, max_h_val;
+    float top, right, bottom, left;
+    float pad[4];
+    float margin[4];
+    float gap_x, gap_y;
+    float grad_angle;
+    float border_w[4];
+    float radius;
+    float shadow_x, shadow_y, shadow_blur;
+    float font_size;
+    float opacity;
+    float scale;
+    float translate_x, translate_y;
+    float rotate_deg;
+    float transition_ms;
+    float spring_stiffness, spring_damping;
+
+    int64_t bg;
+    int64_t grad_from;
+    int64_t grad_to;
+    int64_t color;
+    int64_t border_color;
+    int64_t shadow_color;
+} NuiStyleBase;
+
+typedef struct NuiStyleSpec {
+    NuiStyleBase base;
+    NuiStyleBase *states[NUI_ST_COUNT];
+} NuiStyleSpec;
+
+static void nui_style_spec_destroy(NuiStyleSpec *spec) {
+    if (!spec) return;
+    for (int i = 0; i < NUI_ST_COUNT; i++) {
+        free(spec->states[i]);
+        spec->states[i] = NULL;
+    }
+    spec->base.mask = 0;
+}
+
+static void nui_style_spec_copy_into(NuiStyleSpec *dst, const NuiStyleSpec *src) {
+    nui_style_spec_destroy(dst);
+    if (!src) {
+        memset(dst, 0, sizeof(*dst));
+        return;
+    }
+    dst->base = src->base;
+    for (int i = 0; i < NUI_ST_COUNT; i++) {
+        if (src->states[i]) {
+            dst->states[i] = (NuiStyleBase *)malloc(sizeof(NuiStyleBase));
+            *dst->states[i] = *src->states[i];
+        } else {
+            dst->states[i] = NULL;
+        }
+    }
+}
+
+static void nui_style_base_merge(NuiStyleBase *dst, const NuiStyleBase *src) {
+    if (!dst || !src || src->mask == 0) return;
+    uint64_t m = src->mask;
+    if (m & NUI_SM(NUI_SB_HIDDEN))       dst->hidden = src->hidden;
+    if (m & NUI_SM(NUI_SB_DIR))          dst->dir = src->dir;
+    if (m & NUI_SM(NUI_SB_WRAP))         dst->wrap = src->wrap;
+    if (m & NUI_SM(NUI_SB_JUSTIFY))      dst->justify = src->justify;
+    if (m & NUI_SM(NUI_SB_ALIGN_ITEMS))  dst->align_items = src->align_items;
+    if (m & NUI_SM(NUI_SB_ALIGN_SELF))   dst->align_self = src->align_self;
+    if (m & NUI_SM(NUI_SB_POSITION))     dst->position = src->position;
+    if (m & NUI_SM(NUI_SB_TOP))          dst->top = src->top;
+    if (m & NUI_SM(NUI_SB_RIGHT))        dst->right = src->right;
+    if (m & NUI_SM(NUI_SB_BOTTOM))       dst->bottom = src->bottom;
+    if (m & NUI_SM(NUI_SB_LEFT))         dst->left = src->left;
+    if (m & NUI_SM(NUI_SB_Z_INDEX))      dst->z_index = src->z_index;
+    if (m & NUI_SM(NUI_SB_OVERFLOW))     dst->overflow_mode = src->overflow_mode;
+    if (m & NUI_SM(NUI_SB_CURSOR_PTR))   dst->cursor_pointer = src->cursor_pointer;
+    if (m & NUI_SM(NUI_SB_POINTER_NONE)) dst->pointer_none = src->pointer_none;
+    if (m & NUI_SM(NUI_SB_FLEX_GROW))    dst->flex_grow = src->flex_grow;
+    if (m & NUI_SM(NUI_SB_FLEX_SHRINK))  dst->flex_shrink = src->flex_shrink;
+    if (m & NUI_SM(NUI_SB_FLEX_BASIS))   { dst->flex_basis_kind = src->flex_basis_kind; dst->flex_basis_val = src->flex_basis_val; }
+    if (m & NUI_SM(NUI_SB_W))            { dst->w_kind = src->w_kind; dst->w_val = src->w_val; }
+    if (m & NUI_SM(NUI_SB_H))            { dst->h_kind = src->h_kind; dst->h_val = src->h_val; }
+    if (m & NUI_SM(NUI_SB_MIN_W))        { dst->min_w_kind = src->min_w_kind; dst->min_w_val = src->min_w_val; }
+    if (m & NUI_SM(NUI_SB_MAX_W))        { dst->max_w_kind = src->max_w_kind; dst->max_w_val = src->max_w_val; }
+    if (m & NUI_SM(NUI_SB_MIN_H))        { dst->min_h_kind = src->min_h_kind; dst->min_h_val = src->min_h_val; }
+    if (m & NUI_SM(NUI_SB_MAX_H))        { dst->max_h_kind = src->max_h_kind; dst->max_h_val = src->max_h_val; }
+    if (m & NUI_SM(NUI_SB_PT))           dst->pad[0] = src->pad[0];
+    if (m & NUI_SM(NUI_SB_PR))           dst->pad[1] = src->pad[1];
+    if (m & NUI_SM(NUI_SB_PB))           dst->pad[2] = src->pad[2];
+    if (m & NUI_SM(NUI_SB_PL))           dst->pad[3] = src->pad[3];
+    if (m & NUI_SM(NUI_SB_MT))           dst->margin[0] = src->margin[0];
+    if (m & NUI_SM(NUI_SB_MR))           dst->margin[1] = src->margin[1];
+    if (m & NUI_SM(NUI_SB_MB))           dst->margin[2] = src->margin[2];
+    if (m & NUI_SM(NUI_SB_ML))           dst->margin[3] = src->margin[3];
+    if (m & NUI_SM(NUI_SB_GAP_X))        dst->gap_x = src->gap_x;
+    if (m & NUI_SM(NUI_SB_GAP_Y))        dst->gap_y = src->gap_y;
+    if (m & NUI_SM(NUI_SB_BG))           { dst->bg = src->bg; dst->mask &= ~NUI_SM(NUI_SB_GRAD); }
+    if (m & NUI_SM(NUI_SB_GRAD))         { dst->grad_angle = src->grad_angle; dst->grad_from = src->grad_from; dst->grad_to = src->grad_to; dst->mask &= ~NUI_SM(NUI_SB_BG); }
+    if (m & NUI_SM(NUI_SB_COLOR))        dst->color = src->color;
+    if (m & NUI_SM(NUI_SB_RADIUS))       { dst->radius = src->radius; dst->radius_full = src->radius_full; }
+    if (m & NUI_SM(NUI_SB_BORDER_T))     dst->border_w[0] = src->border_w[0];
+    if (m & NUI_SM(NUI_SB_BORDER_R))     dst->border_w[1] = src->border_w[1];
+    if (m & NUI_SM(NUI_SB_BORDER_B))     dst->border_w[2] = src->border_w[2];
+    if (m & NUI_SM(NUI_SB_BORDER_L))     dst->border_w[3] = src->border_w[3];
+    if (m & NUI_SM(NUI_SB_BORDER_COLOR)) dst->border_color = src->border_color;
+    if (m & NUI_SM(NUI_SB_SHADOW))       { dst->shadow_mode = src->shadow_mode; dst->shadow_x = src->shadow_x; dst->shadow_y = src->shadow_y; dst->shadow_blur = src->shadow_blur; dst->shadow_color = src->shadow_color; }
+    if (m & NUI_SM(NUI_SB_FONT_SIZE))    dst->font_size = src->font_size;
+    if (m & NUI_SM(NUI_SB_FONT_WEIGHT))  dst->font_weight = src->font_weight;
+    if (m & NUI_SM(NUI_SB_FONT_MONO))    dst->font_mono = src->font_mono;
+    if (m & NUI_SM(NUI_SB_TEXT_ALIGN))   dst->text_align = src->text_align;
+    if (m & NUI_SM(NUI_SB_TRUNCATE))     dst->truncate = src->truncate;
+    if (m & NUI_SM(NUI_SB_OPACITY))      dst->opacity = src->opacity;
+    if (m & NUI_SM(NUI_SB_SCALE))        dst->scale = src->scale;
+    if (m & NUI_SM(NUI_SB_TRANSLATE))    { dst->translate_x = src->translate_x; dst->translate_y = src->translate_y; }
+    if (m & NUI_SM(NUI_SB_ROTATE))       dst->rotate_deg = src->rotate_deg;
+    if (m & NUI_SM(NUI_SB_TRANSITION))   dst->transition_ms = src->transition_ms;
+    if (m & NUI_SM(NUI_SB_SPRING))       { dst->use_spring = src->use_spring; dst->spring_stiffness = src->spring_stiffness; dst->spring_damping = src->spring_damping; }
+    dst->mask |= m;
+}
 
 typedef enum NuiKind {
     NUI_KIND_BOX = 0,
@@ -604,7 +737,6 @@ typedef struct NuiElem {
     char *tag;
     char *id;
     char *key;
-    char *cls;
     char *text;
     char *value;
     char *placeholder;
@@ -626,6 +758,8 @@ typedef struct NuiElem {
     double progress_val;
 
     GraceUiNode *source;
+    NuiStyleSpec style_spec;
+    int has_style_spec;
     NuiStyle style;
 
     /* Computed layout geometry */
@@ -724,6 +858,10 @@ struct NuiWindow {
     void *plat_view;
     void *plat_aux;
     int anim_tick_active;
+
+    NuiStyleSpec **frame_styles;
+    int frame_style_len;
+    int frame_style_cap;
 };
 
 struct NuiApp {
@@ -819,83 +957,7 @@ static void nui_plat_schedule_timer(NuiApp *app, NuiTimer *t) { (void)app; (void
 static void nui_plat_cancel_timer(NuiApp *app, NuiTimer *t) { (void)app; (void)t; }
 #endif
 
-/* ---------- Tailwind & Explicit Prop Style Parser ---------- */
-
-static double nui_tw_spacing(const char *s, int *ok) {
-    *ok = 1;
-    if (strcmp(s, "px") == 0) return 1.0;
-    if (strcmp(s, "0.5") == 0) return 2.0;
-    if (strcmp(s, "1.5") == 0) return 6.0;
-    if (strcmp(s, "2.5") == 0) return 10.0;
-    if (strcmp(s, "3.5") == 0) return 14.0;
-    size_t len = strlen(s);
-    if (len >= 2 && s[0] == '[' && s[len - 1] == ']') {
-        char tmp[48];
-        size_t n = len - 2;
-        if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
-        memcpy(tmp, s + 1, n);
-        tmp[n] = '\0';
-        char *end = NULL;
-        double v = strtod(tmp, &end);
-        if (end != tmp) {
-            if (strcmp(end, "rem") == 0) return v * 16.0;
-            return v;
-        }
-        *ok = 0;
-        return 0.0;
-    }
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (end != s && *end == '\0') return v * 4.0;
-    *ok = 0;
-    return 0.0;
-}
-
-static int nui_parse_dim_str(const char *s, NuiDim *out, int tw_scale) {
-    if (!s || !s[0]) return 0;
-    if (strcmp(s, "auto") == 0) { out->kind = NUI_DIM_AUTO; out->val = 0; return 1; }
-    if (strcmp(s, "full") == 0 || strcmp(s, "screen") == 0 || strcmp(s, "100%") == 0) {
-        out->kind = NUI_DIM_PCT; out->val = 100.0; return 1;
-    }
-    if (strcmp(s, "1/2") == 0) { out->kind = NUI_DIM_PCT; out->val = 50.0; return 1; }
-    if (strcmp(s, "1/3") == 0) { out->kind = NUI_DIM_PCT; out->val = 33.333333; return 1; }
-    if (strcmp(s, "2/3") == 0) { out->kind = NUI_DIM_PCT; out->val = 66.666667; return 1; }
-    if (strcmp(s, "1/4") == 0) { out->kind = NUI_DIM_PCT; out->val = 25.0; return 1; }
-    if (strcmp(s, "3/4") == 0) { out->kind = NUI_DIM_PCT; out->val = 75.0; return 1; }
-    if (strcmp(s, "1/5") == 0) { out->kind = NUI_DIM_PCT; out->val = 20.0; return 1; }
-    if (strcmp(s, "2/5") == 0) { out->kind = NUI_DIM_PCT; out->val = 40.0; return 1; }
-    if (strcmp(s, "3/5") == 0) { out->kind = NUI_DIM_PCT; out->val = 60.0; return 1; }
-    if (strcmp(s, "4/5") == 0) { out->kind = NUI_DIM_PCT; out->val = 80.0; return 1; }
-    if (strcmp(s, "xs") == 0)  { out->kind = NUI_DIM_PX; out->val = 320.0; return 1; }
-    if (strcmp(s, "sm") == 0)  { out->kind = NUI_DIM_PX; out->val = 384.0; return 1; }
-    if (strcmp(s, "md") == 0)  { out->kind = NUI_DIM_PX; out->val = 448.0; return 1; }
-    if (strcmp(s, "lg") == 0)  { out->kind = NUI_DIM_PX; out->val = 512.0; return 1; }
-    if (strcmp(s, "xl") == 0)  { out->kind = NUI_DIM_PX; out->val = 576.0; return 1; }
-    if (strcmp(s, "2xl") == 0) { out->kind = NUI_DIM_PX; out->val = 672.0; return 1; }
-    if (strcmp(s, "3xl") == 0) { out->kind = NUI_DIM_PX; out->val = 768.0; return 1; }
-    if (strcmp(s, "4xl") == 0) { out->kind = NUI_DIM_PX; out->val = 896.0; return 1; }
-
-    char tmp[64];
-    size_t len = strlen(s);
-    if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
-    memcpy(tmp, s, len);
-    tmp[len] = '\0';
-    char *p = tmp;
-    int bracketed = 0;
-    if (len >= 2 && p[0] == '[' && p[len - 1] == ']') {
-        p[len - 1] = '\0';
-        p++;
-        bracketed = 1;
-    }
-    char *end = NULL;
-    double v = strtod(p, &end);
-    if (end == p) return 0;
-    if (strcmp(end, "%") == 0) { out->kind = NUI_DIM_PCT; out->val = v; return 1; }
-    if (strcmp(end, "rem") == 0) { out->kind = NUI_DIM_PX; out->val = v * 16.0; return 1; }
-    if (strcmp(end, "px") == 0 || bracketed || !tw_scale) { out->kind = NUI_DIM_PX; out->val = v; return 1; }
-    if (*end == '\0') { out->kind = NUI_DIM_PX; out->val = v * 4.0; return 1; }
-    return 0;
-}
+/* ---------- Zero-Parsing Order-Independent Style Resolver ---------- */
 
 static NuiKind nui_kind_from_tag(const char *tag) {
     if (!tag) return NUI_KIND_BOX;
@@ -1061,401 +1123,192 @@ static void nui_style_init_defaults(NuiStyle *st, const char *tag, NuiKind kind,
     }
 }
 
-static void nui_apply_tw_token(NuiStyle *st, const char *tok, int is_dark, int is_hovered, int is_pressed, int is_focused) {
-    if (!tok || !tok[0]) return;
+static void nui_style_apply_base(NuiStyle *st, const NuiStyleBase *src, int is_dark) {
+    if (!st || !src || src->mask == 0) return;
+    uint64_t m = src->mask;
 
-    /* Variant prefixes: dark:, light:, hover:, active:, focus: (composable!) */
-    while (1) {
-        if (nui_starts_with(tok, "dark:")) {
-            if (!is_dark) return;
-            tok += 5;
-        } else if (nui_starts_with(tok, "light:")) {
-            if (is_dark) return;
-            tok += 6;
-        } else if (nui_starts_with(tok, "hover:")) {
-            if (!is_hovered) return;
-            tok += 6;
-        } else if (nui_starts_with(tok, "active:")) {
-            if (!is_pressed) return;
-            tok += 7;
-        } else if (nui_starts_with(tok, "focus:")) {
-            if (!is_focused) return;
-            tok += 6;
+    if (m & NUI_SM(NUI_SB_HIDDEN)) {
+        if (src->hidden) st->display = NUI_DISPLAY_NONE;
+        else if (st->display == NUI_DISPLAY_NONE) st->display = (st->grid_cols > 0) ? NUI_DISPLAY_GRID : NUI_DISPLAY_FLEX;
+    }
+    if (m & NUI_SM(NUI_SB_DIR))          st->dir = src->dir;
+    if (m & NUI_SM(NUI_SB_WRAP))         st->wrap = src->wrap;
+    if (m & NUI_SM(NUI_SB_JUSTIFY))      st->justify = src->justify;
+    if (m & NUI_SM(NUI_SB_ALIGN_ITEMS))  st->align_items = src->align_items;
+    if (m & NUI_SM(NUI_SB_ALIGN_SELF))   st->align_self = src->align_self;
+    if (m & NUI_SM(NUI_SB_POSITION))     st->position = src->position;
+    if (m & NUI_SM(NUI_SB_TOP))          { st->has_top = 1; st->top = src->top; }
+    if (m & NUI_SM(NUI_SB_RIGHT))        { st->has_right = 1; st->right = src->right; }
+    if (m & NUI_SM(NUI_SB_BOTTOM))       { st->has_bottom = 1; st->bottom = src->bottom; }
+    if (m & NUI_SM(NUI_SB_LEFT))         { st->has_left = 1; st->left = src->left; }
+    if (m & NUI_SM(NUI_SB_Z_INDEX))      st->z_index = src->z_index;
+    if (m & NUI_SM(NUI_SB_OVERFLOW)) {
+        if (src->overflow_mode == 1) {
+            st->overflow_x = NUI_OVERFLOW_HIDDEN;
+            st->overflow_y = NUI_OVERFLOW_HIDDEN;
+        } else if (src->overflow_mode == 2) {
+            st->overflow_x = NUI_OVERFLOW_HIDDEN;
+            st->overflow_y = NUI_OVERFLOW_SCROLL;
         } else {
-            break;
+            st->overflow_x = NUI_OVERFLOW_VISIBLE;
+            st->overflow_y = NUI_OVERFLOW_VISIBLE;
         }
     }
-
-    int ok = 0;
-    NuiColor col;
-    memset(&col, 0, sizeof(col));
-
-    /* Display & Flex/Grid */
-    if (strcmp(tok, "hidden") == 0) { st->display = NUI_DISPLAY_NONE; return; }
-    if (strcmp(tok, "flex") == 0) { st->display = NUI_DISPLAY_FLEX; return; }
-    if (strcmp(tok, "grid") == 0) { st->display = NUI_DISPLAY_GRID; if (st->grid_cols <= 0) st->grid_cols = 2; return; }
-    if (strcmp(tok, "flex-row") == 0 || strcmp(tok, "row") == 0) { st->dir = NUI_DIR_ROW; return; }
-    if (strcmp(tok, "flex-col") == 0 || strcmp(tok, "col") == 0) { st->dir = NUI_DIR_COL; return; }
-    if (strcmp(tok, "flex-wrap") == 0) { st->wrap = 1; return; }
-    if (strcmp(tok, "flex-nowrap") == 0) { st->wrap = 0; return; }
-    if (strcmp(tok, "flex-1") == 0) { st->flex_grow = 1.0; st->flex_shrink = 1.0; st->flex_basis.kind = NUI_DIM_PX; st->flex_basis.val = 0.0; return; }
-    if (strcmp(tok, "flex-auto") == 0) { st->flex_grow = 1.0; st->flex_shrink = 1.0; st->flex_basis.kind = NUI_DIM_AUTO; return; }
-    if (strcmp(tok, "flex-none") == 0) { st->flex_grow = 0.0; st->flex_shrink = 0.0; return; }
-    if (strcmp(tok, "grow") == 0 || strcmp(tok, "grow-1") == 0) { st->flex_grow = 1.0; return; }
-    if (strcmp(tok, "grow-0") == 0) { st->flex_grow = 0.0; return; }
-    if (strcmp(tok, "shrink") == 0) { st->flex_shrink = 1.0; return; }
-    if (strcmp(tok, "shrink-0") == 0) { st->flex_shrink = 0.0; return; }
-    if (nui_starts_with(tok, "grid-cols-")) {
-        int c = atoi(tok + 10);
-        if (c >= 1 && c <= 12) { st->display = NUI_DISPLAY_GRID; st->grid_cols = c; }
-        return;
+    if (m & NUI_SM(NUI_SB_CURSOR_PTR))   st->cursor_pointer = src->cursor_pointer;
+    if (m & NUI_SM(NUI_SB_POINTER_NONE)) st->pointer_none = src->pointer_none;
+    if (m & NUI_SM(NUI_SB_FLEX_GROW))    st->flex_grow = src->flex_grow;
+    if (m & NUI_SM(NUI_SB_FLEX_SHRINK))  st->flex_shrink = src->flex_shrink;
+    if (m & NUI_SM(NUI_SB_FLEX_BASIS))   { st->flex_basis.kind = src->flex_basis_kind; st->flex_basis.val = src->flex_basis_val; }
+    if (m & NUI_SM(NUI_SB_W))            { st->w.kind = src->w_kind; st->w.val = src->w_val; }
+    if (m & NUI_SM(NUI_SB_H))            { st->h.kind = src->h_kind; st->h.val = src->h_val; }
+    if (m & NUI_SM(NUI_SB_MIN_W))        { st->min_w.kind = src->min_w_kind; st->min_w.val = src->min_w_val; }
+    if (m & NUI_SM(NUI_SB_MAX_W))        { st->max_w.kind = src->max_w_kind; st->max_w.val = src->max_w_val; }
+    if (m & NUI_SM(NUI_SB_MIN_H))        { st->min_h.kind = src->min_h_kind; st->min_h.val = src->min_h_val; }
+    if (m & NUI_SM(NUI_SB_MAX_H))        { st->max_h.kind = src->max_h_kind; st->max_h.val = src->max_h_val; }
+    if (m & NUI_SM(NUI_SB_PT))           st->pad[0] = src->pad[0];
+    if (m & NUI_SM(NUI_SB_PR))           st->pad[1] = src->pad[1];
+    if (m & NUI_SM(NUI_SB_PB))           st->pad[2] = src->pad[2];
+    if (m & NUI_SM(NUI_SB_PL))           st->pad[3] = src->pad[3];
+    if (m & NUI_SM(NUI_SB_MT))           st->margin[0] = src->margin[0];
+    if (m & NUI_SM(NUI_SB_MR))           st->margin[1] = src->margin[1];
+    if (m & NUI_SM(NUI_SB_MB))           st->margin[2] = src->margin[2];
+    if (m & NUI_SM(NUI_SB_ML))           st->margin[3] = src->margin[3];
+    if (m & NUI_SM(NUI_SB_GAP_X))        st->gap_x = src->gap_x;
+    if (m & NUI_SM(NUI_SB_GAP_Y))        st->gap_y = src->gap_y;
+    if (m & NUI_SM(NUI_SB_BG)) {
+        NuiColor c = nui_color_unpack(src->bg);
+        if (c.set) { st->bg = c; st->has_grad = 0; }
     }
-
-    /* Alignment */
-    if (strcmp(tok, "justify-start") == 0) { st->justify = NUI_JUSTIFY_START; return; }
-    if (strcmp(tok, "justify-center") == 0) { st->justify = NUI_JUSTIFY_CENTER; return; }
-    if (strcmp(tok, "justify-end") == 0) { st->justify = NUI_JUSTIFY_END; return; }
-    if (strcmp(tok, "justify-between") == 0) { st->justify = NUI_JUSTIFY_BETWEEN; return; }
-    if (strcmp(tok, "justify-around") == 0) { st->justify = NUI_JUSTIFY_AROUND; return; }
-    if (strcmp(tok, "justify-evenly") == 0) { st->justify = NUI_JUSTIFY_EVENLY; return; }
-    if (strcmp(tok, "items-start") == 0) { st->align_items = NUI_ALIGN_START; return; }
-    if (strcmp(tok, "items-center") == 0) { st->align_items = NUI_ALIGN_CENTER; return; }
-    if (strcmp(tok, "items-end") == 0) { st->align_items = NUI_ALIGN_END; return; }
-    if (strcmp(tok, "items-stretch") == 0) { st->align_items = NUI_ALIGN_STRETCH; return; }
-    if (strcmp(tok, "self-start") == 0) { st->align_self = NUI_ALIGN_START; return; }
-    if (strcmp(tok, "self-center") == 0) { st->align_self = NUI_ALIGN_CENTER; return; }
-    if (strcmp(tok, "self-end") == 0) { st->align_self = NUI_ALIGN_END; return; }
-    if (strcmp(tok, "self-stretch") == 0) { st->align_self = NUI_ALIGN_STRETCH; return; }
-
-    /* Positioning & Overflow */
-    if (strcmp(tok, "relative") == 0) { st->position = NUI_POS_RELATIVE; return; }
-    if (strcmp(tok, "absolute") == 0) { st->position = NUI_POS_ABSOLUTE; return; }
-    if (strcmp(tok, "inset-0") == 0) {
-        st->has_top = st->has_right = st->has_bottom = st->has_left = 1;
-        st->top = st->right = st->bottom = st->left = 0.0;
-        return;
+    if (m & NUI_SM(NUI_SB_GRAD)) {
+        NuiColor c1 = nui_color_unpack(src->grad_from);
+        NuiColor c2 = nui_color_unpack(src->grad_to);
+        if (c1.set && c2.set) {
+            st->grad_angle = src->grad_angle;
+            st->grad_from = c1;
+            st->grad_to = c2;
+            st->has_grad = 1;
+        }
     }
-    if (nui_starts_with(tok, "top-")) { double v = nui_tw_spacing(tok + 4, &ok); if (ok) { st->has_top = 1; st->top = v; } return; }
-    if (nui_starts_with(tok, "right-")) { double v = nui_tw_spacing(tok + 6, &ok); if (ok) { st->has_right = 1; st->right = v; } return; }
-    if (nui_starts_with(tok, "bottom-")) { double v = nui_tw_spacing(tok + 7, &ok); if (ok) { st->has_bottom = 1; st->bottom = v; } return; }
-    if (nui_starts_with(tok, "left-")) { double v = nui_tw_spacing(tok + 5, &ok); if (ok) { st->has_left = 1; st->left = v; } return; }
-    if (nui_starts_with(tok, "z-")) { st->z_index = atoi(tok + 2); return; }
-
-    if (strcmp(tok, "overflow-hidden") == 0) { st->overflow_x = st->overflow_y = NUI_OVERFLOW_HIDDEN; return; }
-    if (strcmp(tok, "overflow-auto") == 0 || strcmp(tok, "overflow-scroll") == 0) {
-        st->overflow_x = NUI_OVERFLOW_HIDDEN;
-        st->overflow_y = NUI_OVERFLOW_SCROLL;
-        return;
+    if (m & NUI_SM(NUI_SB_COLOR)) {
+        NuiColor c = nui_color_unpack(src->color);
+        if (c.set) st->color = c;
     }
-    if (strcmp(tok, "overflow-y-auto") == 0 || strcmp(tok, "overflow-y-scroll") == 0) { st->overflow_y = NUI_OVERFLOW_SCROLL; return; }
-    if (strcmp(tok, "overflow-x-auto") == 0 || strcmp(tok, "overflow-x-scroll") == 0) { st->overflow_x = NUI_OVERFLOW_SCROLL; return; }
-    if (strcmp(tok, "cursor-pointer") == 0) { st->cursor_pointer = 1; return; }
-    if (strcmp(tok, "pointer-events-none") == 0) { st->pointer_none = 1; return; }
-    if (strcmp(tok, "truncate") == 0) { st->truncate = 1; return; }
-
-    /* Spacing: gap, padding, margin */
-    if (nui_starts_with(tok, "gap-x-")) { double v = nui_tw_spacing(tok + 6, &ok); if (ok) st->gap_x = v; return; }
-    if (nui_starts_with(tok, "gap-y-")) { double v = nui_tw_spacing(tok + 6, &ok); if (ok) st->gap_y = v; return; }
-    if (nui_starts_with(tok, "gap-")) { double v = nui_tw_spacing(tok + 4, &ok); if (ok) st->gap_x = st->gap_y = v; return; }
-
-    if (nui_starts_with(tok, "px-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->pad[1] = st->pad[3] = v; return; }
-    if (nui_starts_with(tok, "py-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->pad[0] = st->pad[2] = v; return; }
-    if (nui_starts_with(tok, "pt-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->pad[0] = v; return; }
-    if (nui_starts_with(tok, "pr-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->pad[1] = v; return; }
-    if (nui_starts_with(tok, "pb-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->pad[2] = v; return; }
-    if (nui_starts_with(tok, "pl-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->pad[3] = v; return; }
-    if (nui_starts_with(tok, "p-"))  { double v = nui_tw_spacing(tok + 2, &ok); if (ok) st->pad[0] = st->pad[1] = st->pad[2] = st->pad[3] = v; return; }
-
-    if (nui_starts_with(tok, "mx-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->margin[1] = st->margin[3] = v; return; }
-    if (nui_starts_with(tok, "my-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->margin[0] = st->margin[2] = v; return; }
-    if (nui_starts_with(tok, "mt-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->margin[0] = v; return; }
-    if (nui_starts_with(tok, "mr-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->margin[1] = v; return; }
-    if (nui_starts_with(tok, "mb-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->margin[2] = v; return; }
-    if (nui_starts_with(tok, "ml-")) { double v = nui_tw_spacing(tok + 3, &ok); if (ok) st->margin[3] = v; return; }
-    if (nui_starts_with(tok, "m-"))  { double v = nui_tw_spacing(tok + 2, &ok); if (ok) st->margin[0] = st->margin[1] = st->margin[2] = st->margin[3] = v; return; }
-
-    /* Sizing */
-    if (nui_starts_with(tok, "min-w-")) { nui_parse_dim_str(tok + 6, &st->min_w, 1); return; }
-    if (nui_starts_with(tok, "max-w-")) { nui_parse_dim_str(tok + 6, &st->max_w, 1); return; }
-    if (nui_starts_with(tok, "min-h-")) { nui_parse_dim_str(tok + 6, &st->min_h, 1); return; }
-    if (nui_starts_with(tok, "max-h-")) { nui_parse_dim_str(tok + 6, &st->max_h, 1); return; }
-    if (nui_starts_with(tok, "w-")) { nui_parse_dim_str(tok + 2, &st->w, 1); return; }
-    if (nui_starts_with(tok, "h-")) { nui_parse_dim_str(tok + 2, &st->h, 1); return; }
-    if (nui_starts_with(tok, "size-")) {
-        nui_parse_dim_str(tok + 5, &st->w, 1);
-        st->h = st->w;
-        return;
+    if (m & NUI_SM(NUI_SB_RADIUS)) {
+        st->radius = src->radius;
+        st->radius_full = src->radius_full;
     }
-
-    /* Rounded corners */
-    if (strcmp(tok, "rounded-none") == 0) { st->radius = 0.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-sm") == 0)   { st->radius = 4.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded") == 0)      { st->radius = 6.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-md") == 0)   { st->radius = 8.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-lg") == 0)   { st->radius = 10.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-xl") == 0)   { st->radius = 14.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-2xl") == 0)  { st->radius = 18.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-3xl") == 0)  { st->radius = 24.0; st->radius_full = 0; return; }
-    if (strcmp(tok, "rounded-full") == 0) { st->radius_full = 1; return; }
-
-    /* Borders */
-    if (strcmp(tok, "border") == 0) { st->border_w[0] = st->border_w[1] = st->border_w[2] = st->border_w[3] = 1.0; return; }
-    if (strcmp(tok, "border-0") == 0) { st->border_w[0] = st->border_w[1] = st->border_w[2] = st->border_w[3] = 0.0; return; }
-    if (strcmp(tok, "border-2") == 0) { st->border_w[0] = st->border_w[1] = st->border_w[2] = st->border_w[3] = 2.0; return; }
-    if (strcmp(tok, "border-4") == 0) { st->border_w[0] = st->border_w[1] = st->border_w[2] = st->border_w[3] = 4.0; return; }
-    if (strcmp(tok, "border-t") == 0) { st->border_w[0] = 1.0; return; }
-    if (strcmp(tok, "border-r") == 0) { st->border_w[1] = 1.0; return; }
-    if (strcmp(tok, "border-b") == 0) { st->border_w[2] = 1.0; return; }
-    if (strcmp(tok, "border-l") == 0) { st->border_w[3] = 1.0; return; }
-    if (nui_starts_with(tok, "border-")) {
-        if (nui_parse_color_token(tok + 7, &col)) st->border_color = col;
-        return;
+    if (m & NUI_SM(NUI_SB_BORDER_T))     st->border_w[0] = src->border_w[0];
+    if (m & NUI_SM(NUI_SB_BORDER_R))     st->border_w[1] = src->border_w[1];
+    if (m & NUI_SM(NUI_SB_BORDER_B))     st->border_w[2] = src->border_w[2];
+    if (m & NUI_SM(NUI_SB_BORDER_L))     st->border_w[3] = src->border_w[3];
+    if (m & NUI_SM(NUI_SB_BORDER_COLOR)) {
+        NuiColor c = nui_color_unpack(src->border_color);
+        if (c.set) st->border_color = c;
     }
-
-    /* Backgrounds & Gradients */
-    if (strcmp(tok, "bg-gradient-to-r") == 0)  { st->has_grad = 1; st->grad_angle = 90.0; return; }
-    if (strcmp(tok, "bg-gradient-to-br") == 0) { st->has_grad = 1; st->grad_angle = 135.0; return; }
-    if (strcmp(tok, "bg-gradient-to-b") == 0)  { st->has_grad = 1; st->grad_angle = 180.0; return; }
-    if (strcmp(tok, "bg-gradient-to-tr") == 0) { st->has_grad = 1; st->grad_angle = 45.0; return; }
-    if (nui_starts_with(tok, "from-")) {
-        if (nui_parse_color_token(tok + 5, &col)) { st->grad_from = col; st->has_grad = 1; }
-        return;
+    if (m & NUI_SM(NUI_SB_SHADOW)) {
+        if (src->shadow_mode == 0) {
+            st->has_shadow = 0;
+        } else if (src->shadow_mode == 1) {
+            st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 1; st->shadow_blur = 3; st->shadow_spread = 0;
+            st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.40f : 0.12f);
+        } else if (src->shadow_mode == 2) {
+            st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 4; st->shadow_blur = 10; st->shadow_spread = 0;
+            st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.50f : 0.16f);
+        } else if (src->shadow_mode == 3) {
+            st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 10; st->shadow_blur = 22; st->shadow_spread = 0;
+            st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.58f : 0.20f);
+        } else if (src->shadow_mode == 4) {
+            NuiColor c = nui_color_unpack(src->shadow_color);
+            st->has_shadow = 1;
+            st->shadow_x = src->shadow_x;
+            st->shadow_y = src->shadow_y;
+            st->shadow_blur = src->shadow_blur;
+            st->shadow_spread = 0;
+            st->shadow_color = c.set ? c : nui_rgba_f(0, 0, 0, is_dark ? 0.50f : 0.16f);
+        }
     }
-    if (nui_starts_with(tok, "to-")) {
-        if (nui_parse_color_token(tok + 3, &col)) { st->grad_to = col; st->has_grad = 1; }
-        return;
-    }
-    if (nui_starts_with(tok, "bg-")) {
-        if (nui_parse_color_token(tok + 3, &col)) st->bg = col;
-        return;
-    }
-
-    /* Typography */
-    if (strcmp(tok, "text-xs") == 0)   { st->font_size = 11.5; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-sm") == 0)   { st->font_size = 13.0; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-base") == 0) { st->font_size = 14.5; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-lg") == 0)   { st->font_size = 17.0; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-xl") == 0)   { st->font_size = 20.0; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-2xl") == 0)  { st->font_size = 24.0; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-3xl") == 0)  { st->font_size = 30.0; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-4xl") == 0)  { st->font_size = 36.0; st->font_size_set = 1; return; }
-    if (strcmp(tok, "text-left") == 0)   { st->text_align = NUI_TEXT_LEFT; st->text_align_set = 1; return; }
-    if (strcmp(tok, "text-center") == 0) { st->text_align = NUI_TEXT_CENTER; st->text_align_set = 1; return; }
-    if (strcmp(tok, "text-right") == 0)  { st->text_align = NUI_TEXT_RIGHT; st->text_align_set = 1; return; }
-    if (nui_starts_with(tok, "text-")) {
-        if (nui_parse_color_token(tok + 5, &col)) st->color = col;
-        return;
-    }
-
-    if (strcmp(tok, "font-normal") == 0)   { st->font_weight = 400; st->font_weight_set = 1; return; }
-    if (strcmp(tok, "font-medium") == 0)   { st->font_weight = 500; st->font_weight_set = 1; return; }
-    if (strcmp(tok, "font-semibold") == 0) { st->font_weight = 600; st->font_weight_set = 1; return; }
-    if (strcmp(tok, "font-bold") == 0)     { st->font_weight = 700; st->font_weight_set = 1; return; }
-    if (strcmp(tok, "font-mono") == 0)     { st->font_mono = 1; st->font_mono_set = 1; return; }
-    if (strcmp(tok, "font-sans") == 0)     { st->font_mono = 0; st->font_mono_set = 1; return; }
-
-    /* Shadows */
-    if (strcmp(tok, "shadow-none") == 0) { st->has_shadow = 0; return; }
-    if (strcmp(tok, "shadow-sm") == 0) {
-        st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 1; st->shadow_blur = 3; st->shadow_spread = 0;
-        st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.40f : 0.12f);
-        return;
-    }
-    if (strcmp(tok, "shadow") == 0 || strcmp(tok, "shadow-md") == 0) {
-        st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 4; st->shadow_blur = 10; st->shadow_spread = 0;
-        st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.50f : 0.16f);
-        return;
-    }
-    if (strcmp(tok, "shadow-lg") == 0) {
-        st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 10; st->shadow_blur = 22; st->shadow_spread = 0;
-        st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.58f : 0.20f);
-        return;
-    }
-    if (strcmp(tok, "shadow-xl") == 0 || strcmp(tok, "shadow-2xl") == 0) {
-        st->has_shadow = 1; st->shadow_x = 0; st->shadow_y = 16; st->shadow_blur = 34; st->shadow_spread = 0;
-        st->shadow_color = nui_rgba_f(0, 0, 0, is_dark ? 0.68f : 0.25f);
-        return;
-    }
-
-    /* Opacity, Transform & Motion */
-    if (nui_starts_with(tok, "opacity-")) {
-        st->opacity = nui_clampd((double)atoi(tok + 8) / 100.0, 0.0, 1.0);
-        return;
-    }
-    if (nui_starts_with(tok, "scale-")) {
-        st->scale = nui_clampd((double)atoi(tok + 6) / 100.0, 0.1, 4.0);
-        return;
-    }
-    if (nui_starts_with(tok, "translate-x-")) { double v = nui_tw_spacing(tok + 12, &ok); if (ok) st->translate_x = v; return; }
-    if (nui_starts_with(tok, "translate-y-")) { double v = nui_tw_spacing(tok + 12, &ok); if (ok) st->translate_y = v; return; }
-    if (nui_starts_with(tok, "-translate-y-")) { double v = nui_tw_spacing(tok + 13, &ok); if (ok) st->translate_y = -v; return; }
-    if (nui_starts_with(tok, "-translate-x-")) { double v = nui_tw_spacing(tok + 13, &ok); if (ok) st->translate_x = -v; return; }
-    if (nui_starts_with(tok, "rotate-")) { st->rotate_deg = strtod(tok + 7, NULL); return; }
-    if (strcmp(tok, "transition") == 0 || strcmp(tok, "transition-all") == 0 || strcmp(tok, "transition-colors") == 0) {
-        if (st->transition_ms <= 0.0) st->transition_ms = 160.0;
-        return;
-    }
-    if (nui_starts_with(tok, "duration-")) {
-        st->transition_ms = strtod(tok + 9, NULL);
-        return;
-    }
-    if (strcmp(tok, "spring") == 0) {
-        st->use_spring = 1;
-        if (st->transition_ms <= 0.0) st->transition_ms = 240.0;
-        return;
+    if (m & NUI_SM(NUI_SB_FONT_SIZE))   { st->font_size = src->font_size; st->font_size_set = 1; }
+    if (m & NUI_SM(NUI_SB_FONT_WEIGHT)) { st->font_weight = src->font_weight; st->font_weight_set = 1; }
+    if (m & NUI_SM(NUI_SB_FONT_MONO))   { st->font_mono = src->font_mono; st->font_mono_set = 1; }
+    if (m & NUI_SM(NUI_SB_TEXT_ALIGN))  { st->text_align = src->text_align; st->text_align_set = 1; }
+    if (m & NUI_SM(NUI_SB_TRUNCATE))    st->truncate = src->truncate;
+    if (m & NUI_SM(NUI_SB_OPACITY))     st->opacity = nui_clampd(src->opacity, 0.0, 1.0);
+    if (m & NUI_SM(NUI_SB_SCALE))       st->scale = src->scale;
+    if (m & NUI_SM(NUI_SB_TRANSLATE))   { st->translate_x = src->translate_x; st->translate_y = src->translate_y; }
+    if (m & NUI_SM(NUI_SB_ROTATE))      st->rotate_deg = src->rotate_deg;
+    if (m & NUI_SM(NUI_SB_TRANSITION))  st->transition_ms = src->transition_ms;
+    if (m & NUI_SM(NUI_SB_SPRING)) {
+        st->use_spring = src->use_spring;
+        st->spring_stiffness = src->spring_stiffness;
+        st->spring_damping = src->spring_damping;
     }
 }
 
-static void nui_apply_class_string(NuiStyle *st, const char *cls, int is_dark, int is_hovered, int is_pressed, int is_focused) {
-    if (!cls || !cls[0]) return;
-    const char *p = cls;
-    char tok[128];
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-        if (!*p) break;
-        size_t n = 0;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
-            if (n + 1 < sizeof(tok)) tok[n++] = *p;
-            p++;
-        }
-        tok[n] = '\0';
-        nui_apply_tw_token(st, tok, is_dark, is_hovered, is_pressed, is_focused);
+static void nui_style_apply_spec(NuiStyle *st, const NuiStyleSpec *spec, int is_dark, int is_hovered, int is_pressed, int is_focused) {
+    if (!st || !spec) return;
+    nui_style_apply_base(st, &spec->base, is_dark);
+    if (is_dark && spec->states[NUI_ST_DARK])  nui_style_apply_base(st, spec->states[NUI_ST_DARK], is_dark);
+    if (!is_dark && spec->states[NUI_ST_LIGHT]) nui_style_apply_base(st, spec->states[NUI_ST_LIGHT], is_dark);
+    if (is_hovered) {
+        if (spec->states[NUI_ST_HOVER]) nui_style_apply_base(st, spec->states[NUI_ST_HOVER], is_dark);
+        if (is_dark && spec->states[NUI_ST_DARK_HOVER]) nui_style_apply_base(st, spec->states[NUI_ST_DARK_HOVER], is_dark);
+        if (!is_dark && spec->states[NUI_ST_LIGHT_HOVER]) nui_style_apply_base(st, spec->states[NUI_ST_LIGHT_HOVER], is_dark);
+    }
+    if (is_pressed) {
+        if (spec->states[NUI_ST_ACTIVE]) nui_style_apply_base(st, spec->states[NUI_ST_ACTIVE], is_dark);
+        if (is_dark && spec->states[NUI_ST_DARK_ACTIVE]) nui_style_apply_base(st, spec->states[NUI_ST_DARK_ACTIVE], is_dark);
+        if (!is_dark && spec->states[NUI_ST_LIGHT_ACTIVE]) nui_style_apply_base(st, spec->states[NUI_ST_LIGHT_ACTIVE], is_dark);
+    }
+    if (is_focused) {
+        if (spec->states[NUI_ST_FOCUS]) nui_style_apply_base(st, spec->states[NUI_ST_FOCUS], is_dark);
+        if (is_dark && spec->states[NUI_ST_DARK_FOCUS]) nui_style_apply_base(st, spec->states[NUI_ST_DARK_FOCUS], is_dark);
+        if (!is_dark && spec->states[NUI_ST_LIGHT_FOCUS]) nui_style_apply_base(st, spec->states[NUI_ST_LIGHT_FOCUS], is_dark);
     }
 }
 
-static void nui_apply_explicit_props(NuiStyle *st, GraceUiNode *node, int is_dark, int is_hovered, int is_pressed, int is_focused) {
-    if (!node) return;
-    NuiColor col;
+/* Container-only layout ergonomics (`VStack(gap: 12)`, `Grid(cols: 3, gap: 14)`) */
+static void nui_apply_container_props(NuiStyle *st, GraceUiNode *node) {
+    if (!st || !node) return;
     for (int64_t i = 0; i < node->prop_len; i++) {
         const char *k = node->props[i].key;
         const char *v = node->props[i].val;
         if (!k || !v) continue;
-
-        if (strcmp(k, "gap") == 0) { st->gap_x = st->gap_y = strtod(v, NULL); }
-        else if (strcmp(k, "gap_x") == 0) { st->gap_x = strtod(v, NULL); }
-        else if (strcmp(k, "gap_y") == 0) { st->gap_y = strtod(v, NULL); }
-        else if (strcmp(k, "padding") == 0 || strcmp(k, "pad") == 0 || strcmp(k, "p") == 0) {
-            double d = strtod(v, NULL);
-            st->pad[0] = st->pad[1] = st->pad[2] = st->pad[3] = d;
-        }
-        else if (strcmp(k, "px") == 0) { double d = strtod(v, NULL); st->pad[1] = st->pad[3] = d; }
-        else if (strcmp(k, "py") == 0) { double d = strtod(v, NULL); st->pad[0] = st->pad[2] = d; }
-        else if (strcmp(k, "pt") == 0) { st->pad[0] = strtod(v, NULL); }
-        else if (strcmp(k, "pr") == 0) { st->pad[1] = strtod(v, NULL); }
-        else if (strcmp(k, "pb") == 0) { st->pad[2] = strtod(v, NULL); }
-        else if (strcmp(k, "pl") == 0) { st->pad[3] = strtod(v, NULL); }
-        else if (strcmp(k, "margin") == 0 || strcmp(k, "m") == 0) {
-            double d = strtod(v, NULL);
-            st->margin[0] = st->margin[1] = st->margin[2] = st->margin[3] = d;
-        }
-        else if (strcmp(k, "mx") == 0) { double d = strtod(v, NULL); st->margin[1] = st->margin[3] = d; }
-        else if (strcmp(k, "my") == 0) { double d = strtod(v, NULL); st->margin[0] = st->margin[2] = d; }
-        else if (strcmp(k, "w") == 0 || strcmp(k, "width") == 0) { nui_parse_dim_str(v, &st->w, 0); }
-        else if (strcmp(k, "h") == 0 || strcmp(k, "height") == 0) { nui_parse_dim_str(v, &st->h, 0); }
-        else if (strcmp(k, "min_w") == 0) { nui_parse_dim_str(v, &st->min_w, 0); }
-        else if (strcmp(k, "max_w") == 0) { nui_parse_dim_str(v, &st->max_w, 0); }
-        else if (strcmp(k, "min_h") == 0) { nui_parse_dim_str(v, &st->min_h, 0); }
-        else if (strcmp(k, "max_h") == 0) { nui_parse_dim_str(v, &st->max_h, 0); }
-        else if (strcmp(k, "flex") == 0 || strcmp(k, "grow") == 0) {
-            st->flex_grow = strtod(v, NULL);
-            if (strcmp(k, "flex") == 0 && st->flex_grow > 0.0) {
-                st->flex_basis.kind = NUI_DIM_PX;
-                st->flex_basis.val = 0.0;
-            }
-        }
-        else if (strcmp(k, "shrink") == 0) { st->flex_shrink = strtod(v, NULL); }
-        else if (strcmp(k, "dir") == 0) {
-            if (strcmp(v, "row") == 0) st->dir = NUI_DIR_ROW;
-            else if (strcmp(v, "col") == 0) st->dir = NUI_DIR_COL;
-            else if (strcmp(v, "stack") == 0) st->dir = NUI_DIR_STACK;
-        }
-        else if (strcmp(k, "wrap") == 0) { st->wrap = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0); }
-        else if (strcmp(k, "cols") == 0) { int c = atoi(v); if (c >= 1) { st->display = NUI_DISPLAY_GRID; st->grid_cols = c; } }
-        else if (strcmp(k, "justify") == 0) {
-            if (strcmp(v, "center") == 0) st->justify = NUI_JUSTIFY_CENTER;
-            else if (strcmp(v, "end") == 0) st->justify = NUI_JUSTIFY_END;
-            else if (strcmp(v, "between") == 0) st->justify = NUI_JUSTIFY_BETWEEN;
-            else if (strcmp(v, "around") == 0) st->justify = NUI_JUSTIFY_AROUND;
-            else if (strcmp(v, "evenly") == 0) st->justify = NUI_JUSTIFY_EVENLY;
-            else st->justify = NUI_JUSTIFY_START;
-        }
-        else if (strcmp(k, "align") == 0 || strcmp(k, "items") == 0) {
-            if (strcmp(v, "center") == 0) st->align_items = NUI_ALIGN_CENTER;
-            else if (strcmp(v, "end") == 0) st->align_items = NUI_ALIGN_END;
-            else if (strcmp(v, "start") == 0) st->align_items = NUI_ALIGN_START;
-            else st->align_items = NUI_ALIGN_STRETCH;
-        }
-        else if (strcmp(k, "bg") == 0) { if (nui_parse_color_token(v, &col)) st->bg = col; }
-        else if (strcmp(k, "hover_bg") == 0 && is_hovered) { if (nui_parse_color_token(v, &col)) st->bg = col; }
-        else if (strcmp(k, "active_bg") == 0 && is_pressed) { if (nui_parse_color_token(v, &col)) st->bg = col; }
-        else if (strcmp(k, "color") == 0) { if (nui_parse_color_token(v, &col)) st->color = col; }
-        else if (strcmp(k, "border") == 0) {
-            double bw = strtod(v, NULL);
-            st->border_w[0] = st->border_w[1] = st->border_w[2] = st->border_w[3] = bw;
-        }
-        else if (strcmp(k, "border_color") == 0) { if (nui_parse_color_token(v, &col)) st->border_color = col; }
-        else if (strcmp(k, "focus_border") == 0 && is_focused) { if (nui_parse_color_token(v, &col)) st->border_color = col; }
-        else if (strcmp(k, "radius") == 0) { st->radius = strtod(v, NULL); st->radius_full = 0; }
-        else if (strcmp(k, "opacity") == 0) { st->opacity = nui_clampd(strtod(v, NULL), 0.0, 1.0); }
-        else if (strcmp(k, "scale") == 0) { st->scale = strtod(v, NULL); }
-        else if (strcmp(k, "translate_x") == 0) { st->translate_x = strtod(v, NULL); }
-        else if (strcmp(k, "translate_y") == 0) { st->translate_y = strtod(v, NULL); }
-        else if (strcmp(k, "rotate") == 0) { st->rotate_deg = strtod(v, NULL); }
-        else if (strcmp(k, "font_size") == 0) { st->font_size = strtod(v, NULL); st->font_size_set = 1; }
-        else if (strcmp(k, "font_weight") == 0) { st->font_weight = atoi(v); st->font_weight_set = 1; }
-        else if (strcmp(k, "font_family") == 0) { st->font_mono = (strcmp(v, "mono") == 0); st->font_mono_set = 1; }
-        else if (strcmp(k, "text_align") == 0) {
-            if (strcmp(v, "center") == 0) st->text_align = NUI_TEXT_CENTER;
-            else if (strcmp(v, "right") == 0) st->text_align = NUI_TEXT_RIGHT;
-            else st->text_align = NUI_TEXT_LEFT;
-            st->text_align_set = 1;
-        }
-        else if (strcmp(k, "transition") == 0 || strcmp(k, "duration") == 0) { st->transition_ms = strtod(v, NULL); }
-        else if (strcmp(k, "spring") == 0) {
-            st->use_spring = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
-            if (st->use_spring && st->transition_ms <= 0.0) st->transition_ms = 240.0;
-        }
-        else if (strcmp(k, "stiffness") == 0) { st->spring_stiffness = strtod(v, NULL); st->use_spring = 1; }
-        else if (strcmp(k, "damping") == 0) { st->spring_damping = strtod(v, NULL); st->use_spring = 1; }
-        else if (strcmp(k, "z_index") == 0) { st->z_index = atoi(v); }
-        else if (strcmp(k, "position") == 0) { st->position = (strcmp(v, "absolute") == 0) ? NUI_POS_ABSOLUTE : NUI_POS_RELATIVE; }
-        else if (strcmp(k, "top") == 0) { st->has_top = 1; st->top = strtod(v, NULL); }
-        else if (strcmp(k, "right") == 0) { st->has_right = 1; st->right = strtod(v, NULL); }
-        else if (strcmp(k, "bottom") == 0) { st->has_bottom = 1; st->bottom = strtod(v, NULL); }
-        else if (strcmp(k, "left") == 0) { st->has_left = 1; st->left = strtod(v, NULL); }
-        else if (strcmp(k, "overflow") == 0) {
-            if (strcmp(v, "hidden") == 0) st->overflow_x = st->overflow_y = NUI_OVERFLOW_HIDDEN;
-            else if (strcmp(v, "scroll") == 0 || strcmp(v, "auto") == 0) { st->overflow_x = NUI_OVERFLOW_HIDDEN; st->overflow_y = NUI_OVERFLOW_SCROLL; }
-        }
-        else if (strcmp(k, "shadow") == 0) {
-            char tmp[32];
-            snprintf(tmp, sizeof(tmp), "shadow-%s", v);
-            nui_apply_tw_token(st, tmp, is_dark, is_hovered, is_pressed, is_focused);
-        }
-        else if (strcmp(k, "bg_gradient") == 0) {
-            /* Format: "135deg,#6366f1,#ec4899" or "#6366f1,#ec4899" */
-            char gbuf[160];
-            size_t gl = strlen(v);
-            if (gl >= sizeof(gbuf)) gl = sizeof(gbuf) - 1;
-            memcpy(gbuf, v, gl); gbuf[gl] = '\0';
-            char *p1 = strchr(gbuf, ',');
-            if (p1) {
-                *p1 = '\0';
-                char *p2 = strchr(p1 + 1, ',');
-                if (p2) {
-                    *p2 = '\0';
-                    st->grad_angle = strtod(gbuf, NULL);
-                    if (nui_parse_color_token(p1 + 1, &col)) st->grad_from = col;
-                    if (nui_parse_color_token(p2 + 1, &col)) st->grad_to = col;
-                    st->has_grad = 1;
-                } else {
-                    if (nui_parse_color_token(gbuf, &col)) st->grad_from = col;
-                    if (nui_parse_color_token(p1 + 1, &col)) st->grad_to = col;
-                    st->has_grad = 1;
-                }
+        if (strcmp(k, "gap") == 0) {
+            st->gap_x = st->gap_y = strtod(v, NULL);
+        } else if (strcmp(k, "gap_x") == 0) {
+            st->gap_x = strtod(v, NULL);
+        } else if (strcmp(k, "gap_y") == 0) {
+            st->gap_y = strtod(v, NULL);
+        } else if (strcmp(k, "cols") == 0) {
+            int c = atoi(v);
+            if (c >= 1) {
+                st->display = NUI_DISPLAY_GRID;
+                st->grid_cols = c;
             }
         }
     }
+}
+
+/* Generational frame-arena tracking for transient `Style` values built inside `render()` */
+static void nui_track_frame_style(NuiStyleSpec *spec) {
+    NuiWindow *win = g_nui_tracking_win;
+    if (!win || !spec) return;
+    if (win->frame_style_len >= win->frame_style_cap) {
+        win->frame_style_cap = win->frame_style_cap ? win->frame_style_cap * 2 : 64;
+        win->frame_styles = (NuiStyleSpec **)realloc(
+            win->frame_styles, (size_t)win->frame_style_cap * sizeof(NuiStyleSpec *)
+        );
+    }
+    win->frame_styles[win->frame_style_len++] = spec;
+}
+
+static void nui_win_sweep_frame_styles(NuiWindow *win, int keep_len) {
+    if (!win) return;
+    for (int i = keep_len; i < win->frame_style_len; i++) {
+        nui_style_spec_destroy(win->frame_styles[i]);
+        free(win->frame_styles[i]);
+    }
+    win->frame_style_len = keep_len;
 }
 
 /* ---------- Retained Element Lifecycle & Reconciler ---------- */
@@ -1486,11 +1339,11 @@ static void nui_elem_destroy(NuiWindow *win, NuiElem *el) {
         el->native_aux = NULL;
     }
     nui_canvas_destroy(&el->canvas);
+    nui_style_spec_destroy(&el->style_spec);
     if (el->source) grace_ui_free(el->source);
     free(el->tag);
     free(el->id);
     free(el->key);
-    free(el->cls);
     free(el->text);
     free(el->value);
     free(el->placeholder);
@@ -1578,8 +1431,10 @@ static int nui_win_effective_dark(NuiWindow *win) {
 static void nui_resolve_elem_style(NuiWindow *win, NuiElem *el, const NuiStyle *parent_st) {
     int is_dark = nui_win_effective_dark(win);
     nui_style_init_defaults(&el->style, el->tag, el->kind, is_dark, parent_st);
-    nui_apply_class_string(&el->style, el->cls, is_dark, el->hovered, el->pressed, el->focused);
-    nui_apply_explicit_props(&el->style, el->source, is_dark, el->hovered, el->pressed, el->focused);
+    if (el->has_style_spec) {
+        nui_style_apply_spec(&el->style, &el->style_spec, is_dark, el->hovered, el->pressed, el->focused);
+    }
+    nui_apply_container_props(&el->style, el->source);
     if (el->disabled) el->style.opacity *= 0.5;
     nui_sync_anim_targets(el);
 }
@@ -1621,8 +1476,14 @@ static NuiElem *nui_reconcile(NuiWindow *win, NuiElem *old_el, GraceUiNode *node
     el->kind = nui_kind_from_tag(node->tag);
     nui_set_str(&el->tag, node->tag);
     nui_set_str(&el->id, node->id);
-    nui_set_str(&el->cls, node->cls);
     nui_set_str(&el->key, nui_node_prop_ref(node, "key"));
+    if (node->style) {
+        nui_style_spec_copy_into(&el->style_spec, (const NuiStyleSpec *)node->style);
+        el->has_style_spec = 1;
+    } else {
+        nui_style_spec_destroy(&el->style_spec);
+        el->has_style_spec = 0;
+    }
     nui_set_str(&el->aria_label, nui_node_prop_ref(node, "aria-label"));
     nui_set_str(&el->placeholder, nui_node_prop_ref(node, "placeholder"));
     nui_set_str(&el->src, nui_node_prop_ref(node, "src"));
@@ -2271,6 +2132,7 @@ static int64_t nui_count_active_anims(NuiElem *el) {
 static void nui_win_rebuild(NuiWindow *win) {
     if (!win || !win->render_cb) return;
     win->render_count++;
+    int style_mark = win->frame_style_len;
     NuiWindow *prev_track = g_nui_tracking_win;
     g_nui_tracking_win = win;
     int64_t raw = nui_call_closure0(win->render_cb);
@@ -2280,6 +2142,7 @@ static void nui_win_rebuild(NuiWindow *win) {
     win->dirty = 0;
     win->root = nui_reconcile(win, win->root, tree, NULL, NULL);
     if (tree) grace_ui_free(tree);
+    nui_win_sweep_frame_styles(win, style_mark);
     nui_win_perform_layout(win);
     if (!win->headless) {
         if (nui_count_active_anims(win->root) > 0) nui_plat_win_ensure_anim(win);
@@ -2640,23 +2503,625 @@ void grace_nui_batch(int64_t cb_i64) {
     }
 }
 
-char *grace_nui_color_hex(int64_t r, int64_t g, int64_t b) {
-    int rr = (int)(r < 0 ? 0 : (r > 255 ? 255 : r));
-    int gg = (int)(g < 0 ? 0 : (g > 255 ? 255 : g));
-    int bb = (int)(b < 0 ? 0 : (b > 255 ? 255 : b));
-    char buf[16];
-    snprintf(buf, sizeof(buf), "#%02x%02x%02x", rr, gg, bb);
-    return nui_strdup(buf);
+/* ---------- Color C ABI (`Color`) ---------- */
+
+int64_t grace_nui_color_hex(int64_t rgb) {
+    uint32_t u = (uint32_t)rgb;
+    return nui_color_pack_u8((int)((u >> 16) & 0xFF), (int)((u >> 8) & 0xFF), (int)(u & 0xFF), 255);
 }
 
-char *grace_nui_rgba(int64_t r, int64_t g, int64_t b, int64_t a_bits) {
-    int rr = (int)(r < 0 ? 0 : (r > 255 ? 255 : r));
-    int gg = (int)(g < 0 ? 0 : (g > 255 ? 255 : g));
-    int bb = (int)(b < 0 ? 0 : (b > 255 ? 255 : b));
-    double a = nui_clampd(nui_bits_to_f64(a_bits), 0.0, 1.0);
-    char buf[48];
-    snprintf(buf, sizeof(buf), "rgba(%d,%d,%d,%.3f)", rr, gg, bb, a);
-    return nui_strdup(buf);
+int64_t grace_nui_color_hexa(int64_t rgba) {
+    uint32_t u = (uint32_t)rgba;
+    return nui_color_pack_u8((int)((u >> 24) & 0xFF), (int)((u >> 16) & 0xFF), (int)((u >> 8) & 0xFF), (int)(u & 0xFF));
+}
+
+int64_t grace_nui_color_rgb(int64_t r, int64_t g, int64_t b) {
+    return nui_color_pack_u8((int)r, (int)g, (int)b, 255);
+}
+
+int64_t grace_nui_color_rgba(int64_t r, int64_t g, int64_t b, int64_t a_bits) {
+    int a = (int)llround(nui_clampd(nui_bits_to_f64(a_bits), 0.0, 1.0) * 255.0);
+    return nui_color_pack_u8((int)r, (int)g, (int)b, a);
+}
+
+int64_t grace_nui_color_parse(const char *s) {
+    return nui_color_parse_str(s);
+}
+
+int64_t grace_nui_color_alpha(int64_t color, int64_t a_bits) {
+    uint64_t v = (uint64_t)color;
+    int r = (int)((v >> 24) & 0xFF);
+    int g = (int)((v >> 16) & 0xFF);
+    int b = (int)((v >> 8)  & 0xFF);
+    int a = (int)llround(nui_clampd(nui_bits_to_f64(a_bits), 0.0, 1.0) * 255.0);
+    return nui_color_pack_u8(r, g, b, a);
+}
+
+/* ---------- Immutable Style Builder C ABI (`Style`) ---------- */
+
+static NuiStyleSpec *nui_style_clone(void *sp) {
+    NuiStyleSpec *out = (NuiStyleSpec *)calloc(1, sizeof(NuiStyleSpec));
+    if (sp) nui_style_spec_copy_into(out, (const NuiStyleSpec *)sp);
+    nui_track_frame_style(out);
+    return out;
+}
+
+static uint8_t nui_parse_justify_str(const char *mode) {
+    if (!mode) return NUI_JUSTIFY_START;
+    if (strcmp(mode, "center") == 0)  return NUI_JUSTIFY_CENTER;
+    if (strcmp(mode, "end") == 0)     return NUI_JUSTIFY_END;
+    if (strcmp(mode, "between") == 0) return NUI_JUSTIFY_BETWEEN;
+    if (strcmp(mode, "around") == 0)  return NUI_JUSTIFY_AROUND;
+    if (strcmp(mode, "evenly") == 0)  return NUI_JUSTIFY_EVENLY;
+    return NUI_JUSTIFY_START;
+}
+
+static uint8_t nui_parse_align_str(const char *mode, uint8_t fallback) {
+    if (!mode) return fallback;
+    if (strcmp(mode, "start") == 0)   return NUI_ALIGN_START;
+    if (strcmp(mode, "center") == 0)  return NUI_ALIGN_CENTER;
+    if (strcmp(mode, "end") == 0)     return NUI_ALIGN_END;
+    if (strcmp(mode, "stretch") == 0) return NUI_ALIGN_STRETCH;
+    if (strcmp(mode, "auto") == 0)    return NUI_ALIGN_AUTO;
+    return fallback;
+}
+
+static void nui_style_merge_state_slot(NuiStyleSpec *out, int slot, const NuiStyleBase *src) {
+    if (!out || !src || src->mask == 0 || slot < 0 || slot >= NUI_ST_COUNT) return;
+    if (!out->states[slot]) {
+        out->states[slot] = (NuiStyleBase *)calloc(1, sizeof(NuiStyleBase));
+    }
+    nui_style_base_merge(out->states[slot], src);
+}
+
+void *grace_nui_style_new(void) {
+    return nui_style_clone(NULL);
+}
+
+void *grace_nui_style_merge(void *a_p, void *b_p) {
+    NuiStyleSpec *out = nui_style_clone(a_p);
+    const NuiStyleSpec *b = (const NuiStyleSpec *)b_p;
+    if (b) {
+        nui_style_base_merge(&out->base, &b->base);
+        for (int i = 0; i < NUI_ST_COUNT; i++) {
+            if (b->states[i]) nui_style_merge_state_slot(out, i, b->states[i]);
+        }
+    }
+    return out;
+}
+
+void *grace_nui_style_w(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.w_kind = NUI_DIM_PX; out->base.w_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_W);
+    return out;
+}
+
+void *grace_nui_style_h(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.h_kind = NUI_DIM_PX; out->base.h_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_H);
+    return out;
+}
+
+void *grace_nui_style_size(void *sp, int64_t w_bits, int64_t h_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.w_kind = NUI_DIM_PX; out->base.w_val = (float)nui_bits_to_f64(w_bits);
+    out->base.h_kind = NUI_DIM_PX; out->base.h_val = (float)nui_bits_to_f64(h_bits);
+    out->base.mask |= NUI_SM(NUI_SB_W) | NUI_SM(NUI_SB_H);
+    return out;
+}
+
+void *grace_nui_style_w_pct(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.w_kind = NUI_DIM_PCT; out->base.w_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_W);
+    return out;
+}
+
+void *grace_nui_style_h_pct(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.h_kind = NUI_DIM_PCT; out->base.h_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_H);
+    return out;
+}
+
+void *grace_nui_style_w_full(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.w_kind = NUI_DIM_PCT; out->base.w_val = 100.0f;
+    out->base.mask |= NUI_SM(NUI_SB_W);
+    return out;
+}
+
+void *grace_nui_style_h_full(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.h_kind = NUI_DIM_PCT; out->base.h_val = 100.0f;
+    out->base.mask |= NUI_SM(NUI_SB_H);
+    return out;
+}
+
+void *grace_nui_style_fill(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.w_kind = NUI_DIM_PCT; out->base.w_val = 100.0f;
+    out->base.h_kind = NUI_DIM_PCT; out->base.h_val = 100.0f;
+    out->base.mask |= NUI_SM(NUI_SB_W) | NUI_SM(NUI_SB_H);
+    return out;
+}
+
+void *grace_nui_style_min_w(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.min_w_kind = NUI_DIM_PX; out->base.min_w_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MIN_W);
+    return out;
+}
+
+void *grace_nui_style_max_w(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.max_w_kind = NUI_DIM_PX; out->base.max_w_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MAX_W);
+    return out;
+}
+
+void *grace_nui_style_min_h(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.min_h_kind = NUI_DIM_PX; out->base.min_h_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MIN_H);
+    return out;
+}
+
+void *grace_nui_style_max_h(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.max_h_kind = NUI_DIM_PX; out->base.max_h_val = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MAX_H);
+    return out;
+}
+
+void *grace_nui_style_p(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.pad[0] = out->base.pad[1] = out->base.pad[2] = out->base.pad[3] = v;
+    out->base.mask |= NUI_SM(NUI_SB_PT) | NUI_SM(NUI_SB_PR) | NUI_SM(NUI_SB_PB) | NUI_SM(NUI_SB_PL);
+    return out;
+}
+
+void *grace_nui_style_px(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.pad[1] = out->base.pad[3] = v;
+    out->base.mask |= NUI_SM(NUI_SB_PR) | NUI_SM(NUI_SB_PL);
+    return out;
+}
+
+void *grace_nui_style_py(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.pad[0] = out->base.pad[2] = v;
+    out->base.mask |= NUI_SM(NUI_SB_PT) | NUI_SM(NUI_SB_PB);
+    return out;
+}
+
+void *grace_nui_style_pt(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.pad[0] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_PT);
+    return out;
+}
+
+void *grace_nui_style_pr(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.pad[1] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_PR);
+    return out;
+}
+
+void *grace_nui_style_pb(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.pad[2] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_PB);
+    return out;
+}
+
+void *grace_nui_style_pl(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.pad[3] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_PL);
+    return out;
+}
+
+void *grace_nui_style_m(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.margin[0] = out->base.margin[1] = out->base.margin[2] = out->base.margin[3] = v;
+    out->base.mask |= NUI_SM(NUI_SB_MT) | NUI_SM(NUI_SB_MR) | NUI_SM(NUI_SB_MB) | NUI_SM(NUI_SB_ML);
+    return out;
+}
+
+void *grace_nui_style_mx(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.margin[1] = out->base.margin[3] = v;
+    out->base.mask |= NUI_SM(NUI_SB_MR) | NUI_SM(NUI_SB_ML);
+    return out;
+}
+
+void *grace_nui_style_my(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.margin[0] = out->base.margin[2] = v;
+    out->base.mask |= NUI_SM(NUI_SB_MT) | NUI_SM(NUI_SB_MB);
+    return out;
+}
+
+void *grace_nui_style_mt(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.margin[0] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MT);
+    return out;
+}
+
+void *grace_nui_style_mr(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.margin[1] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MR);
+    return out;
+}
+
+void *grace_nui_style_mb(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.margin[2] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_MB);
+    return out;
+}
+
+void *grace_nui_style_ml(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.margin[3] = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_ML);
+    return out;
+}
+
+void *grace_nui_style_gap(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.gap_x = out->base.gap_y = v;
+    out->base.mask |= NUI_SM(NUI_SB_GAP_X) | NUI_SM(NUI_SB_GAP_Y);
+    return out;
+}
+
+void *grace_nui_style_gap_xy(void *sp, int64_t gx_bits, int64_t gy_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.gap_x = (float)nui_bits_to_f64(gx_bits);
+    out->base.gap_y = (float)nui_bits_to_f64(gy_bits);
+    out->base.mask |= NUI_SM(NUI_SB_GAP_X) | NUI_SM(NUI_SB_GAP_Y);
+    return out;
+}
+
+void *grace_nui_style_flex(void *sp, int64_t g_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float g = (float)nui_bits_to_f64(g_bits);
+    out->base.flex_grow = g;
+    out->base.flex_shrink = g > 0.0f ? 1.0f : 0.0f;
+    out->base.flex_basis_kind = NUI_DIM_PX;
+    out->base.flex_basis_val = 0.0f;
+    out->base.mask |= NUI_SM(NUI_SB_FLEX_GROW) | NUI_SM(NUI_SB_FLEX_SHRINK) | NUI_SM(NUI_SB_FLEX_BASIS);
+    return out;
+}
+
+void *grace_nui_style_grow(void *sp, int64_t g_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.flex_grow = (float)nui_bits_to_f64(g_bits);
+    out->base.mask |= NUI_SM(NUI_SB_FLEX_GROW);
+    return out;
+}
+
+void *grace_nui_style_shrink(void *sp, int64_t g_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.flex_shrink = (float)nui_bits_to_f64(g_bits);
+    out->base.mask |= NUI_SM(NUI_SB_FLEX_SHRINK);
+    return out;
+}
+
+void *grace_nui_style_dir(void *sp, int64_t dir) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.dir = (uint8_t)dir;
+    out->base.mask |= NUI_SM(NUI_SB_DIR);
+    return out;
+}
+
+void *grace_nui_style_wrap(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.wrap = 1;
+    out->base.mask |= NUI_SM(NUI_SB_WRAP);
+    return out;
+}
+
+void *grace_nui_style_justify(void *sp, const char *mode) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.justify = nui_parse_justify_str(mode);
+    out->base.mask |= NUI_SM(NUI_SB_JUSTIFY);
+    return out;
+}
+
+void *grace_nui_style_items(void *sp, const char *mode) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.align_items = nui_parse_align_str(mode, NUI_ALIGN_STRETCH);
+    out->base.mask |= NUI_SM(NUI_SB_ALIGN_ITEMS);
+    return out;
+}
+
+void *grace_nui_style_align_self(void *sp, const char *mode) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.align_self = nui_parse_align_str(mode, NUI_ALIGN_AUTO);
+    out->base.mask |= NUI_SM(NUI_SB_ALIGN_SELF);
+    return out;
+}
+
+void *grace_nui_style_center(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.justify = NUI_JUSTIFY_CENTER;
+    out->base.align_items = NUI_ALIGN_CENTER;
+    out->base.mask |= NUI_SM(NUI_SB_JUSTIFY) | NUI_SM(NUI_SB_ALIGN_ITEMS);
+    return out;
+}
+
+void *grace_nui_style_pos(void *sp, int64_t pos) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.position = pos ? NUI_POS_ABSOLUTE : NUI_POS_RELATIVE;
+    out->base.mask |= NUI_SM(NUI_SB_POSITION);
+    return out;
+}
+
+void *grace_nui_style_top(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.top = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_TOP);
+    return out;
+}
+
+void *grace_nui_style_right(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.right = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_RIGHT);
+    return out;
+}
+
+void *grace_nui_style_bottom(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.bottom = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_BOTTOM);
+    return out;
+}
+
+void *grace_nui_style_left(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.left = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_LEFT);
+    return out;
+}
+
+void *grace_nui_style_inset(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float v = (float)nui_bits_to_f64(v_bits);
+    out->base.top = out->base.right = out->base.bottom = out->base.left = v;
+    out->base.mask |= NUI_SM(NUI_SB_TOP) | NUI_SM(NUI_SB_RIGHT) | NUI_SM(NUI_SB_BOTTOM) | NUI_SM(NUI_SB_LEFT);
+    return out;
+}
+
+void *grace_nui_style_z_index(void *sp, int64_t z) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.z_index = (int32_t)z;
+    out->base.mask |= NUI_SM(NUI_SB_Z_INDEX);
+    return out;
+}
+
+void *grace_nui_style_hidden(void *sp, int64_t v) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.hidden = v ? 1 : 0;
+    out->base.mask |= NUI_SM(NUI_SB_HIDDEN);
+    return out;
+}
+
+void *grace_nui_style_overflow(void *sp, int64_t mode) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.overflow_mode = (uint8_t)mode;
+    out->base.mask |= NUI_SM(NUI_SB_OVERFLOW);
+    return out;
+}
+
+void *grace_nui_style_cursor_pointer(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.cursor_pointer = 1;
+    out->base.mask |= NUI_SM(NUI_SB_CURSOR_PTR);
+    return out;
+}
+
+void *grace_nui_style_pointer_none(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.pointer_none = 1;
+    out->base.mask |= NUI_SM(NUI_SB_POINTER_NONE);
+    return out;
+}
+
+void *grace_nui_style_bg(void *sp, int64_t col) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.bg = col;
+    out->base.mask = (out->base.mask & ~NUI_SM(NUI_SB_GRAD)) | NUI_SM(NUI_SB_BG);
+    return out;
+}
+
+void *grace_nui_style_bg_gradient(void *sp, int64_t angle_bits, int64_t c1, int64_t c2) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.grad_angle = (float)nui_bits_to_f64(angle_bits);
+    out->base.grad_from = c1;
+    out->base.grad_to = c2;
+    out->base.mask = (out->base.mask & ~NUI_SM(NUI_SB_BG)) | NUI_SM(NUI_SB_GRAD);
+    return out;
+}
+
+void *grace_nui_style_color(void *sp, int64_t col) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.color = col;
+    out->base.mask |= NUI_SM(NUI_SB_COLOR);
+    return out;
+}
+
+void *grace_nui_style_radius(void *sp, int64_t r_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.radius = (float)nui_bits_to_f64(r_bits);
+    out->base.radius_full = 0;
+    out->base.mask |= NUI_SM(NUI_SB_RADIUS);
+    return out;
+}
+
+void *grace_nui_style_radius_full(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.radius_full = 1;
+    out->base.mask |= NUI_SM(NUI_SB_RADIUS);
+    return out;
+}
+
+void *grace_nui_style_border(void *sp, int64_t w_bits, int64_t col) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    float w = (float)nui_bits_to_f64(w_bits);
+    out->base.border_w[0] = out->base.border_w[1] = out->base.border_w[2] = out->base.border_w[3] = w;
+    out->base.border_color = col;
+    out->base.mask |= NUI_SM(NUI_SB_BORDER_T) | NUI_SM(NUI_SB_BORDER_R) | NUI_SM(NUI_SB_BORDER_B) |
+                      NUI_SM(NUI_SB_BORDER_L) | NUI_SM(NUI_SB_BORDER_COLOR);
+    return out;
+}
+
+void *grace_nui_style_border_side(void *sp, int64_t side, int64_t w_bits, int64_t col) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    if (side >= 0 && side <= 3) {
+        out->base.border_w[side] = (float)nui_bits_to_f64(w_bits);
+        out->base.border_color = col;
+        out->base.mask |= NUI_SM(NUI_SB_BORDER_T + (int)side) | NUI_SM(NUI_SB_BORDER_COLOR);
+    }
+    return out;
+}
+
+void *grace_nui_style_border_color(void *sp, int64_t col) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.border_color = col;
+    out->base.mask |= NUI_SM(NUI_SB_BORDER_COLOR);
+    return out;
+}
+
+void *grace_nui_style_shadow(void *sp, int64_t x_bits, int64_t y_bits, int64_t blur_bits, int64_t col) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.shadow_mode = 4;
+    out->base.shadow_x = (float)nui_bits_to_f64(x_bits);
+    out->base.shadow_y = (float)nui_bits_to_f64(y_bits);
+    out->base.shadow_blur = (float)nui_bits_to_f64(blur_bits);
+    out->base.shadow_color = col;
+    out->base.mask |= NUI_SM(NUI_SB_SHADOW);
+    return out;
+}
+
+void *grace_nui_style_shadow_preset(void *sp, int64_t preset) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.shadow_mode = (uint8_t)(preset < 0 ? 0 : (preset > 3 ? 3 : preset));
+    out->base.mask |= NUI_SM(NUI_SB_SHADOW);
+    return out;
+}
+
+void *grace_nui_style_font_size(void *sp, int64_t px_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.font_size = (float)nui_bits_to_f64(px_bits);
+    out->base.mask |= NUI_SM(NUI_SB_FONT_SIZE);
+    return out;
+}
+
+void *grace_nui_style_font_weight(void *sp, int64_t w) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.font_weight = (int32_t)w;
+    out->base.mask |= NUI_SM(NUI_SB_FONT_WEIGHT);
+    return out;
+}
+
+void *grace_nui_style_font_mono(void *sp, int64_t mono) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.font_mono = mono ? 1 : 0;
+    out->base.mask |= NUI_SM(NUI_SB_FONT_MONO);
+    return out;
+}
+
+void *grace_nui_style_text_align(void *sp, const char *align) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    if (align && strcmp(align, "center") == 0) out->base.text_align = NUI_TEXT_CENTER;
+    else if (align && strcmp(align, "right") == 0) out->base.text_align = NUI_TEXT_RIGHT;
+    else out->base.text_align = NUI_TEXT_LEFT;
+    out->base.mask |= NUI_SM(NUI_SB_TEXT_ALIGN);
+    return out;
+}
+
+void *grace_nui_style_truncate(void *sp) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.truncate = 1;
+    out->base.mask |= NUI_SM(NUI_SB_TRUNCATE);
+    return out;
+}
+
+void *grace_nui_style_opacity(void *sp, int64_t a_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.opacity = (float)nui_clampd(nui_bits_to_f64(a_bits), 0.0, 1.0);
+    out->base.mask |= NUI_SM(NUI_SB_OPACITY);
+    return out;
+}
+
+void *grace_nui_style_scale(void *sp, int64_t v_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.scale = (float)nui_bits_to_f64(v_bits);
+    out->base.mask |= NUI_SM(NUI_SB_SCALE);
+    return out;
+}
+
+void *grace_nui_style_translate(void *sp, int64_t x_bits, int64_t y_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.translate_x = (float)nui_bits_to_f64(x_bits);
+    out->base.translate_y = (float)nui_bits_to_f64(y_bits);
+    out->base.mask |= NUI_SM(NUI_SB_TRANSLATE);
+    return out;
+}
+
+void *grace_nui_style_rotate(void *sp, int64_t deg_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.rotate_deg = (float)nui_bits_to_f64(deg_bits);
+    out->base.mask |= NUI_SM(NUI_SB_ROTATE);
+    return out;
+}
+
+void *grace_nui_style_transition(void *sp, int64_t ms_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.transition_ms = (float)nui_bits_to_f64(ms_bits);
+    out->base.mask |= NUI_SM(NUI_SB_TRANSITION);
+    return out;
+}
+
+void *grace_nui_style_spring(void *sp, int64_t stiff_bits, int64_t damp_bits) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    out->base.use_spring = 1;
+    out->base.spring_stiffness = (float)nui_bits_to_f64(stiff_bits);
+    out->base.spring_damping = (float)nui_bits_to_f64(damp_bits);
+    out->base.mask |= NUI_SM(NUI_SB_SPRING);
+    return out;
+}
+
+void *grace_nui_style_state(void *sp, int64_t kind, void *sub_p) {
+    NuiStyleSpec *out = nui_style_clone(sp);
+    const NuiStyleSpec *sub = (const NuiStyleSpec *)sub_p;
+    if (!sub || kind < 0 || kind > 4) return out;
+    nui_style_merge_state_slot(out, (int)kind, &sub->base);
+    if (kind == NUI_ST_DARK) {
+        if (sub->states[NUI_ST_HOVER])  nui_style_merge_state_slot(out, NUI_ST_DARK_HOVER,  sub->states[NUI_ST_HOVER]);
+        if (sub->states[NUI_ST_ACTIVE]) nui_style_merge_state_slot(out, NUI_ST_DARK_ACTIVE, sub->states[NUI_ST_ACTIVE]);
+        if (sub->states[NUI_ST_FOCUS])  nui_style_merge_state_slot(out, NUI_ST_DARK_FOCUS,  sub->states[NUI_ST_FOCUS]);
+    } else if (kind == NUI_ST_LIGHT) {
+        if (sub->states[NUI_ST_HOVER])  nui_style_merge_state_slot(out, NUI_ST_LIGHT_HOVER,  sub->states[NUI_ST_HOVER]);
+        if (sub->states[NUI_ST_ACTIVE]) nui_style_merge_state_slot(out, NUI_ST_LIGHT_ACTIVE, sub->states[NUI_ST_ACTIVE]);
+        if (sub->states[NUI_ST_FOCUS])  nui_style_merge_state_slot(out, NUI_ST_LIGHT_FOCUS,  sub->states[NUI_ST_FOCUS]);
+    }
+    return out;
 }
 
 /* ---------- App ---------- */
@@ -3330,98 +3795,98 @@ void grace_nui_strsig_on_change(void *sp, int64_t cb_i64) {
 int64_t grace_nui_canvas_width(void *cp) { return nui_f64_to_bits(cp ? ((NuiCanvas *)cp)->width : 0.0); }
 int64_t grace_nui_canvas_height(void *cp) { return nui_f64_to_bits(cp ? ((NuiCanvas *)cp)->height : 0.0); }
 
-void grace_nui_canvas_clear(void *cp, const char *color) {
+void grace_nui_canvas_clear(void *cp, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_CLEAR);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_fill_rect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, const char *color) {
+void grace_nui_canvas_fill_rect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_FILL_RECT);
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
     cmd->c = nui_bits_to_f64(w); cmd->d = nui_bits_to_f64(h);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_stroke_rect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t lw, const char *color) {
+void grace_nui_canvas_stroke_rect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t lw, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_STROKE_RECT);
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
     cmd->c = nui_bits_to_f64(w); cmd->d = nui_bits_to_f64(h);
     cmd->e = nui_bits_to_f64(lw);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_fill_rrect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, const char *color) {
+void grace_nui_canvas_fill_rrect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_FILL_RRECT);
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
     cmd->c = nui_bits_to_f64(w); cmd->d = nui_bits_to_f64(h);
     cmd->e = nui_bits_to_f64(r);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_stroke_rrect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t lw, const char *color) {
+void grace_nui_canvas_stroke_rrect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t lw, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_STROKE_RRECT);
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
     cmd->c = nui_bits_to_f64(w); cmd->d = nui_bits_to_f64(h);
     cmd->e = nui_bits_to_f64(r); cmd->f = nui_bits_to_f64(lw);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_fill_circle(void *cp, int64_t cx, int64_t cy, int64_t r, const char *color) {
+void grace_nui_canvas_fill_circle(void *cp, int64_t cx, int64_t cy, int64_t r, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_FILL_CIRCLE);
     cmd->a = nui_bits_to_f64(cx); cmd->b = nui_bits_to_f64(cy); cmd->c = nui_bits_to_f64(r);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_stroke_circle(void *cp, int64_t cx, int64_t cy, int64_t r, int64_t lw, const char *color) {
+void grace_nui_canvas_stroke_circle(void *cp, int64_t cx, int64_t cy, int64_t r, int64_t lw, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_STROKE_CIRCLE);
     cmd->a = nui_bits_to_f64(cx); cmd->b = nui_bits_to_f64(cy);
     cmd->c = nui_bits_to_f64(r); cmd->d = nui_bits_to_f64(lw);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_line(void *cp, int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t lw, const char *color) {
+void grace_nui_canvas_line(void *cp, int64_t x1, int64_t y1, int64_t x2, int64_t y2, int64_t lw, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_LINE);
     cmd->a = nui_bits_to_f64(x1); cmd->b = nui_bits_to_f64(y1);
     cmd->c = nui_bits_to_f64(x2); cmd->d = nui_bits_to_f64(y2);
     cmd->e = nui_bits_to_f64(lw);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_fill_grad_rect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, const char *c1, const char *c2, int64_t angle) {
+void grace_nui_canvas_fill_grad_rect(void *cp, int64_t x, int64_t y, int64_t w, int64_t h, int64_t r, int64_t c1, int64_t c2, int64_t angle) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_FILL_GRAD_RECT);
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
     cmd->c = nui_bits_to_f64(w); cmd->d = nui_bits_to_f64(h);
     cmd->e = nui_bits_to_f64(r); cmd->f = nui_bits_to_f64(angle);
-    nui_parse_color_token(c1, &cmd->col1);
-    nui_parse_color_token(c2, &cmd->col2);
+    cmd->col1 = nui_color_unpack(c1);
+    cmd->col2 = nui_color_unpack(c2);
 }
 
-void grace_nui_canvas_fill_text(void *cp, int64_t x, int64_t y, const char *text, int64_t fs, const char *color) {
+void grace_nui_canvas_fill_text(void *cp, int64_t x, int64_t y, const char *text, int64_t fs, int64_t color) {
     NuiCanvas *cv = (NuiCanvas *)cp;
     if (!cv) return;
     NuiCanvasCmd *cmd = nui_canvas_push(cv, NUI_COP_FILL_TEXT);
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
     cmd->c = nui_bits_to_f64(fs);
     cmd->text = nui_strdup(text);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
 void grace_nui_canvas_begin_path(void *cp) { if (cp) nui_canvas_push((NuiCanvas *)cp, NUI_COP_BEGIN_PATH); }
@@ -3441,17 +3906,17 @@ void grace_nui_canvas_line_to(void *cp, int64_t x, int64_t y) {
     cmd->a = nui_bits_to_f64(x); cmd->b = nui_bits_to_f64(y);
 }
 
-void grace_nui_canvas_fill_path(void *cp, const char *color) {
+void grace_nui_canvas_fill_path(void *cp, int64_t color) {
     if (!cp) return;
     NuiCanvasCmd *cmd = nui_canvas_push((NuiCanvas *)cp, NUI_COP_FILL_PATH);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
-void grace_nui_canvas_stroke_path(void *cp, int64_t lw, const char *color) {
+void grace_nui_canvas_stroke_path(void *cp, int64_t lw, int64_t color) {
     if (!cp) return;
     NuiCanvasCmd *cmd = nui_canvas_push((NuiCanvas *)cp, NUI_COP_STROKE_PATH);
     cmd->a = nui_bits_to_f64(lw);
-    nui_parse_color_token(color, &cmd->col1);
+    cmd->col1 = nui_color_unpack(color);
 }
 
 void grace_nui_canvas_translate(void *cp, int64_t dx, int64_t dy) {

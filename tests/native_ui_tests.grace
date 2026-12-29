@@ -1,47 +1,85 @@
 // tests/native_ui_tests.grace — Deterministic End-to-End Tests for Grace Native UI (`std.ui`).
 //
-// Verifies Flexbox/Grid/ZStack layout, Tailwind CSS utilities, dark/light variants,
-// fine-grained Signals + batching, keyed reconciler state preservation, spring/easing
-// animations, interactive controls, ScrollView, 2D Canvas, WebView IPC, keyboard events,
-// timers, and JSON layout inspection — all running headlessly in milliseconds!
+// Verifies immutable order-independent `Style` & packed `Color`, `.merge()`, dynamic runtime values,
+// container `gap:` / `Grid(cols: ...)`, Flexbox/Grid/ZStack layout, built-in `.hover()`/`.dark()`/
+// `.light()` overrides, fine-grained Signals + batching, keyed reconciliation, spring/easing
+// animations, interactive controls, ScrollView, 2D Canvas, WebView IPC, keyboard events, timers,
+// and JSON layout inspection — all running headlessly in milliseconds!
 
 use std.str
 use std.ui
-use std.ui.{App, Window, Signal, StrSignal, UiCanvas, UiEvent}
+use std.ui.{App, Window, Signal, StrSignal, Color, Style, UiCanvas, UiEvent}
 use std.web.{UiNode}
 
-test "ui dsl supports f64 props and capturing closures" {
-    let sig = Signal.new(10)
-    let tree = ui {
-        VStack#card(opacity: 0.75, scale: 1.25) {
-            Button#btn(on_click: || { let _ = sig.add(5) }) { "Add 5" }
+test "immutable style composition, order independence, and dynamic values" {
+    let dyn_w = Signal.from_f64(240.0)
+    let dyn_hex = StrSignal.new("#6366f1")
+    let app = App.new("StyleTest")
+    let win = app.window("StyleTest", 800, 500)
+
+    // Reusable immutable base style created once outside render()
+    let base_box = Style.new().p(16).radius(12).bg(Color.hex(0x18181b))
+
+    win.render(|| {
+        let w = dyn_w.get_f64()
+        let col = Color.parse(dyn_hex.get())
+        // Order-independent box model: p() before bg() == bg() before p()
+        let order_a = Style.new().size(180, 60).p(12).bg(col).radius(8)
+        let order_b = Style.new().radius(8).bg(col).p(12).size(180, 60)
+        // Immutable derivations from shared `base_box` + `.merge()`
+        let left_card = base_box.w(w).h(80)
+        let right_card = base_box.merge(Style.new().size(140, 80).bg(Color.rgb(52, 211, 153)))
+
+        ui {
+            VStack#root(gap: 12, style: Style.new().fill().p(20)) {
+                HStack(gap: 16) {
+                    Box#left(style: left_card) { Text { "Left" } }
+                    Box#right(style: right_card) { Text { "Right" } }
+                }
+                HStack(gap: 10) {
+                    Box#oa(style: order_a) { Text { "A" } }
+                    Box#ob(style: order_b) { Text { "B" } }
+                }
+            }
         }
-    }
-    assert tree.prop_f64("opacity", 1.0) > 0.74
-    assert tree.prop_f64("opacity", 1.0) < 0.76
-    assert tree.prop_f64("scale", 1.0) > 1.24
-    assert sig.get() == 10
+    })
+    win.mount_headless()
+
+    assert win.box_w("left") == 240.0
+    assert win.box_h("left") == 80.0
+    assert win.box_w("right") == 140.0
+    assert win.box_x("right") == win.box_x("left") + 240.0 + 16.0
+    assert win.box_w("oa") == win.box_w("ob")
+    assert win.box_h("oa") == win.box_h("ob")
+    assert win.box_y("oa") == win.box_y("left") + 80.0 + 12.0
+
+    // Runtime arbitrary dynamic update (no static class list!)
+    dyn_w.set_f64(317.5)
+    dyn_hex.set("rgba(236, 72, 153, 0.8)")
+    win.step(16)
+    assert win.box_w("left") == 317.5
+    assert win.box_w("right") == 140.0
 }
 
-test "flexbox, css grid, and zstack absolute layout geometry" {
+test "flexbox, css grid, container gap, and zstack absolute layout geometry" {
     let app = App.new("LayoutTest")
     let win = app.window("LayoutTest", 1000, 600)
     win.render(|| {
         ui {
-            HStack#root(class: "w-full h-full") {
-                VStack#sidebar(class: "w-50 h-full p-4 gap-2") {
+            HStack#root(style: Style.new().fill()) {
+                VStack#sidebar(gap: 8, style: Style.new().w(200).h_full().p(16)) {
                     Text#s1 { "Sidebar" }
                 }
-                VStack#main(class: "flex-1 h-full p-5 gap-4") {
+                VStack#main(gap: 16, style: Style.new().flex(1).h_full().p(20)) {
                     Grid#cards(cols: 3, gap: 12) {
-                        Box#c1(h: 80)
-                        Box#c2(h: 80)
-                        Box#c3(h: 80)
-                        Box#c4(h: 100)
+                        Box#c1(style: Style.new().h(80))
+                        Box#c2(style: Style.new().h(80))
+                        Box#c3(style: Style.new().h(80))
+                        Box#c4(style: Style.new().h(100))
                     }
-                    ZStack#stage(class: "flex-1 relative") {
-                        Box#base(class: "w-full h-full")
-                        Box#badge(position: "absolute", top: 12, right: 16, w: 120, h: 32, z_index: 10)
+                    ZStack#stage(style: Style.new().flex(1).relative()) {
+                        Box#base(style: Style.new().fill())
+                        Box#badge(style: Style.new().absolute().top(12).right(16).size(120, 32).z_index(10))
                     }
                 }
             }
@@ -49,7 +87,6 @@ test "flexbox, css grid, and zstack absolute layout geometry" {
     })
     win.mount_headless()
 
-    // Sidebar width: w-50 => 50 * 4 = 200px, main flex-1 => 800px
     assert win.box_x("sidebar") == 0.0
     assert win.box_w("sidebar") == 200.0
     assert win.box_h("sidebar") == 600.0
@@ -88,9 +125,9 @@ test "fine-grained signals, batch coalescing, and button clicks" {
         let c = count.get()
         let l = label.get()
         ui {
-            VStack#root(class: "w-full h-full p-6 gap-4") {
+            VStack#root(gap: 16, style: Style.new().fill().p(24)) {
                 Text#out { "$l: $c" }
-                Button#inc(w: 140, h: 40, on_click: || {
+                Button#inc(style: Style.new().size(140, 40), on_click: || {
                     let _ = count.add(1)
                     label.set("Clicked")
                 }) { "Increment" }
@@ -127,25 +164,26 @@ test "interactive switch, checkbox, slider, input, spring animations, and scroll
 
     let app = App.new("ControlsTest")
     let win = app.window("ControlsTest", 800, 500)
+    let row_style = Style.new().w_full().h(48).radius(10).bg(Color.hex(0x27272a))
     win.render(|| {
         let is_on = on.get_bool()
         let is_ag = agreed.get_bool()
         let v = vol.get_f64()
         let q = query.get()
         ui {
-            VStack#root(class: "w-full h-full p-4 gap-3") {
-                HStack(class: "gap-4 items-center") {
+            VStack#root(gap: 12, style: Style.new().fill().p(16)) {
+                HStack(gap: 16, style: Style.new().items("center")) {
                     Switch#sw(checked: is_on, on_toggle: |c| { on.set_bool(c) })
                     Checkbox#cb(checked: is_ag, on_toggle: |c| { agreed.set_bool(c) })
-                    Slider#sl(w: 200, min: 0, max: 100, value: v, on_slide: |nv| { vol.set_f64(nv) })
+                    Slider#sl(style: Style.new().w(200), min: 0, max: 100, value: v, on_slide: |nv| { vol.set_f64(nv) })
                 }
-                Input#search(w: 300, value: q, placeholder: "Search...",
+                Input#search(style: Style.new().w(300), value: q, placeholder: "Search...",
                     on_change: |s| { query.set(s) },
                     on_submit: |s| { submitted.set(s) }
                 )
-                ScrollView#list(class: "flex-1 p-2 gap-2") {
+                ScrollView#list(gap: 8, style: Style.new().flex(1).p(8)) {
                     for i in 0..20 {
-                        Box(key: "row-$i", h: 48, class: "w-full rounded-lg bg-zinc-800") {
+                        Box(key: "row-$i", style: row_style) {
                             Text { "Item $i" }
                         }
                     }
@@ -192,7 +230,7 @@ test "interactive switch, checkbox, slider, input, spring animations, and scroll
     assert str.contains(win.layout_json(), "\"scroll_y\":140.00")
 }
 
-test "webview bidirectional ipc, canvas, keyboard shortcuts, and timers" {
+test "webview bidirectional ipc, canvas with typed colors, keyboard shortcuts, and timers" {
     let last_msg = StrSignal.new("")
     let last_key = StrSignal.new("")
     let ticks = Signal.new(0)
@@ -211,18 +249,18 @@ test "webview bidirectional ipc, canvas, keyboard shortcuts, and timers" {
 
     win.render(|| {
         ui {
-            VStack#root(class: "w-full h-full p-4 gap-3") {
+            VStack#root(gap: 12, style: Style.new().fill().p(16)) {
                 WebView#wv(
                     url: "https://grace.egoist.dev",
-                    class: "flex-1 rounded-xl",
+                    style: Style.new().flex(1).radius(14),
                     on_message: |m| { last_msg.set(m) }
                 )
-                Canvas#cv(h: 120, on_draw: |ctx| {
+                Canvas#cv(style: Style.new().h(120), on_draw: |ctx| {
                     let _ = draws.add(1)
-                    ctx.clear("#09090b")
-                    ctx.fill_rounded_rect(8.0, 8.0, 100.0, 40.0, 8.0, "#6366f1")
-                    ctx.fill_circle(160.0, 40.0, 20.0, "#ec4899")
-                    ctx.fill_text(16.0, 60.0, "Grace Canvas", 14.0, "#ffffff")
+                    ctx.clear(Color.hex(0x09090b))
+                    ctx.fill_rounded_rect(8.0, 8.0, 100.0, 40.0, 8.0, Color.hex(0x6366f1))
+                    ctx.fill_circle(160.0, 40.0, 20.0, Color.rgba(236, 72, 153, 0.9))
+                    ctx.fill_text(16.0, 60.0, "Grace Canvas", 14.0, Color.white())
                 })
             }
         }
@@ -245,14 +283,11 @@ test "webview bidirectional ipc, canvas, keyboard shortcuts, and timers" {
     let _ = app.run_frames(5, 20)
     assert ticks.get() == 5
 
-    // Color helpers & backend query
-    assert str.eq(ui.color_hex(99, 102, 241), "#6366f1")
-    assert str.starts_with(ui.rgba(99, 102, 241, 0.5), "rgba(99,102,241,0.5")
     assert str.len(ui.backend()) > 0
     let _ = draws.get()
 }
 
-test "hover transitions, dark/light theme toggle, textarea, and keyed reconciliation" {
+test "hover/dark/light style overrides, textarea, and keyed reconciliation" {
     let hovered = Signal.from_bool(false)
     let reversed = Signal.from_bool(false)
     let notes = StrSignal.new("initial")
@@ -261,27 +296,36 @@ test "hover transitions, dark/light theme toggle, textarea, and keyed reconcilia
     let win = app.window("StateTest", 720, 480)
     win.set_theme("dark")
 
+    let root_st = Style.new()
+        .fill().p(16).bg(Color.hex(0xfafafa))
+        .dark(Style.new().bg(Color.hex(0x09090b)))
+
+    let hover_btn_st = Style.new()
+        .size(160, 40).radius(10)
+        .bg(Color.hex(0xe4e4e7)).transition(150)
+        .hover(Style.new().bg(Color.hex(0x4f46e5)).scale(1.04))
+        .dark(Style.new().bg(Color.hex(0x27272a)).hover(Style.new().bg(Color.hex(0x6366f1)).scale(1.05)))
+
     win.render(|| {
         let rev = reversed.get_bool()
         let txt = notes.get()
         ui {
-            VStack#root(class: "w-full h-full p-4 gap-3 bg-zinc-50 dark:bg-zinc-950") {
-                HStack(class: "gap-3 items-center") {
+            VStack#root(gap: 12, style: root_st) {
+                HStack(gap: 12, style: Style.new().items("center")) {
                     Button#hover-btn(
-                        w: 160, h: 40,
-                        class: "rounded-lg bg-zinc-200 dark:bg-zinc-800 hover:bg-indigo-600 transition duration-150",
+                        style: hover_btn_st,
                         on_hover: |h| { hovered.set_bool(h) }
                     ) { "Hover Me" }
-                    Badge#pill(class: "bg-indigo-600 text-white") { "v1" }
+                    Badge#pill(style: Style.new().bg(Color.hex(0x4f46e5)).color(Color.white())) { "v1" }
                 }
-                TextArea#notes(value: txt, h: 90, on_change: |v| { notes.set(v) })
-                VStack#keyed(class: "gap-2") {
+                TextArea#notes(value: txt, style: Style.new().h(90), on_change: |v| { notes.set(v) })
+                VStack#keyed(gap: 8) {
                     if !rev {
-                        Box#k1(key: "alpha", h: 30) { Text { "Alpha" } }
-                        Box#k2(key: "beta", h: 30) { Text { "Beta" } }
+                        Box#k1(key: "alpha", style: Style.new().h(30)) { Text { "Alpha" } }
+                        Box#k2(key: "beta", style: Style.new().h(30)) { Text { "Beta" } }
                     } else {
-                        Box#k2(key: "beta", h: 30) { Text { "Beta" } }
-                        Box#k1(key: "alpha", h: 30) { Text { "Alpha" } }
+                        Box#k2(key: "beta", style: Style.new().h(30)) { Text { "Beta" } }
+                        Box#k1(key: "alpha", style: Style.new().h(30)) { Text { "Alpha" } }
                     }
                 }
             }
@@ -298,6 +342,7 @@ test "hover transitions, dark/light theme toggle, textarea, and keyed reconcilia
     assert win.active_animations() > 0
     let _ = app.run_frames(20, 16)
     assert win.active_animations() == 0
+    assert str.contains(win.layout_json(), "\"scale\":1.050")
     win.hover_at(1.0, 1.0)
     assert !hovered.get_bool()
 

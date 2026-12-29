@@ -203,6 +203,7 @@ typedef struct GraceUiNode {
     GraceUiFnProp *fn_props;
     int64_t fn_prop_len;
     int64_t fn_prop_cap;
+    void *style;
     struct GraceUiNode **children;
     int64_t child_len;
     int64_t child_cap;
@@ -360,6 +361,10 @@ int64_t grace_ui_prop_f64(GraceUiNode *n, const char *key, int64_t def_bits) {
     int64_t out = 0;
     memcpy(&out, &d, sizeof(double));
     return out;
+}
+
+void grace_ui_set_style(GraceUiNode *n, void *style) {
+    if (n) n->style = style;
 }
 
 void grace_ui_append_child(GraceUiNode *parent, GraceUiNode *child) {

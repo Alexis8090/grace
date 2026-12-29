@@ -1,11 +1,12 @@
 // examples/native_ui_studio.grace — Grace Native UI Flagship Showcase ("Grace Studio")
 //
 // Demonstrates everything that makes Grace Native UI beat nsh.dev:
-//   - Compile-time `ui { ... }` DSL + Tailwind utility classes + dark/light mode
+//   - Compile-time `ui { ... }` DSL + order-independent zero-parsing `Style` & `Color` values
+//   - Built-in `.hover()`, `.active()`, `.focus()`, `.dark()`, `.light()` & `.merge()` composition
+//   - Clean container `gap:` ergonomics (`VStack(gap: 16)`, `HStack(gap: 12)`, `Grid(cols: 3, gap: 14)`)
 //   - Fine-grained reactive `Signal` & `StrSignal` with zero JS VM and zero GC
-//   - Flexbox + CSS Grid + ZStack layered compositing
 //   - Spring-physics Switch, Checkbox, Slider, Progress bar & native OS Input
-//   - High-DPI 2D vector `Canvas` with animated real-time waveform & gradient bars
+//   - High-DPI 2D vector `Canvas` with typed `Color` gradient bars & live waveform
 //   - Embedded native `<WebView>` (WebKitGTK 6.0 on Linux / WKWebView on macOS)
 //     with rounded clipping, JS<->Grace `window.grace.postMessage()` IPC, AND a
 //     floating native Grace overlay badge composited cleanly on top!
@@ -20,7 +21,7 @@ use std.str
 use std.sys
 use std.fs
 use std.ui
-use std.ui.{App, Window, Signal, StrSignal, UiCanvas, UiEvent}
+use std.ui.{App, Window, Signal, StrSignal, Color, Style, UiCanvas, UiEvent}
 use std.web.{UiNode}
 
 fn webview_demo_html(dark: bool) -> str {
@@ -59,31 +60,37 @@ fn webview_demo_html(dark: bool) -> str {
     }
 }
 
-fn nav_button(id: str, label: str, active: bool, dark: bool, on_press: fn()) -> UiNode {
-    let cls = if active {
-        "w-full px-3 py-2.5 rounded-lg bg-indigo-600 text-white font-semibold justify-start"
-    } else if dark {
-        "w-full px-3 py-2.5 rounded-lg hover:bg-zinc-800 text-zinc-300 font-medium justify-start"
+fn nav_button(id: str, label: str, active: bool, on_press: fn()) -> UiNode {
+    let base = Style.new().w_full().px(12).py(10).radius(10).justify("start")
+    let st = if active {
+        base.bg(Color.hex(0x4f46e5)).color(Color.white()).semibold()
     } else {
-        "w-full px-3 py-2.5 rounded-lg hover:bg-zinc-200 text-zinc-700 font-medium justify-start"
+        base.color(Color.hex(0x3f3f46)).medium()
+            .hover(Style.new().bg(Color.hex(0xe4e4e7)))
+            .dark(
+                Style.new()
+                    .color(Color.hex(0xd4d4d8))
+                    .hover(Style.new().bg(Color.hex(0x27272a)))
+            )
     }
     ui {
-        Button(id: id, class: cls, on_click: on_press) { { label } }
+        Button(id: id, style: st, on_click: on_press) { { label } }
     }
 }
 
-fn metric_card(title: str, value: str, sub: str, accent: str, dark: bool) -> UiNode {
-    let card_cls = if dark {
-        "p-4 rounded-xl bg-zinc-900 border border-zinc-800 shadow-sm gap-1"
-    } else {
-        "p-4 rounded-xl bg-white border border-zinc-200 shadow-sm gap-1"
-    }
-    let sub_cls = if dark { "text-xs text-zinc-400" } else { "text-xs text-zinc-500" }
+fn metric_card(title: str, value: str, sub: str, accent: Color) -> UiNode {
+    let card_st = Style.new()
+        .p(16).radius(14)
+        .bg(Color.white()).border(1, Color.hex(0xe4e4e7)).shadow_sm()
+        .dark(Style.new().bg(Color.hex(0x18181b)).border(1, Color.hex(0x27272a)))
+    let sub_st = Style.new()
+        .font_size(11.5).color(Color.hex(0x71717a))
+        .dark(Style.new().color(Color.hex(0xa1a1aa)))
     ui {
-        VStack(class: card_cls) {
-            Text(class: sub_cls) { { title } }
-            Text(class: "text-2xl font-bold", color: accent) { { value } }
-            Text(class: sub_cls) { { sub } }
+        VStack(gap: 4, style: card_st) {
+            Text(style: sub_st) { { title } }
+            Text(style: Style.new().font_size(24).bold().color(accent)) { { value } }
+            Text(style: sub_st) { { sub } }
         }
     }
 }
@@ -108,6 +115,77 @@ fn main() -> i64 {
     let backend_name = app.backend()
     let has_wv = app.is_webview_available()
     let wv_label = if has_wv { "Native WebView Ready" } else { "WebView Fallback" }
+
+    // Reusable design-system styles — allocated once, zero per-frame string parsing!
+    let root_style = Style.new()
+        .fill().bg(Color.hex(0xfafafa)).color(Color.hex(0x18181b))
+        .dark(Style.new().bg(Color.hex(0x09090b)).color(Color.hex(0xf4f4f5)))
+
+    let side_style = Style.new()
+        .w(240).h_full().p(16)
+        .bg(Color.hex(0xf4f4f5)).border_r(1, Color.hex(0xe4e4e7))
+        .dark(Style.new().bg(Color.hex(0x18181b)).border_r(1, Color.hex(0x27272a)))
+
+    let side_card_style = Style.new()
+        .p(12).radius(14)
+        .bg(Color.white()).border(1, Color.hex(0xe4e4e7))
+        .dark(Style.new().bg(Color.hex(0x09090b)).border(1, Color.hex(0x27272a)))
+
+    let panel_style = Style.new()
+        .p(20).radius(18)
+        .bg(Color.white()).border(1, Color.hex(0xe4e4e7)).shadow_md()
+        .dark(Style.new().bg(Color.hex(0x18181b)).border(1, Color.hex(0x27272a)))
+
+    let muted_style = Style.new()
+        .font_size(11.5).color(Color.hex(0x71717a))
+        .dark(Style.new().color(Color.hex(0xa1a1aa)))
+
+    let btn_primary = Style.new()
+        .px(16).py(8).radius(10)
+        .bg(Color.hex(0x4f46e5)).color(Color.white()).semibold()
+        .hover(Style.new().bg(Color.hex(0x6366f1)))
+
+    let btn_sec = Style.new()
+        .px(14).py(8).radius(10)
+        .bg(Color.hex(0xe4e4e7)).color(Color.hex(0x18181b))
+        .hover(Style.new().bg(Color.hex(0xd4d4d8)))
+        .dark(
+            Style.new()
+                .bg(Color.hex(0x27272a)).color(Color.hex(0xf4f4f5))
+                .hover(Style.new().bg(Color.hex(0x3f3f46)))
+        )
+
+    let input_style = Style.new()
+        .w(320).radius(10)
+        .bg(Color.hex(0xfafafa)).border(1, Color.hex(0xd4d4d8)).color(Color.hex(0x18181b))
+        .dark(Style.new().bg(Color.hex(0x09090b)).border(1, Color.hex(0x3f3f46)).color(Color.hex(0xf4f4f5)))
+        .focus(Style.new().border_color(Color.hex(0x6366f1)))
+
+    let hero_style = Style.new()
+        .p(24).radius(18)
+        .bg_gradient(135, Color.hex(0x4f46e5), Color.hex(0x9333ea))
+        .shadow_lg()
+
+    let logo_style = Style.new()
+        .size(28, 28).radius(10).center()
+        .bg_gradient(135, Color.hex(0x6366f1), Color.hex(0xec4899))
+
+    let canvas_style = Style.new()
+        .w_full().h(380).radius(14)
+        .border(1, Color.hex(0xe4e4e7))
+        .dark(Style.new().border(1, Color.hex(0x27272a)))
+
+    let wv_stage_style = Style.new()
+        .flex(1).min_h(480).relative().radius(18).overflow_hidden()
+        .border(1, Color.hex(0xe4e4e7))
+        .dark(Style.new().border(1, Color.hex(0x27272a)))
+
+    let overlay_style = Style.new()
+        .absolute().top(14).right(14).z_index(20)
+        .px(12).py(6).radius_full().items("center")
+        .bg(Color.hex(0x09090b).alpha(0.85))
+        .border(1, Color.hex(0x6366f1).alpha(0.6))
+        .shadow_lg()
 
     // Parse optional `--screenshot-dir <dir>` for automated visual verification
     var shot_dir: str = ""
@@ -153,122 +231,115 @@ fn main() -> i64 {
         let st_txt = status_msg.get()
         let rcount = win.render_count()
 
-        let root_cls = if dark { "w-full h-full bg-zinc-950 text-zinc-100" } else { "w-full h-full bg-zinc-50 text-zinc-900" }
-        let side_cls = if dark { "w-60 h-full p-4 gap-2 bg-zinc-900 border-r border-zinc-800" } else { "w-60 h-full p-4 gap-2 bg-zinc-100 border-r border-zinc-200" }
-        let panel_cls = if dark { "p-5 rounded-2xl bg-zinc-900 border border-zinc-800 gap-4 shadow-md" } else { "p-5 rounded-2xl bg-white border border-zinc-200 gap-4 shadow-md" }
-        let muted_cls = if dark { "text-xs text-zinc-400" } else { "text-xs text-zinc-500" }
-        let btn_sec = if dark { "px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100" } else { "px-3.5 py-2 rounded-lg bg-zinc-200 hover:bg-zinc-300 text-zinc-900" }
-        let input_cls = if dark { "w-80 rounded-lg bg-zinc-950 border border-zinc-700 focus:border-indigo-500 text-zinc-100" } else { "w-80 rounded-lg bg-zinc-50 border border-zinc-300 focus:border-indigo-500 text-zinc-900" }
-
         ui {
-            HStack#root(class: root_cls) {
+            HStack#root(style: root_style) {
                 // Sidebar
-                VStack#sidebar(class: side_cls) {
-                    HStack(class: "items-center gap-2.5 pb-3") {
-                        Box(w: 28, h: 28, class: "rounded-lg bg-gradient-to-br from-indigo-500 to-pink-500 items-center justify-center") {
-                            Text(class: "text-sm font-bold text-white") { "G" }
+                VStack#sidebar(gap: 8, style: side_style) {
+                    HStack(gap: 10, style: Style.new().items("center").pb(12)) {
+                        Box(style: logo_style) {
+                            Text(style: Style.new().font_size(13).bold().color(Color.white())) { "G" }
                         }
-                        VStack(class: "gap-0") {
-                            Text(class: "text-base font-bold") { "Grace Studio" }
-                            Text(class: muted_cls) { "Native UI • $backend_name" }
+                        VStack(gap: 0) {
+                            Text(style: Style.new().font_size(14.5).bold()) { "Grace Studio" }
+                            Text(style: muted_style) { "Native UI • $backend_name" }
                         }
                     }
-                    Divider(class: "mb-1")
+                    Divider(style: Style.new().mb(4))
 
-                    @nav_button("nav-overview", "Overview & Controls", active_tab == 0, dark, || { tab.set(0) })
-                    @nav_button("nav-canvas",   "2D Vector Canvas",    active_tab == 1, dark, || { tab.set(1) })
-                    @nav_button("nav-webview",  "Embedded WebView",    active_tab == 2, dark, || { tab.set(2) })
+                    @nav_button("nav-overview", "Overview & Controls", active_tab == 0, || { tab.set(0) })
+                    @nav_button("nav-canvas",   "2D Vector Canvas",    active_tab == 1, || { tab.set(1) })
+                    @nav_button("nav-webview",  "Embedded WebView",    active_tab == 2, || { tab.set(2) })
 
                     Spacer
 
-                    VStack(class: if dark { "p-3 rounded-xl bg-zinc-950 border border-zinc-800 gap-2.5" } else { "p-3 rounded-xl bg-white border border-zinc-200 gap-2.5" }) {
-                        HStack(class: "justify-between items-center") {
-                            Text(class: "text-sm font-medium") { "Dark Theme" }
+                    VStack(gap: 10, style: side_card_style) {
+                        HStack(style: Style.new().justify("between").items("center")) {
+                            Text(style: Style.new().font_size(13).medium()) { "Dark Theme" }
                             Switch#theme-sw(checked: dark, on_toggle: |v| {
                                 dark_sig.set_bool(v)
                                 win.set_theme(if v { "dark" } else { "light" })
                             })
                         }
-                        Text(class: muted_cls) { "Status: $st_txt" }
-                        Text(class: muted_cls) { "Backend: $backend_name • $wv_label" }
+                        Text(style: muted_style) { "Status: $st_txt" }
+                        Text(style: muted_style) { "Backend: $backend_name • $wv_label" }
                     }
                 }
 
                 // Main Content Area
-                ScrollView#content(class: "flex-1 h-full p-7 gap-5") {
+                ScrollView#content(gap: 20, style: Style.new().flex(1).h_full().p(28)) {
                     if active_tab == 0 {
                         // Hero Banner
-                        VStack(class: "p-6 rounded-2xl bg-gradient-to-br from-indigo-600 to-purple-600 shadow-lg gap-2") {
-                            HStack(class: "justify-between items-center") {
-                                Badge(class: "bg-white/20 text-white") { "100% NATIVE GRACE • ZERO JS VM" }
-                                Badge(class: "bg-black/25 text-white") { "Renders: $rcount" }
+                        VStack(gap: 8, style: hero_style) {
+                            HStack(style: Style.new().justify("between").items("center")) {
+                                Badge(style: Style.new().bg(Color.white().alpha(0.2)).color(Color.white())) { "100% NATIVE GRACE • ZERO JS VM" }
+                                Badge(style: Style.new().bg(Color.black().alpha(0.25)).color(Color.white())) { "Renders: $rcount" }
                             }
-                            Text(class: "text-3xl font-bold text-white") { "Hello, $nm!" }
-                            Text(class: "text-sm text-indigo-100") { "Compiled directly to native LLVM machine code with GDK 4 / GSK on Linux and AppKit / CoreText / WKWebView on macOS." }
+                            Text(style: Style.new().font_size(30).bold().color(Color.white())) { "Hello, $nm!" }
+                            Text(style: Style.new().font_size(13).color(Color.hex(0xe0e7ff))) { "Compiled directly to native LLVM machine code with GDK 4 / GSK on Linux and AppKit / CoreText / WKWebView on macOS." }
                         }
 
                         // Metric Grid (CSS Grid 3 columns)
                         Grid(cols: 3, gap: 14) {
-                            @metric_card("Signal Counter", "$c", "Fine-grained reactive state", "#818cf8", dark)
-                            @metric_card("Slider Power", "$sv_int%", "Spring-interpolated progress", "#34d399", dark)
-                            @metric_card("Platform Shell", backend_name, wv_label, "#f472b6", dark)
+                            @metric_card("Signal Counter", "$c", "Fine-grained reactive state", Color.hex(0x818cf8))
+                            @metric_card("Slider Power", "$sv_int%", "Spring-interpolated progress", Color.hex(0x34d399))
+                            @metric_card("Platform Shell", backend_name, wv_label, Color.hex(0xf472b6))
                         }
 
                         // Interactive Controls Panel
-                        VStack(class: panel_cls) {
-                            Text(class: "text-lg font-semibold") { "Interactive Controls & Native Inputs" }
-                            HStack(class: "gap-3 items-center") {
-                                Button#dec(class: btn_sec, on_click: || { let _ = count.add(-1) }) { "-1" }
-                                Button#inc(class: "px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold", on_click: || { let _ = count.add(1) }) { "+1 Increment" }
-                                Button#reset(class: btn_sec, on_click: || { count.set(42); slider_val.set_f64(68.0); status_msg.set("Reset") }) { "Reset" }
+                        VStack(gap: 16, style: panel_style) {
+                            Text(style: Style.new().font_size(17).semibold()) { "Interactive Controls & Native Inputs" }
+                            HStack(gap: 12, style: Style.new().items("center")) {
+                                Button#dec(style: btn_sec, on_click: || { let _ = count.add(-1) }) { "-1" }
+                                Button#inc(style: btn_primary, on_click: || { let _ = count.add(1) }) { "+1 Increment" }
+                                Button#reset(style: btn_sec, on_click: || { count.set(42); slider_val.set_f64(68.0); status_msg.set("Reset") }) { "Reset" }
                                 Spacer
-                                Button#copy(class: btn_sec, on_click: || {
+                                Button#copy(style: btn_sec, on_click: || {
                                     app.clipboard_set("Grace Studio count=$c")
                                     status_msg.set("Copied to clipboard!")
                                 }) { "Copy Summary" }
                             }
 
-                            HStack(class: "gap-6 items-center") {
-                                VStack(class: "gap-1.5") {
-                                    Text(class: muted_cls) { "Live Native TextField (StrSignal)" }
+                            HStack(gap: 24, style: Style.new().items("center")) {
+                                VStack(gap: 6) {
+                                    Text(style: muted_style) { "Live Native TextField (StrSignal)" }
                                     Input#name-input(
                                         value: nm,
                                         placeholder: "Enter title...",
-                                        class: input_cls,
+                                        style: input_style,
                                         on_change: |v| { name_sig.set(v) },
                                         on_submit: |v| { status_msg.set(str.concat("Submitted: ", v)) }
                                     )
                                 }
-                                VStack(class: "flex-1 gap-2") {
-                                    HStack(class: "justify-between items-center") {
-                                        Text(class: muted_cls) { "Animated Progress & Slider ($sv_int%)" }
-                                        HStack(class: "gap-3 items-center") {
+                                VStack(gap: 8, style: Style.new().flex(1)) {
+                                    HStack(style: Style.new().justify("between").items("center")) {
+                                        Text(style: muted_style) { "Animated Progress & Slider ($sv_int%)" }
+                                        HStack(gap: 12, style: Style.new().items("center")) {
                                             Switch#spr-sw(checked: spr, on_toggle: |v| { spring_on.set_bool(v) })
                                             Checkbox#ag-cb(checked: ag, on_toggle: |v| { agree.set_bool(v) })
                                         }
                                     }
-                                    Slider#power-slider(class: "w-full", min: 0, max: 100, value: sv, on_slide: |v| { slider_val.set_f64(v) })
-                                    Progress#power-bar(class: "w-full", value: sv, max: 100, color: "#6366f1")
+                                    Slider#power-slider(style: Style.new().w_full(), min: 0, max: 100, value: sv, on_slide: |v| { slider_val.set_f64(v) })
+                                    Progress#power-bar(style: Style.new().w_full().color(Color.hex(0x6366f1)), value: sv, max: 100)
                                 }
                             }
                         }
                     } else if active_tab == 1 {
                         // 2D Vector Canvas Tab
-                        VStack(class: panel_cls) {
-                            HStack(class: "justify-between items-center") {
-                                VStack(class: "gap-0.5") {
-                                    Text(class: "text-xl font-bold") { "High-DPI Native 2D Vector Canvas" }
-                                    Text(class: muted_cls) { "Rendered natively via Cairo/GSK (Linux) and CoreGraphics (macOS) with zero WebView overhead." }
+                        VStack(gap: 16, style: panel_style) {
+                            HStack(style: Style.new().justify("between").items("center")) {
+                                VStack(gap: 2) {
+                                    Text(style: Style.new().font_size(20).bold()) { "High-DPI Native 2D Vector Canvas" }
+                                    Text(style: muted_style) { "Rendered natively via Cairo/GSK (Linux) and CoreGraphics (macOS) with zero WebView overhead." }
                                 }
-                                Button(class: "px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white", on_click: || { let _ = phase.add(5) }) { "Step Wave" }
+                                Button(style: btn_primary.px(14), on_click: || { let _ = phase.add(5) }) { "Step Wave" }
                             }
-                            Canvas#viz(class: "w-full rounded-xl border border-zinc-800", h: 380, on_draw: |ctx| {
+                            Canvas#viz(style: canvas_style, on_draw: |ctx| {
                                 let w = ctx.width()
                                 let h = ctx.height()
-                                ctx.clear(if dark { "#09090b" } else { "#f8fafc" })
+                                ctx.clear(if dark { Color.hex(0x09090b) } else { Color.hex(0xf8fafc) })
 
                                 // Subtle grid lines
-                                let grid_col = if dark { "#1e2028" } else { "#e2e8f0" }
+                                let grid_col = if dark { Color.hex(0x1e2028) } else { Color.hex(0xe2e8f0) }
                                 var gy: i64 = 1
                                 while gy < 5 {
                                     let yy = (h / 5.0) * (gy as f64)
@@ -277,6 +348,8 @@ fn main() -> i64 {
                                 }
 
                                 // 12 live gradient spectrum bars
+                                let bar_from = Color.hex(0x6366f1)
+                                let bar_to = Color.hex(0xec4899)
                                 let nbars: i64 = 12
                                 let bar_area = w - 80.0
                                 let slot = bar_area / (nbars as f64)
@@ -287,11 +360,12 @@ fn main() -> i64 {
                                     let bh = 36.0 + wave * (h - 140.0) * (sv / 100.0 + 0.25)
                                     let bx = 40.0 + (bi as f64) * slot + 6.0
                                     let by = h - 48.0 - bh
-                                    ctx.fill_gradient_rect(bx, by, slot - 12.0, bh, 8.0, "#6366f1", "#ec4899", 180.0)
+                                    ctx.fill_gradient_rect(bx, by, slot - 12.0, bh, 8.0, bar_from, bar_to, 180.0)
                                     bi += 1
                                 }
 
                                 // Smooth overlay polyline & glowing nodes
+                                let emerald = Color.hex(0x34d399)
                                 ctx.begin_path()
                                 bi = 0
                                 while bi < nbars {
@@ -302,50 +376,48 @@ fn main() -> i64 {
                                     if bi == 0 { ctx.move_to(px, py) } else { ctx.line_to(px, py) }
                                     bi += 1
                                 }
-                                ctx.stroke_path(2.5, "#34d399")
+                                ctx.stroke_path(2.5, emerald)
                                 bi = 0
                                 while bi < nbars {
                                     let idx = ((bi * 2 + ph + 4) % 16) as f64
                                     let wave = if idx < 8.0 { idx / 8.0 } else { (16.0 - idx) / 8.0 }
                                     let px = 40.0 + (bi as f64) * slot + slot * 0.5
                                     let py = 72.0 + (1.0 - wave) * (h * 0.42)
-                                    ctx.fill_circle(px, py, 4.5, "#34d399")
+                                    ctx.fill_circle(px, py, 4.5, emerald)
                                     bi += 1
                                 }
 
-                                ctx.fill_text(40.0, 22.0, "Grace Native Vector Pipeline • 60/120Hz", 14.0, if dark { "#e4e4e7" } else { "#18181b" })
+                                let fg = if dark { Color.hex(0xe4e4e7) } else { Color.hex(0x18181b) }
+                                ctx.fill_text(40.0, 22.0, "Grace Native Vector Pipeline • 60/120Hz", 14.0, fg)
                             })
                         }
                     } else {
                         // Embedded Native WebView Tab (with rounded corners + floating overlay badge!)
-                        VStack(class: "flex-1 gap-3") {
-                            HStack(class: "justify-between items-center") {
-                                VStack(class: "gap-0.5") {
-                                    Text(class: "text-xl font-bold") { "Embedded Native WebView + Floating Overlay" }
-                                    Text(class: muted_cls) { "IPC Status: $last_wv" }
+                        VStack(gap: 12, style: Style.new().flex(1)) {
+                            HStack(style: Style.new().justify("between").items("center")) {
+                                VStack(gap: 2) {
+                                    Text(style: Style.new().font_size(20).bold()) { "Embedded Native WebView + Floating Overlay" }
+                                    Text(style: muted_style) { "IPC Status: $last_wv" }
                                 }
-                                HStack(class: "gap-2") {
-                                    Button(class: btn_sec, on_click: || {
+                                HStack(gap: 8) {
+                                    Button(style: btn_sec, on_click: || {
                                         win.webview_load_html("browser", webview_demo_html(dark), "https://grace.local/")
                                     }) { "Local Bridge Demo" }
-                                    Button(class: "px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white", on_click: || {
+                                    Button(style: btn_primary.px(14), on_click: || {
                                         win.webview_eval_js("browser", "if(typeof sendPing==='function'){sendPing();}")
                                     }) { "Eval JS Ping" }
                                 }
                             }
-                            ZStack(class: "flex-1 relative rounded-2xl border border-zinc-800 overflow-hidden", min_h: 480) {
+                            ZStack(style: wv_stage_style) {
                                 WebView#browser(
                                     html: webview_demo_html(dark),
-                                    class: "w-full h-full rounded-2xl",
+                                    style: Style.new().fill().radius(18),
                                     on_message: |m| { wv_msg.set(m); status_msg.set(m) }
                                 )
                                 // Floating native Grace badge composited cleanly ABOVE the WebView (zero airspace!)
-                                HStack#wv-overlay(
-                                    position: "absolute", top: 14, right: 14, z_index: 20,
-                                    class: "px-3 py-1.5 rounded-full bg-zinc-950/85 border border-indigo-500/60 shadow-lg items-center gap-2"
-                                ) {
-                                    Box(w: 8, h: 8, class: "rounded-full bg-emerald-400")
-                                    Text(class: "text-xs font-semibold text-white") { "Native Grace Overlay" }
+                                HStack#wv-overlay(gap: 8, style: overlay_style) {
+                                    Box(style: Style.new().size(8, 8).radius_full().bg(Color.hex(0x34d399)))
+                                    Text(style: Style.new().font_size(11.5).semibold().color(Color.white())) { "Native Grace Overlay" }
                                 }
                             }
                         }

@@ -252,7 +252,8 @@ fn sc_walk_node(id: i64, mid: i64) -> bool {
                 }
             } else if str.eq(rn, "HttpServer") || str.eq(rn, "Cli") ||
                 str.eq(rn, "App") || str.eq(rn, "Window") || str.eq(rn, "Signal") ||
-                str.eq(rn, "StrSignal") || str.eq(rn, "UiCanvas") || str.eq(rn, "UiEvent")
+                str.eq(rn, "StrSignal") || str.eq(rn, "UiCanvas") || str.eq(rn, "UiEvent") ||
+                str.eq(rn, "Color") || str.eq(rn, "Style")
             {
                 return sc_reject(str.concat("uses impure host type `", str.concat(rn, "`")))
             } else if str.eq(rn, "Rng") && !str.eq(mth, "seeded") {

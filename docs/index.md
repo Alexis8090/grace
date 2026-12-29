@@ -112,7 +112,7 @@ grace build main.grace --supercompile -o app  # Pure closed program -> 142 B+ ze
 - [Building Native CLI Tools](./guide-cli.html) — Declarative `Cli` flags/options, `Regex`, `fs.walk_dir`, TTY-aware ANSI styling, and CLI unit testing.
 - [HTTP/1.1 Servers, JSON & Clients](./guide-http.html) — Multi-route `HttpServer`, capturing closures, `JsonDoc`/`JsonBuilder`, `Response`, CORS, and loopback tests.
 - [Unified `html` & `ui` View DSL & Wasm32 Islands](./guide-web-ui.html) — Compile-time SSR markup, retained native `UiNode` trees, and zero-Node browser islands.
-- [Native Cross-Platform Desktop UI (`std.ui`)](./guide-native-ui.html) — GPU-accelerated Linux GDK 4 / GTK 4 / GSK + macOS AppKit / CoreText / `WKWebView` apps with Tailwind classes, Signals, 2D Canvas, and deterministic headless testing.
+- [Native Cross-Platform Desktop UI (`std.ui`)](./guide-native-ui.html) — GPU-accelerated Linux GDK 4 / GTK 4 / GSK + macOS AppKit / CoreText / `WKWebView` apps with immutable `Style` & `Color` builders, Signals, 2D Canvas, and deterministic headless testing.
 - [Testing, Diagnostics & `grace doc`](./guide-testing.html) — Native `grace test`, writing `//!`/`///` docs, generating searchable HTML/MD/JSON sites, `fmt`, `lint`, `audit`, and `lsp`.
 - [Builds, Caching & Cross-Compilation](./guide-build.html) — `--supercompile` 142 B+ ELF, `.gmeta` + `.o` early-cutoff caching, `--target` cross-compilation (Linux/macOS/Windows/Wasm32), and portable IR.
 
