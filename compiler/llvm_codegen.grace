@@ -1062,6 +1062,29 @@ fn emit_flat_vec_method(rv: str, ve: str, method: str, call_e: i64) -> str {
         ir_s("  store i64 0, ptr "); ir_ln(lp)
         return "0"
     }
+    if str.eq(method, "set_len") && nargs >= 1 {
+        let nl = emit_expr(g_n_i0[ast_child(call_e, 0)])
+        if g_terminated != 0 { return "0" }
+        let cp = next_tmp()
+        let cv = next_tmp()
+        let ok = next_tmp()
+        let ok_l = next_lbl("fsetlen.ok")
+        let oob_l = next_lbl("fsetlen.oob")
+        ir_s("  "); ir_s(cp); ir_s(" = getelementptr i64, ptr "); ir_s(vp); ir_ln(", i64 2")
+        ir_s("  "); ir_s(cv); ir_s(" = load i64, ptr "); ir_ln(cp)
+        ir_s("  "); ir_s(ok); ir_s(" = icmp ule i64 "); ir_s(nl); ir_s(", "); ir_ln(cv)
+        ir_s("  br i1 "); ir_s(ok); ir_s(", label %"); ir_s(ok_l); ir_s(", label %"); ir_s(oob_l); ir_ln(", !prof !1")
+        ir_s(oob_l); ir_ln(":")
+        let tk = intern_cstr("bounds_check")
+        let tm = intern_cstr("Vec.set_len exceeds capacity")
+        ir_s("  call void @grace_trap(ptr "); ir_s(tk); ir_s(", ptr "); ir_s(tm); ir_ln(")")
+        ir_ln("  unreachable")
+        ir_s(ok_l); ir_ln(":")
+        let lp = next_tmp()
+        ir_s("  "); ir_s(lp); ir_s(" = getelementptr i64, ptr "); ir_s(vp); ir_ln(", i64 1")
+        ir_s("  store i64 "); ir_s(nl); ir_s(", ptr "); ir_ln(lp)
+        return "0"
+    }
     if str.eq(method, "reserve") && nargs >= 1 {
         let ex = emit_expr(g_n_i0[ast_child(call_e, 0)])
         if g_terminated != 0 { return "0" }
@@ -1616,6 +1639,7 @@ fn infer_expr_kind(e: i64) -> i64 {
         }
         if lk_is_bytes(rk) {
             if str.eq(mth, "slice_str") { g_infer_owned = 1; return LK_OWNED_STR }
+            if str.eq(mth, "read_f32_le") || str.eq(mth, "read_f64_le") { g_infer_owned = 0; return LK_FLOAT }
             if str.eq(mth, "slice_eq") || str.eq(mth, "slice_eq_str") || str.eq(mth, "eq") || str.eq(mth, "is_empty") {
                 g_infer_owned = 0; return LK_BOOL
             }
@@ -5412,6 +5436,18 @@ fn emit_expr(e: i64) -> str {
                         if proved { g_elided_bounds += 1 }
                         return emit_simd_load(ssk, bv, ov, str.eq(mth, "load_vec"), proved)
                     }
+                    if (str.eq(mth, "load_i8") || str.eq(mth, "load_u8") || str.eq(mth, "load_i16") || str.eq(mth, "load_u16")) && nargs >= 2 {
+                        let bv = emit_expr(g_n_i0[ast_child(e, 0)])
+                        if g_terminated != 0 { return "zeroinitializer" }
+                        let ov = emit_expr(g_n_i0[ast_child(e, 1)])
+                        if g_terminated != 0 { return "zeroinitializer" }
+                        let proved = g_proved_bounds.contains(ast_span_key(e))
+                        if proved { g_elided_bounds += 1 }
+                        var eb: i64 = 1
+                        if str.eq(mth, "load_i16") || str.eq(mth, "load_u16") { eb = 2 }
+                        let is_s = str.eq(mth, "load_i8") || str.eq(mth, "load_i16")
+                        return emit_simd_load_widen(ssk, bv, ov, eb, is_s, proved)
+                    }
                     if str.eq(mth, "load_str") && nargs >= 2 {
                         let sv = emit_expr(g_n_i0[ast_child(e, 0)])
                         if g_terminated != 0 { return "zeroinitializer" }
@@ -5531,7 +5567,9 @@ fn emit_expr(e: i64) -> str {
             str.eq(mth, "read_u16_le") || str.eq(mth, "read_u16_be") ||
             str.eq(mth, "read_u32_le") || str.eq(mth, "read_u32_be") || str.eq(mth, "read_i32_le") ||
             str.eq(mth, "read_u64_le") || str.eq(mth, "read_u64_be") || str.eq(mth, "read_i64_le") ||
-            str.eq(mth, "write_u16_le") || str.eq(mth, "write_u32_le") || str.eq(mth, "write_u64_le")
+            str.eq(mth, "read_f32_le") || str.eq(mth, "read_f64_le") ||
+            str.eq(mth, "write_u16_le") || str.eq(mth, "write_u32_le") || str.eq(mth, "write_u64_le") ||
+            str.eq(mth, "write_f32_le") || str.eq(mth, "write_f64_le")
         ) {
             let proved = g_proved_bounds.contains(ast_span_key(e))
             if proved { g_elided_bounds += 1 }
@@ -5545,10 +5583,14 @@ fn emit_expr(e: i64) -> str {
             if str.eq(mth, "read_u64_le") { return emit_bytes_wide_load(rv, off, 8, false, false, proved) }
             if str.eq(mth, "read_u64_be") { return emit_bytes_wide_load(rv, off, 8, true, false, proved) }
             if str.eq(mth, "read_i64_le") { return emit_bytes_wide_load(rv, off, 8, false, true, proved) }
+            if str.eq(mth, "read_f32_le") { return emit_bytes_float_load(rv, off, false, proved) }
+            if str.eq(mth, "read_f64_le") { return emit_bytes_float_load(rv, off, true, proved) }
             let wv = emit_expr(g_n_i0[ast_child(e, 1)])
             if g_terminated != 0 { return "0" }
             if str.eq(mth, "write_u16_le") { return emit_bytes_wide_store(rv, off, wv, 2, false, proved) }
             if str.eq(mth, "write_u32_le") { return emit_bytes_wide_store(rv, off, wv, 4, false, proved) }
+            if str.eq(mth, "write_f32_le") { return emit_bytes_float_store(rv, off, wv, false, proved) }
+            if str.eq(mth, "write_f64_le") { return emit_bytes_float_store(rv, off, wv, true, proved) }
             return emit_bytes_wide_store(rv, off, wv, 8, false, proved)
         }
         let is_http_route = rk == LK_HTTP && (
@@ -6400,6 +6442,16 @@ fn try_emit_std_inline_intrinsic(tmod: i64, fn_name: str, av: StrVec) -> str {
         if str.eq(fn_name, "rotr") { return cg_emit_static_stdlib("__rt", "math_rotr", av) }
         if str.eq(fn_name, "saturating_add") { return cg_emit_static_stdlib("__rt", "math_saturating_add", av) }
         if str.eq(fn_name, "saturating_sub") { return cg_emit_static_stdlib("__rt", "math_saturating_sub", av) }
+        if str.eq(fn_name, "sqrt") { return cg_emit_static_stdlib("__rt", "math_sqrt_f64", av) }
+        if str.eq(fn_name, "fabs") { return cg_emit_static_stdlib("__rt", "math_fabs_f64", av) }
+        if str.eq(fn_name, "fma") { return cg_emit_static_stdlib("__rt", "math_fma_f64", av) }
+        if str.eq(fn_name, "fmin") { return cg_emit_static_stdlib("__rt", "math_fmin_f64", av) }
+        if str.eq(fn_name, "fmax") { return cg_emit_static_stdlib("__rt", "math_fmax_f64", av) }
+        if str.eq(fn_name, "f64_to_bits") { return cg_emit_static_stdlib("__rt", "math_f64_to_bits", av) }
+        if str.eq(fn_name, "f64_from_bits") { return cg_emit_static_stdlib("__rt", "math_f64_from_bits", av) }
+        if str.eq(fn_name, "f32_to_bits") { return cg_emit_static_stdlib("__rt", "math_f32_to_bits", av) }
+        if str.eq(fn_name, "f32_from_bits") { return cg_emit_static_stdlib("__rt", "math_f32_from_bits", av) }
+        if str.eq(fn_name, "f16_to_f32") { return cg_emit_static_stdlib("__rt", "math_f16_to_f32", av) }
     } else if str.eq(mk, "std.hint") {
         if str.eq(fn_name, "likely") { return cg_emit_static_stdlib("__rt", "hint_likely", av) }
         if str.eq(fn_name, "unlikely") { return cg_emit_static_stdlib("__rt", "hint_unlikely", av) }
@@ -6407,6 +6459,9 @@ fn try_emit_std_inline_intrinsic(tmod: i64, fn_name: str, av: StrVec) -> str {
         if str.eq(fn_name, "black_box") { return cg_emit_static_stdlib("__rt", "hint_black_box", av) }
         if str.eq(fn_name, "prefetch_read") { return cg_emit_static_stdlib("__rt", "hint_prefetch_read", av) }
         if str.eq(fn_name, "prefetch_write") { return cg_emit_static_stdlib("__rt", "hint_prefetch_write", av) }
+        if str.eq(fn_name, "prefetch_vec_f32") { return cg_emit_static_stdlib("__rt", "hint_prefetch_vec_f32", av) }
+        if str.eq(fn_name, "prefetch_vec_u32") { return cg_emit_static_stdlib("__rt", "hint_prefetch_vec_u32", av) }
+        if str.eq(fn_name, "prefetch_vec_i64") { return cg_emit_static_stdlib("__rt", "hint_prefetch_vec_i64", av) }
         if str.eq(fn_name, "spin_loop") { return "0" }
     } else if str.eq(mk, "std.str") {
         if str.eq(fn_name, "byte_at") { return emit_inline_str_byte_at(av.get(0), av.get(1), false) }

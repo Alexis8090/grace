@@ -84,6 +84,10 @@ impl u8x16 {
     pub fn lane(self, idx: i64) -> i64
     /// Returns a new vector with lane `idx` replaced by `val`.
     pub fn with_lane(self, idx: i64, val: i64) -> u8x16
+    /// Signed 16-lane int8×int8 dot product (`sum(sext(self[i]) * sext(other[i]))`).
+    pub fn dot_i8(self, other: u8x16) -> i64
+    /// Concatenates `self` (low 16 bytes) and `hi` (high 16 bytes) into a `u8x32` (`vinserti128`).
+    pub fn concat(self, hi: u8x16) -> u8x32
 }
 
 impl u8x32 {
@@ -129,6 +133,8 @@ impl u8x32 {
     pub fn lane(self, idx: i64) -> i64
     /// Returns a new vector with lane `idx` replaced by `val`.
     pub fn with_lane(self, idx: i64, val: i64) -> u8x32
+    /// Signed 32-lane int8×int8 dot product (`sum(sext(self[i]) * sext(other[i]))` -> AVX2 `vpmaddwd` / NEON `smull+saddlv`).
+    pub fn dot_i8(self, other: u8x32) -> i64
 }
 
 impl m8x32 {
@@ -170,8 +176,18 @@ impl i32x4 {
     pub fn zero() -> i32x4
     pub fn load(buf: Bytes, off: i64) -> i32x4
     pub fn load_vec(v: Vec[i32], idx: i64) -> i32x4
+    /// Loads 4 signed `i8` bytes from `buf` at `off` and sign-extends to `i32x4`.
+    pub fn load_i8(buf: Bytes, off: i64) -> i32x4
+    /// Loads 4 unsigned `u8` bytes from `buf` at `off` and zero-extends to `i32x4`.
+    pub fn load_u8(buf: Bytes, off: i64) -> i32x4
+    /// Loads 4 signed `i16` values from `buf` at `off` and sign-extends to `i32x4`.
+    pub fn load_i16(buf: Bytes, off: i64) -> i32x4
+    /// Loads 4 unsigned `u16` values from `buf` at `off` and zero-extends to `i32x4`.
+    pub fn load_u16(buf: Bytes, off: i64) -> i32x4
     pub fn store(self, mut buf: Bytes, off: i64)
     pub fn store_vec(self, mut v: Vec[i32], idx: i64)
+    /// Converts 4 signed `i32` lanes to `f32x4` (`cvtdq2ps` / `scvtf`).
+    pub fn to_f32x4(self) -> f32x4
     pub fn eq(self, other: i32x4) -> m32x4
     pub fn lt(self, other: i32x4) -> m32x4
     pub fn gt(self, other: i32x4) -> m32x4
@@ -189,8 +205,18 @@ impl i32x8 {
     pub fn zero() -> i32x8
     pub fn load(buf: Bytes, off: i64) -> i32x8
     pub fn load_vec(v: Vec[i32], idx: i64) -> i32x8
+    /// Loads 8 signed `i8` bytes from `buf` at `off` and sign-extends to `i32x8` (`vpmovsxbd` / `sxtl`).
+    pub fn load_i8(buf: Bytes, off: i64) -> i32x8
+    /// Loads 8 unsigned `u8` bytes from `buf` at `off` and zero-extends to `i32x8` (`vpmovzxbd` / `uxtl`).
+    pub fn load_u8(buf: Bytes, off: i64) -> i32x8
+    /// Loads 8 signed `i16` values from `buf` at `off` and sign-extends to `i32x8` (`vpmovsxwd`).
+    pub fn load_i16(buf: Bytes, off: i64) -> i32x8
+    /// Loads 8 unsigned `u16` values from `buf` at `off` and zero-extends to `i32x8` (`vpmovzxwd`).
+    pub fn load_u16(buf: Bytes, off: i64) -> i32x8
     pub fn store(self, mut buf: Bytes, off: i64)
     pub fn store_vec(self, mut v: Vec[i32], idx: i64)
+    /// Converts 8 signed `i32` lanes to `f32x8` (`vcvtdq2ps` / `scvtf`).
+    pub fn to_f32x8(self) -> f32x8
     pub fn eq(self, other: i32x8) -> m32x8
     pub fn lt(self, other: i32x8) -> m32x8
     pub fn gt(self, other: i32x8) -> m32x8
@@ -201,6 +227,80 @@ impl i32x8 {
     pub fn reduce_max(self) -> i64
     pub fn lane(self, idx: i64) -> i64
     pub fn with_lane(self, idx: i64, val: i64) -> i32x8
+}
+
+impl f32x4 {
+    pub fn splat(v: f64) -> f32x4
+    pub fn zero() -> f32x4
+    pub fn load(buf: Bytes, off: i64) -> f32x4
+    pub fn load_vec(v: Vec[f32], idx: i64) -> f32x4
+    pub fn store(self, mut buf: Bytes, off: i64)
+    pub fn store_vec(self, mut v: Vec[f32], idx: i64)
+    /// Fused multiply-add `self * b + c` (`vfmadd231ps` / `fmla`).
+    pub fn fma(self, b: f32x4, c: f32x4) -> f32x4
+    /// Lane-wise square root (`sqrtps` / `fsqrt`).
+    pub fn sqrt(self) -> f32x4
+    /// Lane-wise absolute value.
+    pub fn abs(self) -> f32x4
+    /// Truncating conversion from `f32x4` to `i32x4`.
+    pub fn to_i32x4(self) -> i32x4
+    pub fn eq(self, other: f32x4) -> m32x4
+    pub fn lt(self, other: f32x4) -> m32x4
+    pub fn gt(self, other: f32x4) -> m32x4
+    pub fn min(self, other: f32x4) -> f32x4
+    pub fn max(self, other: f32x4) -> f32x4
+    pub fn reduce_add(self) -> f64
+    pub fn reduce_min(self) -> f64
+    pub fn reduce_max(self) -> f64
+    pub fn lane(self, idx: i64) -> f64
+    pub fn with_lane(self, idx: i64, val: f64) -> f32x4
+}
+
+impl f32x8 {
+    pub fn splat(v: f64) -> f32x8
+    pub fn zero() -> f32x8
+    pub fn load(buf: Bytes, off: i64) -> f32x8
+    pub fn load_vec(v: Vec[f32], idx: i64) -> f32x8
+    pub fn store(self, mut buf: Bytes, off: i64)
+    pub fn store_vec(self, mut v: Vec[f32], idx: i64)
+    /// Fused multiply-add `self * b + c` (`vfmadd231ps ymm` / 2x NEON `fmla`).
+    pub fn fma(self, b: f32x8, c: f32x8) -> f32x8
+    /// Lane-wise square root (`vsqrtps` / 2x NEON `fsqrt`).
+    pub fn sqrt(self) -> f32x8
+    /// Lane-wise absolute value.
+    pub fn abs(self) -> f32x8
+    /// Truncating conversion from `f32x8` to `i32x8` (`vcvttps2dq` / `fcvtzs`).
+    pub fn to_i32x8(self) -> i32x8
+    pub fn eq(self, other: f32x8) -> m32x8
+    pub fn lt(self, other: f32x8) -> m32x8
+    pub fn gt(self, other: f32x8) -> m32x8
+    pub fn min(self, other: f32x8) -> f32x8
+    pub fn max(self, other: f32x8) -> f32x8
+    pub fn reduce_add(self) -> f64
+    pub fn reduce_min(self) -> f64
+    pub fn reduce_max(self) -> f64
+    pub fn lane(self, idx: i64) -> f64
+    pub fn with_lane(self, idx: i64, val: f64) -> f32x8
+}
+
+impl m32x4 {
+    pub fn bitmask(self) -> i64
+    pub fn any(self) -> bool
+    pub fn all(self) -> bool
+    pub fn none(self) -> bool
+    pub fn count_ones(self) -> i64
+    pub fn first_set(self) -> i64
+    pub fn select(self, a: f32x4, b: f32x4) -> f32x4
+}
+
+impl m32x8 {
+    pub fn bitmask(self) -> i64
+    pub fn any(self) -> bool
+    pub fn all(self) -> bool
+    pub fn none(self) -> bool
+    pub fn count_ones(self) -> i64
+    pub fn first_set(self) -> i64
+    pub fn select(self, a: f32x8, b: f32x8) -> f32x8
 }
 
 impl i64x4 {
@@ -229,6 +329,9 @@ impl f64x4 {
     pub fn load_vec(v: Vec[f64], idx: i64) -> f64x4
     pub fn store(self, mut buf: Bytes, off: i64)
     pub fn store_vec(self, mut v: Vec[f64], idx: i64)
+    pub fn fma(self, b: f64x4, c: f64x4) -> f64x4
+    pub fn sqrt(self) -> f64x4
+    pub fn abs(self) -> f64x4
     pub fn eq(self, other: f64x4) -> m64x4
     pub fn lt(self, other: f64x4) -> m64x4
     pub fn gt(self, other: f64x4) -> m64x4

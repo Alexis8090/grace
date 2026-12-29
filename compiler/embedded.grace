@@ -1,4 +1,4 @@
-// compiler/embedded.grace — Self-contained embedded stdlib (28 modules) & native C runtime (7 files).
+// compiler/embedded.grace — Self-contained embedded stdlib (30 modules) & native C runtime (7 files).
 //
 // Embedded at compile time via `include_str(...)` directly into `.rodata`, so the
 // self-hosted `grace` binary runs standalone from any directory with zero external files.
@@ -36,6 +36,8 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "sys")         { return include_str("std/sys.grace") }
     if str.eq(name, "cli")         { return include_str("std/cli.grace") }
     if str.eq(name, "regex")       { return include_str("std/regex.grace") }
+    if str.eq(name, "ann")         { return include_str("std/ann.grace") }
+    if str.eq(name, "gguf")        { return include_str("std/gguf.grace") }
     ""
 }
 

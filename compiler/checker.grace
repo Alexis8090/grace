@@ -498,7 +498,9 @@ fn chk_infer_expr_ty(e: i64) -> i64 {
         let mth = g_n_s0.get(e)
         if r >= 0 && g_n_kind[r] == NK_PATH {
             let rn = g_n_s0.get(r)
-            if chk_is_simd_type_name(rn) && (str.eq(mth, "splat") || str.eq(mth, "zero") || str.eq(mth, "load") || str.eq(mth, "load_vec") || str.eq(mth, "load_str")) {
+            if chk_is_simd_type_name(rn) && (str.eq(mth, "splat") || str.eq(mth, "zero") || str.eq(mth, "load") || str.eq(mth, "load_vec") || str.eq(mth, "load_str") ||
+                str.eq(mth, "load_i8") || str.eq(mth, "load_u8") || str.eq(mth, "load_i16") || str.eq(mth, "load_u16"))
+            {
                 return TY_SIMD
             }
             if loc_find(rn) < 0 {
@@ -514,7 +516,7 @@ fn chk_infer_expr_ty(e: i64) -> i64 {
         let rt = chk_infer_expr_ty(r)
         if rt == TY_SIMD {
             if str.eq(mth, "any") || str.eq(mth, "all") || str.eq(mth, "none") { return TY_BOOL }
-            if str.eq(mth, "bitmask") || str.eq(mth, "movemask") || str.eq(mth, "count_ones") || str.eq(mth, "first_set") { return TY_INT }
+            if str.eq(mth, "bitmask") || str.eq(mth, "movemask") || str.eq(mth, "count_ones") || str.eq(mth, "first_set") || str.eq(mth, "dot_i8") { return TY_INT }
             if str.eq(mth, "reduce_add") || str.eq(mth, "reduce_min") || str.eq(mth, "reduce_max") || str.eq(mth, "lane") { return TY_ANY }
             if str.eq(mth, "store") || str.eq(mth, "store_vec") { return TY_ANY }
             return TY_SIMD
@@ -544,7 +546,7 @@ fn chk_infer_expr_ty(e: i64) -> i64 {
         {
             return TY_STR
         }
-        if str.eq(mth, "parse_f64") || str.eq(mth, "parse_f64_or") { return TY_FLOAT }
+        if str.eq(mth, "parse_f64") || str.eq(mth, "parse_f64_or") || str.eq(mth, "read_f32_le") || str.eq(mth, "read_f64_le") { return TY_FLOAT }
         return TY_ANY
     }
     if k == NK_IF {
@@ -613,7 +615,7 @@ fn is_mutating_method(m: str) -> bool {
         str.eq(m, "post") || str.eq(m, "put") || str.eq(m, "patch") || str.eq(m, "delete") ||
         str.eq(m, "push_zeroed") || str.eq(m, "resize_zeroed") || str.eq(m, "set_len") ||
         str.eq(m, "write_u16_le") || str.eq(m, "write_u32_le") || str.eq(m, "write_u64_le") ||
-        str.eq(m, "copy_from")
+        str.eq(m, "write_f32_le") || str.eq(m, "write_f64_le") || str.eq(m, "copy_from")
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,15 +1282,19 @@ fn apply_dbm_guard(cond: i64) {
     }
     if lhs < 0 || rhs < 0 { return }
 
-    // `i < v.len()` or `i < n` where `n == v.len()`
-    if op == BOP_LT && g_n_kind[lhs] == NK_PATH {
+    // `i < v.len()` or `i < n` where `n <= v.len()`; `end <= v.len()` records upper-bound alias!
+    if (op == BOP_LT || op == BOP_LE) && g_n_kind[lhs] == NK_PATH {
         let lname = g_n_s0.get(lhs)
         let lidx = loc_find(lname)
         if lidx >= 0 {
             let vname = expr_len_of_vec(rhs)
             if str.len(vname) > 0 {
-                g_loc_lt_len.set(lidx, vname)
-                if g_loc_headroom[lidx] < 1 { g_loc_headroom[lidx] = 1 }
+                if op == BOP_LT {
+                    g_loc_lt_len.set(lidx, vname)
+                    if g_loc_headroom[lidx] < 1 { g_loc_headroom[lidx] = 1 }
+                } else {
+                    g_loc_len_of.set(lidx, vname)
+                }
             }
         }
     }
@@ -1369,13 +1375,17 @@ fn apply_dbm_neg_guard(cond: i64) {
         return
     }
     if lhs < 0 || rhs < 0 { return }
-    // `!(i >= n)` => `i < n`
-    if op == BOP_GE && g_n_kind[lhs] == NK_PATH {
+    // `!(i >= n)` => `i < n`; `!(end > n)` => `end <= n`
+    if (op == BOP_GE || op == BOP_GT) && g_n_kind[lhs] == NK_PATH {
         let lidx = loc_find(g_n_s0.get(lhs))
         let vname = expr_len_of_vec(rhs)
         if lidx >= 0 && str.len(vname) > 0 {
-            g_loc_lt_len.set(lidx, vname)
-            if g_loc_headroom[lidx] < 1 { g_loc_headroom[lidx] = 1 }
+            if op == BOP_GE {
+                g_loc_lt_len.set(lidx, vname)
+                if g_loc_headroom[lidx] < 1 { g_loc_headroom[lidx] = 1 }
+            } else {
+                g_loc_len_of.set(lidx, vname)
+            }
         }
     }
     // `!(i + K > n)` => `i + K <= n`; `!(i + K >= n)` => `i + K < n`
@@ -2149,14 +2159,20 @@ fn check_expr(e: i64, discarded: bool) {
             } else if str.eq(mname, "load_vec") {
                 let ln = chk_simd_lanes(rn)
                 if ln > 0 { try_prove_span(e, g_n_i0[ast_child(e, 0)], g_n_i0[ast_child(e, 1)], ln) }
+            } else if str.eq(mname, "load_i8") || str.eq(mname, "load_u8") {
+                let ln = chk_simd_lanes(rn)
+                if ln > 0 { try_prove_span(e, g_n_i0[ast_child(e, 0)], g_n_i0[ast_child(e, 1)], ln) }
+            } else if str.eq(mname, "load_i16") || str.eq(mname, "load_u16") {
+                let ln = chk_simd_lanes(rn)
+                if ln > 0 { try_prove_span(e, g_n_i0[ast_child(e, 0)], g_n_i0[ast_child(e, 1)], ln * 2) }
             }
         }
         if nargs >= 1 {
             if str.eq(mname, "read_u16_le") || str.eq(mname, "read_u16_be") || str.eq(mname, "write_u16_le") {
                 try_prove_span(e, recv, g_n_i0[ast_child(e, 0)], 2)
-            } else if str.eq(mname, "read_u32_le") || str.eq(mname, "read_u32_be") || str.eq(mname, "read_i32_le") || str.eq(mname, "write_u32_le") {
+            } else if str.eq(mname, "read_u32_le") || str.eq(mname, "read_u32_be") || str.eq(mname, "read_i32_le") || str.eq(mname, "read_f32_le") || str.eq(mname, "write_u32_le") || str.eq(mname, "write_f32_le") {
                 try_prove_span(e, recv, g_n_i0[ast_child(e, 0)], 4)
-            } else if str.eq(mname, "read_u64_le") || str.eq(mname, "read_u64_be") || str.eq(mname, "read_i64_le") || str.eq(mname, "write_u64_le") {
+            } else if str.eq(mname, "read_u64_le") || str.eq(mname, "read_u64_be") || str.eq(mname, "read_i64_le") || str.eq(mname, "read_f64_le") || str.eq(mname, "write_u64_le") || str.eq(mname, "write_f64_le") {
                 try_prove_span(e, recv, g_n_i0[ast_child(e, 0)], 8)
             }
         }

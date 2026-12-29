@@ -1,6 +1,6 @@
 # Grace Standard Library (`std`)
 
-Grace ships a cohesive, zero-hidden-copy, capability-safe standard library (**28 embedded modules**) compiled directly into the self-hosted `grace` binary — zero external package manager or C dependencies required.
+Grace ships a cohesive, zero-hidden-copy, capability-safe standard library (**30 embedded modules**) compiled directly into the self-hosted `grace` binary — zero external package manager or C dependencies required.
 
 Modules are real isolated namespaces with strict `pub` visibility:
 
@@ -33,17 +33,19 @@ use std.cli.*                   // glob import (only public items)
 
 ---
 
-## Module Catalog (28 Embedded Modules)
+## Module Catalog (30 Embedded Modules)
 
 | Module | File | Key Types & APIs | Notes |
 |---|---|---|---|
 | `std.prelude` | [std/prelude.grace](std/prelude.grace) | Core traits (`Eq`, `Ord`, `Hash`, `Close`, `Display`), `Option`, `Result` | Auto-available core abstractions |
 | `std.effects` | [std/effects.grace](std/effects.grace) | `io`, `fs`, `time`, `rand`, `env`, `task` capability signatures | Algebraic effect definitions |
 | `std.mem` | [std/mem.grace](std/mem.grace) | `mem.align_up`, `mem.is_aligned`, `mem.is_power_of_two`, `mem.next_power_of_two` | DBM-proved alignment contracts |
-| `std.math` | [std/math.grace](std/math.grace) | `math.abs`, `math.min`, `math.max`, `math.clamp`, `math.gcd`, `math.lcm`, `math.isqrt`, `math.pow`, `math.popcnt`, `math.clz`, `math.ctz`, `math.rotl`, `math.rotr`, `math.saturating_add/sub` | Hardware bit intrinsics + DBM preconditions |
+| `std.math` | [std/math.grace](std/math.grace) | `math.abs/min/max/clamp/gcd/lcm/isqrt/pow`, bit ops, hardware `sqrt`/`fabs`/`fma`/`f16_to_f32`/`f32_to_f16`, zero-libm `exp`/`log`/`sin`/`cos`/`tanh`/`powf`/`sigmoid`/`silu`/`gelu` | Hardware bit/F16C/FMA intrinsics + pure IEEE-754 transcendentals |
 | `std.bits` | [std/bits.grace](std/bits.grace) | `BitSet`, `bits.ctz`, `bits.clz`, `bits.popcnt`, `bits.rotl`, `bits.rotr`, `bits.blsr`, `bits.blsi`, `bits.bswap16/32/64`, `bits.zigzag_encode/decode`, `bits.varint_len` | Single-instruction LLVM bit intrinsics + 64-bit `BitSet` |
-| `std.simd` | [std/simd.grace](std/simd.grace) | `u8x16`, `u8x32`, `i32x4`, `i32x8`, `i64x2`, `i64x4`, `f32x4`, `f32x8`, `f64x2`, `f64x4`, hardware masks (`m8x16`..`m64x4`), `.splat/.load/.load_vec/.store/.eq/.bitmask/.first_set/.select/.reduce_add/.sat_add` | Portable AVX2 / SSE2 / ARM64 NEON vectors with DBM span proofs |
-| `std.hint` | [std/hint.grace](std/hint.grace) | `hint.likely`, `hint.unlikely`, `hint.assume`, `hint.black_box`, `hint.prefetch_read`, `hint.prefetch_write`, `hint.spin_loop` | Zero-cost `@llvm.expect`, `!prof`, `@llvm.assume` & prefetch hints |
+| `std.simd` | [std/simd.grace](std/simd.grace) | `u8x16`, `u8x32`, `i32x4`, `i32x8`, `i64x2`, `i64x4`, `f32x4`, `f32x8`, `f64x2`, `f64x4`, hardware masks (`m8x16`..`m64x4`), `.fma/.sqrt/.abs/.load_i8/.to_f32x8/.concat/.dot_i8/.reduce_add` | Portable AVX2+FMA / SSE2 / ARM64 NEON vectors with DBM span proofs |
+| `std.hint` | [std/hint.grace](std/hint.grace) | `hint.likely`, `hint.unlikely`, `hint.assume`, `hint.black_box`, `hint.prefetch_read/write`, `hint.prefetch_vec_f32/u32/i64`, `hint.spin_loop` | Zero-cost `@llvm.expect`, `!prof`, `@llvm.assume` & prefetch hints |
+| `std.ann` | [std/ann.grace](std/ann.grace) | `HnswIndex`, `IvfPqIndex`, `@packed SearchHit` (8B), `HnswNodeMeta` (16B), `ann.dot_f32`, `l2_sq_f32`, `cosine_dist_f32`, `quantize_sq8`/`dot_sq8`, `binarize_f32`/`hamming_u64`, `.gann` binary I/O | 100% pure-Grace AVX2/NEON HNSW & 32x-compressed IVF-PQ vector search (zero C) |
+| `std.gguf` | [std/gguf.grace](std/gguf.grace) | `GgufFile`, `GgufWriter`, `LlamaModel`, `BpeTokenizer`, `@packed BlockQ4_0` (18B) & `BlockQ8_0` (34B), `quantize_row_q4_0/q8_0`, `matvec_q4_0/q8_0/f32`, `rmsnorm`, `rope_apply`, `embed_tokens` | 100% pure-Grace GGUF v3 parser/writer & quantized Llama inference (zero C/C++) |
 | `std.bytes` | [std/bytes.grace](std/bytes.grace) | `Bytes` (`with_capacity`, `zeroed`, `from_str`, `reserve`, `set_len`, `cap`, `copy_from`, inline `push`, inline `read_u16/32/64_le/be`, `write_u16/32/64_le`, zero-copy `slice_eq/slice_eq_str/slice_str/slice_hash/slice_parse_i64`), `bytes.find_byte`, `bytes.count_byte`, `bytes.eq`, `bytes.fill` | Compact 1-byte buffer + inline wide codecs + SIMD scans |
 | `std.str` | [std/str.grace](std/str.grace) | `StringBuilder`, `StrVec`, native `str` ops (`==`, `!=`, `<`, `+`, `+=`) & methods (`.split`, `.lines`, `.contains`, `.replace`, `.to_lower/upper`, `.slice`, `.strip_prefix/suffix`, `.repeat`, `.find/rfind`, `.parse_i64/f64`), `str.from_i64/f64`, `str.parse_i64_or/f64_or`, `str.pad_left/right` | UTF-8 validator + zero-churn builder |
 | `std.collections` | [std/collections.grace](std/collections.grace) | `Vec`, `HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict` (`str -> str`), `Deque`, `BinaryHeap`, `collections.sum_i64/min_i64/max_i64/reverse` | AoS fastrange SwissTable, 4-ary max-heap, pow2 ring deque, smart `[]` indexing |
@@ -111,6 +113,20 @@ Measured on **AMD Ryzen 7 9700X (Linux x86_64)** using `bench/run_stdlib.py`:
 |---|---:|---:|---:|---:|
 | **Pure Grace (`examples/simd_toml_parser.grace`, zero C)** | **4.88 ms** | **1.273 GB/s** | **6.94 ms** | **16.03 MiB** |
 | Hand-tuned C (`runtime/toml_yaml.c`, `clang -O3 -march=x86-64-v3`) | 4.98 ms | 1.247 GB/s | 6.85 ms | 15.78 MiB |
+
+### Pure-Grace SIMD Vector Search & Local GGUF AI Engine (`std.ann` + `std.gguf`)
+
+[examples/local_ai_engine.grace](examples/local_ai_engine.grace) compiles the entire HNSW + 32×-compressed IVF-PQ vector engine, GGUF v3 parser/writer, SentencePiece BPE tokenizer, and `Q4_0`/`Q8_0` quantized Llama Transformer (RMSNorm, RoPE, GQA, KV cache, SwiGLU) into a **163 KB stripped standalone native binary** (linked only to `libc.so.6` — zero Python, zero C++ runtime, zero libm, zero custom C, 197 DBM-elided bounds checks). Measured on AMD Ryzen 7 9700X (`./local-ai --bench`):
+
+| Pure-Grace Kernel / Workload | Measured Throughput | Details |
+|---|---:|---|
+| **`std.ann.dot_f32` (`f32x8` 4× FMA, 1024D)** | **70.16 GFLOP/s** | `280.65 GB/s`, 100% DBM bounds-elided |
+| **`std.ann.l2_sq_f32` (`f32x8` 4× FMA, 1024D)** | **103.83 GFLOP/s** | `276.88 GB/s`, 4× `vfmadd132ps` inner loop |
+| **`std.gguf.matvec_q4_0` (`Q4_0 × Q8_0`, 2048×1024)** | **48.80 GOP/s** | `0.09 ms/call`, 4× unrolled `vpmaddwd` + `vcvtph2ps` |
+| **`std.gguf.matvec_q8_0` (`Q8_0 × Q8_0`, 2048×1024)** | **50.56 GOP/s** | `26.86 GB/s` weights (`0.08 ms/call`) |
+| **`std.ann.HnswIndex` (10,000 × 128D, M=16, ef=64)** | **63,818 QPS** | `100.00%` Recall@10, `~15 µs/query`, `.gann` binary I/O |
+| **`std.ann.IvfPqIndex` (10,000 × 128D, PQ16)** | **50,143 QPS** | **32× RAM compression** (`259 KiB` total), `76 ms` build |
+| **`std.gguf.LlamaModel` (4L, 256D, 2K vocab, Q4_0)** | **6,127 tok/s** | `0.16 ms/tok`, `0.995` logit cosine vs FP32, `6.93×` smaller |
 
 ### Reproduce Benchmarks
 

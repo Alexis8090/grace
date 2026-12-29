@@ -545,7 +545,9 @@ pub fn gmeta_hydrate_module(mid: i64, gmeta_txt: str) -> i64 {
             let cty = str.parse_i64_or(gmeta_tab_field(ln, 3), 1)
             let cval = str.parse_i64_or(gmeta_tab_field(ln, 4), 0)
             let ty_n = gmeta_stub_ty_node(cty)
-            let val_n = ast_new(NK_LIT_INT, 0, 0, cval, 0, 0, 0, "", "")
+            var lk_lit: i64 = NK_LIT_INT
+            if cty == 2 { lk_lit = NK_LIT_FLOAT }
+            let val_n = ast_new(lk_lit, 0, 0, cval, 0, 0, 0, "", "")
             items.push(ast_new(NK_CONST, 0, 0, ty_n, val_n, is_pub, 0, cnm, ""))
         } else if str.eq(tag, "CONST_S") {
             let cnm = gmeta_tab_field(ln, 1)
