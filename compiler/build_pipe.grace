@@ -12,6 +12,7 @@ use std.str
 use std.fs
 use std.sys
 use std.crypto
+use std.enc
 use compiler.embedded.*
 use compiler.ast.*
 use compiler.gmeta.*
@@ -22,6 +23,7 @@ static mut g_bp_err: str = ""
 static mut g_bp_cached_clang_sig: str = ""
 static mut g_bp_has_llc: i64 = -1
 static mut g_bp_has_zig: i64 = -1
+static mut g_bp_zig_bin: str = ""
 static mut g_bp_fast_ld: str = ""
 static mut g_bp_fast_ld_checked: i64 = 0
 static mut g_bp_mod_cached: i64 = 0
@@ -74,6 +76,7 @@ pub fn bp_normalize_target(raw: str) -> str {
     let t = str.to_lower(str.trim(raw))
     if str.len(t) == 0 || str.eq(t, "native") || str.eq(t, "host") { return "native" }
     if str.eq(t, "wasm32") || str.eq(t, "wasm") { return "wasm32" }
+    if str.eq(t, "web") || str.eq(t, "browser") || str.eq(t, "wasm32-wasi") || str.eq(t, "wasm-web") { return "web" }
 
     if str.eq(t, "linux-x64") || str.eq(t, "linux-x86_64") || str.eq(t, "linux-amd64") ||
         str.eq(t, "x86_64-linux") || str.eq(t, "x86_64-linux-gnu") ||
@@ -146,6 +149,10 @@ pub fn bp_target_is_macos(triple: str) -> bool {
 
 pub fn bp_target_is_msvc(triple: str) -> bool {
     str.contains(triple, "msvc")
+}
+
+pub fn bp_target_is_web(triple: str) -> bool {
+    str.eq(triple, "web") || str.eq(triple, "wasm32-unknown-wasi")
 }
 
 pub fn bp_target_arch(triple: str) -> str {
@@ -354,18 +361,39 @@ fn bp_has_llc() -> bool {
     g_bp_has_llc == 1
 }
 
-fn bp_has_working_zig() -> bool {
+fn bp_try_zig_candidate(cand: str) -> bool {
+    if str.len(cand) == 0 { return false }
+    var argv = StrVec.with_capacity(2)
+    argv.push(cand)
+    argv.push("version")
+    sys.exec_capture(argv) == 0
+}
+
+fn bp_zig_bin() -> str {
     if g_bp_has_zig < 0 {
-        if str.len(sys.find_in_path("zig")) == 0 {
-            g_bp_has_zig = 0
-        } else {
-            var argv = StrVec.with_capacity(2)
-            argv.push("zig")
-            argv.push("version")
-            if sys.exec_capture(argv) == 0 { g_bp_has_zig = 1 }
-            else { g_bp_has_zig = 0 }
+        g_bp_has_zig = 0
+        g_bp_zig_bin = ""
+        if str.len(sys.find_in_path("zig")) > 0 && bp_try_zig_candidate("zig") {
+            g_bp_has_zig = 1
+            g_bp_zig_bin = "zig"
+        } else if sys.has_env("HOME") {
+            let home = sys.env("HOME")
+            let c1 = fs.path_join(home, ".local/share/mise/installs/zig/latest/zig")
+            let c2 = fs.path_join(home, ".local/share/mise/installs/zig/latest/bin/zig")
+            if bp_try_zig_candidate(c1) {
+                g_bp_has_zig = 1
+                g_bp_zig_bin = c1
+            } else if bp_try_zig_candidate(c2) {
+                g_bp_has_zig = 1
+                g_bp_zig_bin = c2
+            }
         }
     }
+    g_bp_zig_bin
+}
+
+fn bp_has_working_zig() -> bool {
+    let _ = bp_zig_bin()
     g_bp_has_zig == 1
 }
 
@@ -493,7 +521,7 @@ fn bp_resolve_driver(cache_dir: str) -> bool with fs.Read + fs.Write {
 
 fn bp_push_drv_prefix(mut argv: StrVec, triple: str) {
     if g_drv_kind == DRV_ZIG {
-        argv.push("zig")
+        argv.push(bp_zig_bin())
         argv.push("cc")
         argv.push("-target")
         argv.push(bp_zig_target(triple))
@@ -547,7 +575,8 @@ fn bp_push_ir_obj_cmd(mut cmd_sb: StringBuilder, opt_level: i64, use_fast_dev: b
             cmd_sb.push_str("clang\n--target=")
             cmd_sb.push_str(triple)
         } else {
-            cmd_sb.push_str("zig\ncc\n-target\n")
+            cmd_sb.push_str(bp_zig_bin())
+            cmd_sb.push_str("\ncc\n-target\n")
             cmd_sb.push_str(bp_zig_target(triple))
         }
         cmd_sb.push_str("\n-O")
@@ -1195,4 +1224,248 @@ pub fn bp_compile_separate_to_binary(
     let cached = bp_compile_separate_to_cached_bin(mod_node, opt_level, checked_arith, false)
     if str.len(cached) == 0 { return false }
     bp_place_cached_bin(cached, output_bin)
+}
+
+// ---------------------------------------------------------------------------
+// Native UI Web Backend (`--target web`: LLVM IR + C UI Runtime -> Wasm32 + Browser DOM)
+// ---------------------------------------------------------------------------
+
+fn bp_ensure_web_runtime(rt_dir: str, zig_bin: str, pid: i64, seq: i64) -> str with fs.Read + fs.Write {
+    let rt_src = embedded_full_runtime_c()
+    var key_sb = StringBuilder.with_capacity(str.len(rt_src) + 96)
+    key_sb.push_str("grace-web-rt-v1|wasm32-wasi|")
+    key_sb.push_str(zig_bin)
+    key_sb.push_byte(124)
+    key_sb.push_str(rt_src)
+    let short_h = str.slice(crypto.sha256_str(key_sb.finish()), 0, 24)
+    let dest = fs.path_join(rt_dir, str.concat("grace_rt_web_", str.concat(short_h, ".o")))
+    if !sys.has_env("GRACE_NO_RT_CACHE") && fs.is_file(dest) {
+        return dest
+    }
+
+    var tmp_sb = StringBuilder.with_capacity(64)
+    tmp_sb.push_str("rt_web_")
+    tmp_sb.push_str(short_h)
+    tmp_sb.push_str(".tmp.")
+    tmp_sb.push_i64(pid)
+    tmp_sb.push_byte(46)
+    tmp_sb.push_i64(seq)
+    let tmp_out = fs.path_join(rt_dir, tmp_sb.finish())
+    let tmp_c = str.concat(tmp_out, ".c")
+    if !fs.write_text(tmp_c, rt_src) {
+        g_bp_err = str.concat("failed to write temp web runtime C source ", tmp_c)
+        return ""
+    }
+
+    var argv = StrVec.with_capacity(14)
+    argv.push(zig_bin)
+    argv.push("cc")
+    argv.push("-target")
+    argv.push("wasm32-wasi")
+    argv.push("-Os")
+    argv.push("-ffunction-sections")
+    argv.push("-fdata-sections")
+    argv.push("-c")
+    argv.push(tmp_c)
+    argv.push("-o")
+    argv.push(tmp_out)
+    let rc = sys.exec_capture(argv)
+    let _ = fs.remove(tmp_c)
+    if rc != 0 {
+        let _ = fs.remove(tmp_out)
+        g_bp_err = str.concat("web runtime C compilation failed (wasm32-wasi):\n", sys.last_stderr())
+        return ""
+    }
+    if !fs.rename(tmp_out, dest) {
+        if fs.is_file(dest) { let _ = fs.remove(tmp_out) }
+        else { return tmp_out }
+    }
+    dest
+}
+
+/// Compiles full Grace LLVM IR (with `wasm32-unknown-wasi` triple) + C UI web runtime
+/// into a stripped, GC'd `.wasm` reactor cached in `$CACHE_DIR/bin/`.
+pub fn bp_compile_ir_to_cached_web_wasm(ir: str, opt_level: i64, checked_arith: bool) -> str with fs.Read + fs.Write {
+    g_bp_err = ""
+    g_bp_seq += 1
+    let seq = g_bp_seq
+    let pid = sys.pid()
+    let no_cache = sys.has_env("GRACE_NO_CACHE")
+
+    let zig_bin = bp_zig_bin()
+    if str.len(zig_bin) == 0 {
+        g_bp_err = "cannot build `--target web`: `zig` (with wasm32-wasi libc/lld) was not found in PATH.\n  hint: install Zig (`mise use -g zig`) for zero-config WebAssembly + browser DOM builds."
+        return ""
+    }
+
+    let cache_dir = bp_cache_dir()
+    let rt_dir = fs.path_join(cache_dir, "rt")
+    let bin_dir = fs.path_join(cache_dir, "bin")
+    let _ = fs.mkdir_all(rt_dir)
+    let _ = fs.mkdir_all(bin_dir)
+
+    let rt_art = bp_ensure_web_runtime(rt_dir, zig_bin, pid, seq)
+    if str.len(rt_art) == 0 { return "" }
+
+    var key_sb = StringBuilder.with_capacity(str.len(ir) + 160)
+    key_sb.push_str("grace-web-wasm-v1|")
+    key_sb.push_str(zig_bin)
+    key_sb.push_byte(124)
+    key_sb.push_str(rt_art)
+    key_sb.push_byte(124)
+    key_sb.push_i64(opt_level)
+    key_sb.push_byte(124)
+    if checked_arith { key_sb.push_byte(49) } else { key_sb.push_byte(48) }
+    key_sb.push_byte(124)
+    key_sb.push_str(ir)
+    let whash = crypto.sha256_str(key_sb.finish())
+    let cached_wasm = fs.path_join(bin_dir, str.concat(str.slice(whash, 0, 32), ".wasm"))
+    if !no_cache && fs.is_file(cached_wasm) {
+        return cached_wasm
+    }
+
+    var tb_sb = StringBuilder.with_capacity(64)
+    tb_sb.push_str(str.slice(whash, 0, 16))
+    tb_sb.push_str(".tmp.")
+    tb_sb.push_i64(pid)
+    tb_sb.push_byte(46)
+    tb_sb.push_i64(seq)
+    let tmp_base = fs.path_join(bin_dir, tb_sb.finish())
+    let tmp_ll = str.concat(tmp_base, ".ll")
+    let tmp_o = str.concat(tmp_base, ".o")
+    let tmp_wasm = str.concat(tmp_base, ".wasm")
+
+    if !fs.write_text(tmp_ll, ir) {
+        g_bp_err = str.concat("failed to write temp web IR ", tmp_ll)
+        return ""
+    }
+
+    var opt_flag = "-Os"
+    if opt_level == 0 { opt_flag = "-O0" }
+    else if opt_level == 1 { opt_flag = "-O1" }
+    else if opt_level == 2 { opt_flag = "-O2" }
+
+    var obj_argv = StrVec.with_capacity(14)
+    obj_argv.push(zig_bin)
+    obj_argv.push("cc")
+    obj_argv.push("-target")
+    obj_argv.push("wasm32-wasi")
+    obj_argv.push(opt_flag)
+    obj_argv.push("-ffunction-sections")
+    obj_argv.push("-fdata-sections")
+    obj_argv.push("-Wno-override-module")
+    obj_argv.push("-c")
+    obj_argv.push(tmp_ll)
+    obj_argv.push("-o")
+    obj_argv.push(tmp_o)
+    let orc = sys.exec_capture(obj_argv)
+    let _ = fs.remove(tmp_ll)
+    if orc != 0 {
+        let _ = fs.remove(tmp_o)
+        g_bp_err = str.concat("web wasm32 object compilation failed:\n", sys.last_stderr())
+        return ""
+    }
+
+    var link_argv = StrVec.with_capacity(16)
+    link_argv.push(zig_bin)
+    link_argv.push("cc")
+    link_argv.push("-target")
+    link_argv.push("wasm32-wasi")
+    link_argv.push(opt_flag)
+    link_argv.push("-mexec-model=reactor")
+    link_argv.push("-Wl,--gc-sections")
+    link_argv.push("-Wl,--strip-all")
+    link_argv.push(tmp_o)
+    link_argv.push(rt_art)
+    link_argv.push("-o")
+    link_argv.push(tmp_wasm)
+    let krc = sys.exec_capture(link_argv)
+    let _ = fs.remove(tmp_o)
+    if krc != 0 {
+        let _ = fs.remove(tmp_wasm)
+        g_bp_err = str.concat("web wasm32 linker failed:\n", sys.last_stderr())
+        return ""
+    }
+
+    if no_cache { return tmp_wasm }
+    if !fs.rename(tmp_wasm, cached_wasm) {
+        if fs.is_file(cached_wasm) { let _ = fs.remove(tmp_wasm) }
+        else { return tmp_wasm }
+    }
+    cached_wasm
+}
+
+fn bp_web_html_shell(title: str, inline_js: bool, wasm_b64: str) -> str {
+    var sb = StringBuilder.with_capacity(16384 + str.len(wasm_b64))
+    sb.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    sb.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    sb.push_str("<title>")
+    sb.push_str(title)
+    sb.push_str("</title>\n<style>\n")
+    sb.push_str("*,*::before,*::after{box-sizing:border-box}\n")
+    sb.push_str("html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#09090b;")
+    sb.push_str("font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif;")
+    sb.push_str("-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}\n")
+    sb.push_str("::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:transparent}")
+    sb.push_str("::-webkit-scrollbar-thumb{background:rgba(128,128,140,0.35);border-radius:9999px}\n")
+    sb.push_str("</style>\n</head>\n<body>\n<div id=\"grace-root\"></div>\n")
+    if inline_js {
+        sb.push_str("<script>\n")
+        sb.push_str(embedded_ui_web_host_js())
+        sb.push_str("\nwindow.__graceBootWeb({wasmBase64:\"")
+        sb.push_str(wasm_b64)
+        sb.push_str("\"});\n</script>\n")
+    } else {
+        sb.push_str("<script src=\"./grace_web.js\"></script>\n")
+        sb.push_str("<script>window.__graceBootWeb({wasmUrl:\"./app.wasm\"});</script>\n")
+    }
+    sb.push_str("</body>\n</html>\n")
+    sb.finish()
+}
+
+/// Writes a deployable browser bundle from `cached_wasm`:
+/// - If `out_path` ends with `.html`: writes a single self-contained standalone `.html` (inline WASM + JS).
+/// - Otherwise: writes directory `out_path/` containing `index.html`, `grace_web.js`, and `app.wasm`.
+pub fn bp_write_web_bundle(cached_wasm: str, out_path: str, title: str) -> bool with fs.Read + fs.Write {
+    if str.ends_with(out_path, ".html") || str.ends_with(out_path, ".htm") {
+        let parent = fs.path_parent(out_path)
+        if str.len(parent) > 0 { let _ = fs.mkdir_all(parent) }
+        let wbytes = fs.read_bytes(cached_wasm)
+        let b64 = enc.base64_encode_bytes(wbytes)
+        let html = bp_web_html_shell(title, true, b64)
+        if !fs.write_text(out_path, html) {
+            g_bp_err = str.concat("failed to write standalone HTML ", out_path)
+            return false
+        }
+        return true
+    }
+    if !fs.mkdir_all(out_path) {
+        g_bp_err = str.concat("failed to create web output directory ", out_path)
+        return false
+    }
+    let wasm_dest = fs.path_join(out_path, "app.wasm")
+    let js_dest = fs.path_join(out_path, "grace_web.js")
+    let html_dest = fs.path_join(out_path, "index.html")
+    if !fs.copy_file(cached_wasm, wasm_dest) {
+        g_bp_err = str.concat("failed to copy wasm to ", wasm_dest)
+        return false
+    }
+    if !fs.write_text(js_dest, embedded_ui_web_host_js()) {
+        g_bp_err = str.concat("failed to write ", js_dest)
+        return false
+    }
+    if !fs.write_text(html_dest, bp_web_html_shell(title, false, "")) {
+        g_bp_err = str.concat("failed to write ", html_dest)
+        return false
+    }
+    true
+}
+
+/// Returns a cache directory ready to serve a live web app via `grace run --target web`.
+pub fn bp_web_dev_bundle_dir(cached_wasm: str, title: str) -> str with fs.Read + fs.Write {
+    let cache_dir = bp_cache_dir()
+    let dev_dir = fs.path_join(cache_dir, "web_dev")
+    let _ = fs.mkdir_all(dev_dir)
+    if !bp_write_web_bundle(cached_wasm, dev_dir, title) { return "" }
+    dev_dir
 }

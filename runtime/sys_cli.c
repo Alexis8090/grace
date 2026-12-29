@@ -6,12 +6,14 @@
  */
 
 #include <limits.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
 #include <dirent.h>
 #include <poll.h>
 #include <regex.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#elif defined(__wasm__)
+#include <dirent.h>
 #endif
 
 /* ---------- Owned String Vector (`StrVec`) ---------- */
@@ -461,7 +463,9 @@ int64_t grace_sys_has_env(const char *name) {
 }
 
 int64_t grace_sys_pid(void) {
-#ifdef _WIN32
+#ifdef __wasm__
+    return 1;
+#elif defined(_WIN32)
     return (int64_t)_getpid();
 #else
     return (int64_t)getpid();
@@ -920,6 +924,10 @@ int64_t grace_sys_exec_parallel(GraceStrVec *cmds, int64_t max_jobs) {
     grace_sb_free(err_sb);
     return first_rc;
 }
+#elif defined(__wasm__)
+int64_t grace_sys_exec_argv(GraceStrVec *argv) { (void)argv; return -1; }
+int64_t grace_sys_exec_capture_stdin(GraceStrVec *argv, const char *stdin_data) { (void)argv; (void)stdin_data; return -1; }
+int64_t grace_sys_exec_parallel(GraceStrVec *cmds, int64_t jobs) { (void)cmds; (void)jobs; return -1; }
 #else
 int64_t grace_sys_exec_argv(GraceStrVec *argv) {
     if (!argv || argv->len <= 0) return -1;
@@ -1723,9 +1731,9 @@ char *grace_sys_home_dir(void) {
 #endif
 }
 
-/* ---------- Regular Expressions (`std.regex`: POSIX ERE + Win32 built-in ERE) ---------- */
+/* ---------- Regular Expressions (`std.regex`: POSIX ERE + built-in portable ERE) ---------- */
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__wasm__)
 typedef struct {
     int valid;
     char *pattern;
@@ -2449,7 +2457,9 @@ int64_t grace_term_is_tty(void) {
 }
 
 int64_t grace_term_width(void) {
-#ifdef _WIN32
+#ifdef __wasm__
+    return 80;
+#elif defined(_WIN32)
     CONSOLE_SCREEN_BUFFER_INFO csbi;
     if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
         int w = (int)(csbi.srWindow.Right - csbi.srWindow.Left + 1);

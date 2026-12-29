@@ -1204,7 +1204,7 @@ pub fn emit_runtime_header_for_target(portable: bool, checked_arith: bool, targe
     h.push_str("declare void @grace_task_sleep_ns(i64)\n")
     h.push_str("declare i64 @grace_sim_race2(ptr, ptr)\n")
     h.push_str("declare i64 @grace_opt_affine_pow(i64, i64, i64, i64, i64)\n")
-    h.push_str("declare noalias ptr @malloc(i64)\n")
+    h.push_str("declare noalias ptr @grace_alloc(i64)\n")
     // Portable LLVM hardware bit-ops, branch hints, memory, and SIMD intrinsics
     h.push_str("declare i64 @llvm.cttz.i64(i64, i1 immarg)\n")
     h.push_str("declare i64 @llvm.ctlz.i64(i64, i1 immarg)\n")

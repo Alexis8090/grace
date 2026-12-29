@@ -7,6 +7,7 @@
 //!
 //! - **Linux:** GDK 4 / GTK 4 + GPU-accelerated GSK scene graph + Pango/Cairo + lazy WebKitGTK 6.0 (pure C `dlopen`)
 //! - **macOS:** AppKit + QuartzCore (`CALayer`) + CoreGraphics/CoreText + `WKWebView` (pure C ObjC runtime `dlopen`)
+//! - **Web (`--target web`):** WebAssembly (`wasm32-wasi` reactor, ~110 KB) + zero-dependency Browser DOM, HiDPI Canvas2D & `<iframe>` WebView IPC
 //! - **Headless:** Deterministic layout, event simulation, animation stepping & JSON tree snapshots for `grace test`
 
 use std.web.{UiNode}
@@ -271,7 +272,7 @@ impl App {
     pub fn clipboard_set(mut self, text: str)
     /// Opens `url` in the system's default web browser.
     pub fn open_url(self, url: str) -> bool
-    /// Returns the active platform backend (`"gtk4"`, `"appkit"`, or `"headless"`).
+    /// Returns the active platform backend (`"gtk4"`, `"appkit"`, `"web"`, or `"headless"`).
     pub fn backend(self) -> str
     /// Returns `true` if the native WebView engine (`WebKitGTK 6.0` / `WKWebView`) is available.
     pub fn is_webview_available(self) -> bool
@@ -529,7 +530,7 @@ impl UiEvent {
     pub fn meta(self) -> bool
 }
 
-/// Returns the default native UI backend name for the current platform (`"gtk4"`, `"appkit"`, or `"headless"`).
+/// Returns the default native UI backend name for the current platform (`"gtk4"`, `"appkit"`, `"web"`, or `"headless"`).
 pub fn backend() -> str {
     __rt.nui_default_backend()
 }

@@ -36,7 +36,7 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 mkdir -p build
 
-RT_FILES="runtime/core.c runtime/swisstable.c runtime/sort_crypto_enc.c runtime/text_json_sys.c runtime/web_http.c runtime/sys_cli.c runtime/toml_yaml.c runtime/ui_core.c runtime/ui_gtk4.c runtime/ui_appkit.c"
+RT_FILES="runtime/core.c runtime/swisstable.c runtime/sort_crypto_enc.c runtime/text_json_sys.c runtime/web_http.c runtime/sys_cli.c runtime/toml_yaml.c runtime/ui_core.c runtime/ui_gtk4.c runtime/ui_appkit.c runtime/ui_web.c"
 
 RT_ARCH_FLAGS=""
 if [ "$ARCH" = "x86_64" ] && [ "$CROSS_MACOS_X64" = "0" ]; then

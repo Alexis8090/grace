@@ -11,8 +11,11 @@
 //     with rounded clipping, JS<->Grace `window.grace.postMessage()` IPC, AND a
 //     floating native Grace overlay badge composited cleanly on top!
 //
-// Run interactively:
+// Run interactively (Linux GTK 4 / macOS AppKit / Web browser):
 //   grace run examples/native_ui_studio.grace
+//   grace run examples/native_ui_studio.grace --target web --port 8080
+//   grace build examples/native_ui_studio.grace --target web --release -o dist
+//   grace build examples/native_ui_studio.grace --target web --release -o grace-studio.html
 //
 // Automated live window screenshot suite (Wayland/GTK 4 or macOS AppKit):
 //   grace run examples/native_ui_studio.grace -- --screenshot-dir /tmp/grace_ui_shots
@@ -275,7 +278,7 @@ fn main() -> i64 {
                                 Badge(style: Style.new().bg(Color.black().alpha(0.25)).color(Color.white())) { "Renders: $rcount" }
                             }
                             Text(style: Style.new().font_size(30).bold().color(Color.white())) { "Hello, $nm!" }
-                            Text(style: Style.new().font_size(13).color(Color.hex(0xe0e7ff))) { "Compiled directly to native LLVM machine code with GDK 4 / GSK on Linux and AppKit / CoreText / WKWebView on macOS." }
+                            Text(style: Style.new().font_size(13).color(Color.hex(0xe0e7ff))) { "Compiled directly to native LLVM machine code with GDK 4 / GSK on Linux, AppKit / WKWebView on macOS, and 110 KB WebAssembly + Browser DOM on Web." }
                         }
 
                         // Metric Grid (CSS Grid 3 columns)

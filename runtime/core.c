@@ -31,12 +31,14 @@
 #define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
 #endif
 #else
+#ifndef __wasm__
 #include <sys/mman.h>
 #include <pthread.h>
 #if defined(__linux__) && defined(__GLIBC__)
 #include <ucontext.h>
 #else
 #include <setjmp.h>
+#endif
 #endif
 #include <unistd.h>
 #endif
@@ -80,6 +82,13 @@ __attribute__((cold, noreturn))
 void grace_trap(const char *kind, const char *msg) {
     fprintf(stderr, "grace trap [%s]: %s\n", kind ? kind : "trap", msg ? msg : "");
     exit(101);
+}
+
+void *grace_alloc(int64_t sz) {
+    if (sz <= 0) sz = 1;
+    void *p = malloc((size_t)sz);
+    if (!p) grace_trap("oom", "failed to allocate memory");
+    return p;
 }
 
 __attribute__((cold, noreturn))
@@ -1313,7 +1322,18 @@ int64_t grace_clock_now_ns(void) { return g_sim_now_ns; }
 
 typedef int64_t (*GraceFiberFn)(void);
 
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__wasm__)
+
+void grace_task_sleep_ns(int64_t dur_ns) {
+    if (g_sim_active) g_sim_now_ns += dur_ns;
+}
+
+int64_t grace_sim_race2(GraceFiberFn fn0, GraceFiberFn fn1) {
+    (void)fn1;
+    return fn0 ? fn0() : 0;
+}
+
+#elif defined(__linux__) && defined(__GLIBC__)
 
 typedef struct {
     ucontext_t ctx;

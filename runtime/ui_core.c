@@ -15,7 +15,7 @@
  * ========================================================================== */
 
 #include <math.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
 #include <dlfcn.h>
 #endif
 
@@ -611,7 +611,7 @@ typedef struct NuiCanvas {
     int cmd_cap;
 } NuiCanvas;
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__wasm__)
 static void nui_canvas_reset(NuiCanvas *cv, double w, double h) {
     for (int i = 0; i < cv->cmd_len; i++) {
         free(cv->cmds[i].text);
@@ -912,7 +912,7 @@ static int nui_plat_is_dark(NuiApp *app);
 static char *nui_plat_clipboard_get(NuiApp *app);
 static void nui_plat_clipboard_set(NuiApp *app, const char *text);
 static int nui_plat_open_url(const char *url);
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__wasm__)
 static void nui_plat_win_create(NuiWindow *win);
 #endif
 static void nui_plat_win_update_meta(NuiWindow *win);
@@ -928,8 +928,8 @@ static int nui_plat_win_screenshot(NuiWindow *win, const char *path);
 static void nui_plat_schedule_timer(NuiApp *app, NuiTimer *t);
 static void nui_plat_cancel_timer(NuiApp *app, NuiTimer *t);
 
-/* Fallback stubs for non-Linux / non-macOS targets (e.g. Windows cross-compile) */
-#if !defined(__linux__) && !defined(__APPLE__)
+/* Fallback stubs for non-Linux / non-macOS / non-WASM targets (e.g. Windows cross-compile) */
+#if !defined(__linux__) && !defined(__APPLE__) && !defined(__wasm__)
 static const char *nui_plat_name(void) { return "headless"; }
 static int nui_plat_webview_available(void) { return 0; }
 static int nui_plat_app_init(NuiApp *app) { (void)app; return 0; }
@@ -2200,7 +2200,7 @@ static int64_t nui_count_nodes(NuiElem *el) {
     return c;
 }
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__wasm__)
 static void nui_record_canvas(NuiElem *el) {
     if (!el || el->kind != NUI_KIND_CANVAS) return;
     nui_canvas_reset(&el->canvas, el->w, el->h);

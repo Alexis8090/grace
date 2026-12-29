@@ -4,6 +4,7 @@ Grace includes a **100% native, zero-JS-VM, zero-external-toolchain desktop UI f
 
 - **Linux:** Native **GDK 4 / GTK 4 + GPU-accelerated GSK (`GskRenderNode`) + Pango/Cairo + lazy WebKitGTK 6.0**, loaded dynamically via pure-C `dlopen` (zero GTK dev headers or `-lgtk-4` link flags needed at compile time, works across GTK 4.6 through 4.24+).
 - **macOS:** Native **AppKit + QuartzCore (`CALayer`) + CoreGraphics/CoreText + `WKWebView`**, loaded via pure-C Objective-C runtime + `dlopen` (zero `.m` files or `-framework` linker flags, ARM64 & x86_64 ABI-safe).
+- **Web (`--target web`):** **WebAssembly (`wasm32-wasi`, ~110 KB stripped) + zero-dependency Browser DOM host** — compiles the exact same Grace UI app to real browser DOM (`<button>`, `<input>`, `<textarea>`, HiDPI `<canvas>`, `<iframe>` WebView with `window.grace.postMessage()` IPC), with zero JS VM, zero Node/npm/Vite, and optional single-file standalone `.html` output.
 - **Headless:** Deterministic layout, event simulation, animation stepping, and JSON layout inspection for sub-5 ms `grace test` UI suites.
 
 ## Quick Start
@@ -47,11 +48,17 @@ fn main() -> i64 {
 }
 ```
 
-Compile and run in milliseconds:
+Compile and run in milliseconds on desktop or in any web browser:
 
 ```bash
+# Native desktop (Linux GDK 4 / GTK 4 or macOS AppKit)
 grace run examples/native_ui_studio.grace
 grace build examples/native_ui_studio.grace --release -o grace-studio
+
+# Web browser (WebAssembly + real Browser DOM — same source code!)
+grace run examples/native_ui_studio.grace --target web --port 8080
+grace build examples/native_ui_studio.grace --target web --release -o dist
+grace build examples/native_ui_studio.grace --target web --release -o grace-studio.html
 ```
 
 ## Core Architecture
@@ -73,9 +80,9 @@ grace build examples/native_ui_studio.grace --release -o grace-studio
    - Retained elements are reconciled by `key` / `#id` / position, preserving native widgets (`GtkEntry`, `NSTextField`, `WebKitWebView`, `WKWebView`), keyboard focus, scroll offsets, and in-flight spring animations.
 
 3. **Native Embedded `WebView` with Zero Airspace Bugs:**
-   - Uses `WebKitWebView` (GTK 4 GSK rounded clip + sibling overlays) on Linux and `WKWebView` (`CALayer` rounded corners + `GraceOverlayView`) on macOS.
-   - Automatically injects `window.grace.postMessage(msg)` for JS-to-Grace IPC (`on_message: |m| { ... }`) and supports Grace-to-JS via `win.webview_eval_js(id, js)`.
-   - Loaded lazily via `dlopen` so apps without `<WebView>` pay zero WebKit RAM or dependency overhead.
+   - Uses `WebKitWebView` (GTK 4 GSK rounded clip + sibling overlays) on Linux, `WKWebView` (`CALayer` rounded corners + `GraceOverlayView`) on macOS, and sandboxed `<iframe>` on Web.
+   - Automatically injects `window.grace.postMessage(msg)` for JS-to-Grace IPC (`on_message: |m| { ... }`) and supports Grace-to-JS via `win.webview_eval_js(id, js)` across desktop and browser identically.
+   - Loaded lazily via `dlopen` on desktop so apps without `<WebView>` pay zero WebKit RAM or dependency overhead.
 
 4. **Deterministic Headless UI Testing:**
    - Call `win.mount_headless()`, `win.click_id(...)`, `win.type_into(...)`, `win.scroll_at(...)`, `win.step(dt_ms)`, `win.box_w(id)`, and `win.layout_json()` inside standard `test "..." { ... }` blocks with zero display server required. See [tests/native_ui_tests.grace](../tests/native_ui_tests.grace).

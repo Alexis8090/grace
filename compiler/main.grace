@@ -42,13 +42,13 @@ fn print_help() {
     println("  pkg <add|install|rm|ls>  Manage package dependencies")
     println("  check [file]             Parse, type/borrow/effect check & DBM verify")
     println("  test <file>              Compile & run all `test \"...\"` blocks natively")
-    println("  run [file] [flags]       Compile & run a Grace program natively")
-    println("  build [file] [flags]     Compile to native binary, cross-target, LLVM IR, or Wasm32")
+    println("  run [file] [flags]       Compile & run a Grace program natively (or `--target web`)")
+    println("  build [file] [flags]     Compile to native binary, web bundle, cross-target, LLVM IR, or Wasm32")
     println("    --dev / -O0              Fast dev build (~15 ms via llc -O0 + shared runtime)")
     println("    --release / -O3          Standalone optimized binary (~30 ms)")
     println("    --cpu=native             Tune host `-O3` codegen for local CPU (`-march=native`)")
     println("    --supercompile           Effect-verified pure-program residualizer (142 B+ zero-libc ELF)")
-    println("    --target <target>        Cross-target: linux-x64, linux-arm64, linux-x64-musl,")
+    println("    --target <target>        Target: web, linux-x64, linux-arm64, linux-x64-musl,")
     println("                             linux-arm64-musl, macos-arm64, macos-x64, windows-x64,")
     println("                             windows-arm64, wasm32, or any LLVM target triple")
     println("    --cc <compiler>          Override cross C compiler/linker (e.g. `zig cc`, `mingw32-gcc`)")
@@ -155,8 +155,11 @@ fn cmd_test(path: str) -> i64 with fs.Read + fs.Write {
     sys.exec_argv(argv)
 }
 
-fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write {
+fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
+    let t0 = time.now_ns()
     var path: str = ""
+    var raw_target: str = "native"
+    var web_port: i64 = 8080
     var opt_level: i64 = 0
     var checked_arith = false
     var cpu_native = false
@@ -170,6 +173,10 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write {
             prog_args.push(a)
         } else if str.eq(a, "--") {
             pass_through = true
+        } else if str.eq(a, "--target") {
+            if i + 1 < argc { i += 1; raw_target = sys.arg(i) }
+        } else if str.eq(a, "--port") {
+            if i + 1 < argc { i += 1; web_port = str.parse_i64_or(sys.arg(i), 8080) }
         } else if str.eq(a, "--release") || str.eq(a, "-O3") {
             opt_level = 3
         } else if str.eq(a, "--dev") || str.eq(a, "-O0") || str.eq(a, "--native") {
@@ -198,6 +205,43 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
+    }
+
+    let norm_target = bp_normalize_target(raw_target)
+    if str.eq(norm_target, "web") {
+        bp_set_cross_opts("wasm32-unknown-wasi", "", "")
+        bp_set_cpu_native(false)
+        let src = fs.read_text(path)
+        let mod_node = parse_program(path, src)
+        let errs = check_module(mod_node)
+        let rendered = diag_render_all(src, path)
+        if str.len(rendered) > 0 { io.eprint(rendered) }
+        if errs > 0 { return 1 }
+
+        let ir = cg_emit_module(mod_node, false, checked_arith)
+        let cached_wasm = bp_compile_ir_to_cached_web_wasm(ir, opt_level, checked_arith)
+        if str.len(cached_wasm) == 0 {
+            io.eprintln(bp_last_error())
+            return 1
+        }
+        let stem = fs.path_stem(path)
+        let dev_dir = bp_web_dev_bundle_dir(cached_wasm, stem)
+        if str.len(dev_dir) == 0 {
+            io.eprintln(bp_last_error())
+            return 1
+        }
+        let wsz = fs.file_size(cached_wasm)
+        let dt = time.now_ns() - t0
+        var sb = StringBuilder.with_capacity(128)
+        sb.push_str("built web app (")
+        sb.push_i64(wsz / 1024)
+        sb.push_str(" KB wasm) in ")
+        sb.push_str(format_ms_tenths(dt))
+        sb.push_str(" -> http://127.0.0.1:")
+        sb.push_i64(web_port)
+        sb.push_str("/")
+        println(sb.finish())
+        return http.serve_dir(web_port, dev_dir)
     }
 
     bp_set_cross_opts("native", "", "")
@@ -288,13 +332,17 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
 
     let norm_target = bp_normalize_target(raw_target)
     if str.len(norm_target) == 0 {
-        io.eprintln(str.concat("error: unknown target `", str.concat(raw_target, "`\n  supported: linux-x64, linux-arm64, linux-x64-musl, linux-arm64-musl, macos-arm64, macos-x64, windows-x64, windows-arm64, wasm32, or any LLVM triple")))
+        io.eprintln(str.concat("error: unknown target `", str.concat(raw_target, "`\n  supported: web, linux-x64, linux-arm64, linux-x64-musl, linux-arm64-musl, macos-arm64, macos-x64, windows-x64, windows-arm64, wasm32, or any LLVM triple")))
         return 1
     }
 
     let is_wasm = str.eq(norm_target, "wasm32")
+    let is_web = str.eq(norm_target, "web")
     if is_wasm {
         bp_set_cross_opts("native", "", "")
+        bp_set_cpu_native(false)
+    } else if is_web {
+        bp_set_cross_opts("wasm32-unknown-wasi", cc_override, sysroot)
         bp_set_cpu_native(false)
     } else {
         bp_set_cross_opts(norm_target, cc_override, sysroot)
@@ -302,7 +350,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
     }
 
     let src = fs.read_text(path)
-    let want_sep = !emit_ir && !portable_ir && !is_wasm && !supercompile && !sys.has_env("GRACE_MONOLITHIC")
+    let want_sep = !emit_ir && !portable_ir && !is_wasm && !is_web && !supercompile && !sys.has_env("GRACE_MONOLITHIC")
     var mod_node: i64 = 0
     if want_sep { mod_node = parse_program_cached(path, src, bp_mode_key(opt_level, checked_arith)) }
     else { mod_node = parse_program(path, src) }
@@ -310,6 +358,36 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
     let rendered = diag_render_all(src, path)
     if str.len(rendered) > 0 { io.eprint(rendered) }
     if errs > 0 { return 1 }
+
+    // Full Native UI Web Backend (`--target web` -> Wasm32 + zero-dependency Browser DOM host)
+    if is_web && !emit_ir {
+        let ir = cg_emit_module(mod_node, false, checked_arith)
+        let cached_wasm = bp_compile_ir_to_cached_web_wasm(ir, opt_level, checked_arith)
+        if str.len(cached_wasm) == 0 {
+            io.eprintln(bp_last_error())
+            return 1
+        }
+        let stem = fs.path_stem(path)
+        if str.len(out_path) == 0 {
+            out_path = str.concat(stem, "-web")
+        }
+        if !bp_write_web_bundle(cached_wasm, out_path, stem) {
+            io.eprintln(bp_last_error())
+            return 1
+        }
+        let wsz = fs.file_size(cached_wasm)
+        let dt = time.now_ns() - t0
+        var sb = StringBuilder.with_capacity(128)
+        sb.push_str("built web bundle -> ")
+        sb.push_str(out_path)
+        sb.push_str(" (")
+        sb.push_i64(wsz / 1024)
+        sb.push_str(" KB wasm in ")
+        sb.push_str(format_ms_tenths(dt))
+        sb.push_str(")")
+        println(sb.finish())
+        return 0
+    }
 
     // Direct zero-clang Wasm32 target
     if is_wasm {

@@ -66,5 +66,11 @@ pub fn embedded_full_runtime_c() -> str {
     sb.push_byte(10)
     sb.push_str(include_str("runtime/ui_appkit.c"))
     sb.push_byte(10)
+    sb.push_str(include_str("runtime/ui_web.c"))
+    sb.push_byte(10)
     sb.finish()
+}
+
+pub fn embedded_ui_web_host_js() -> str {
+    include_str("runtime/ui_web_host.js")
 }

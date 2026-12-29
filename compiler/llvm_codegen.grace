@@ -6931,7 +6931,7 @@ fn emit_closure_val(expr: i64, hint_p0: i64) -> str {
     let buf = next_tmp()
     let env_slot = next_tmp()
     let env_ptr = next_tmp()
-    ir_s("  "); ir_s(buf); ir_s(" = call ptr @malloc(i64 "); ir_i((2 + ncap) * 8); ir_ln(")")
+    ir_s("  "); ir_s(buf); ir_s(" = call ptr @grace_alloc(i64 "); ir_i((2 + ncap) * 8); ir_ln(")")
     ir_s("  store ptr @"); ir_s(fname); ir_s(", ptr "); ir_ln(buf)
     ir_s("  "); ir_s(env_slot); ir_s(" = getelementptr ptr, ptr "); ir_s(buf); ir_ln(", i64 1")
     ir_s("  "); ir_s(env_ptr); ir_s(" = getelementptr i64, ptr "); ir_s(buf); ir_ln(", i64 2")
