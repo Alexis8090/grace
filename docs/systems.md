@@ -181,6 +181,6 @@ For browser UIs, Grace islands lazily import only the host calls they actually r
 - `canvas.*` — 2D HTML5 Canvas drawing primitives
 - `dom.*` — DOM text/attribute/class updates
 
-See [Unified `html` & `ui` View DSL & Wasm32 Islands](./guide-web-ui.html) and [site/islands/](https://github.com/egoist/grace/tree/master/site/islands) for 4 production browser islands compiled directly with `grace web build`.
+See [Native & Web UI (`std.ui`)](./guide-native-ui.html), [Unified `html` & `ui` View DSL & Wasm32 Islands](./guide-web-ui.html), and [site/app.grace](https://github.com/egoist/grace/blob/master/site/app.grace) (the official Grace website built 100% in `std.ui` and compiled via `--target web`).
 
 Next: learn how to work with multi-file packages and third-party dependencies in [Packages & Third-Party Dependencies](./guide-packages.html).

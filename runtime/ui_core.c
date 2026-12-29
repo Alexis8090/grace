@@ -767,6 +767,7 @@ typedef struct NuiElem {
     double abs_x, abs_y;
     double content_w, content_h;
     double scroll_x, scroll_y;
+    uint32_t scroll_gen;
     double text_w, text_h;
 
     /* Interactive states */
@@ -1588,13 +1589,14 @@ static NuiElem *nui_reconcile(NuiWindow *win, NuiElem *old_el, GraceUiNode *node
 /* ---------- Text Measurement (Platform Pango/CoreText + Headless Fallback) ---------- */
 
 static void nui_measure_text_fallback(const char *text, double font_size, int weight, int mono, double max_w, double *out_w, double *out_h) {
+    double lh_mul = font_size >= 48.0 ? 1.04 : 1.35;
     if (!text || !text[0]) {
         if (out_w) *out_w = 0.0;
-        if (out_h) *out_h = font_size * 1.35;
+        if (out_h) *out_h = font_size * lh_mul;
         return;
     }
     double avg_cw = font_size * (mono ? 0.60 : (weight >= 600 ? 0.56 : 0.53));
-    double line_h = font_size * 1.35;
+    double line_h = font_size * lh_mul;
     double cur_w = 0.0, max_line_w = 0.0;
     int lines = 1;
     const unsigned char *p = (const unsigned char *)text;
@@ -1670,20 +1672,22 @@ static void nui_measure_intrinsic(NuiWindow *win, NuiElem *el, double avail_w, d
     }
     double pad_h = st->pad[1] + st->pad[3];
     double pad_v = st->pad[0] + st->pad[2];
+    double bdr_h = st->border_w[1] + st->border_w[3];
+    double bdr_v = st->border_w[0] + st->border_w[2];
     double explicit_w = nui_resolve_dim(st->w, avail_w, -1.0);
     double explicit_h = nui_resolve_dim(st->h, avail_h, -1.0);
 
     if (el->kind == NUI_KIND_TEXT) {
         double max_tw = -1.0;
-        if (explicit_w >= 0.0) max_tw = nui_fmaxd(0.0, explicit_w - pad_h);
-        else if (st->max_w.kind != NUI_DIM_AUTO) max_tw = nui_fmaxd(0.0, nui_resolve_dim(st->max_w, avail_w, avail_w) - pad_h);
-        else if (avail_w > 0.0) max_tw = nui_fmaxd(0.0, avail_w - pad_h);
+        if (explicit_w >= 0.0) max_tw = nui_fmaxd(0.0, explicit_w - pad_h - bdr_h);
+        else if (st->max_w.kind != NUI_DIM_AUTO) max_tw = nui_fmaxd(0.0, nui_resolve_dim(st->max_w, avail_w, avail_w) - pad_h - bdr_h);
+        else if (avail_w > 0.0) max_tw = nui_fmaxd(0.0, avail_w - pad_h - bdr_h);
         double tw = 0.0, th = 0.0;
         nui_measure_text(win, el->text, st->font_size, st->font_weight, st->font_mono, st->truncate ? -1.0 : max_tw, &tw, &th);
         el->text_w = tw;
         el->text_h = th;
-        double w = explicit_w >= 0.0 ? explicit_w : (tw + pad_h);
-        double h = explicit_h >= 0.0 ? explicit_h : (th + pad_v);
+        double w = explicit_w >= 0.0 ? explicit_w : (tw + pad_h + bdr_h);
+        double h = explicit_h >= 0.0 ? explicit_h : (th + pad_v + bdr_v);
         *out_w = nui_clamp_size(w, st->min_w, st->max_w, avail_w);
         *out_h = nui_clamp_size(h, st->min_h, st->max_h, avail_h);
         return;
@@ -1694,8 +1698,8 @@ static void nui_measure_intrinsic(NuiWindow *win, NuiElem *el, double avail_w, d
         nui_measure_text(win, el->text, st->font_size, st->font_weight, st->font_mono, -1.0, &tw, &th);
         el->text_w = tw;
         el->text_h = th;
-        double w = explicit_w >= 0.0 ? explicit_w : (tw + pad_h);
-        double h = explicit_h >= 0.0 ? explicit_h : (th + pad_v);
+        double w = explicit_w >= 0.0 ? explicit_w : (tw + pad_h + bdr_h);
+        double h = explicit_h >= 0.0 ? explicit_h : (th + pad_v + bdr_v);
         *out_w = nui_clamp_size(w, st->min_w, st->max_w, avail_w);
         *out_h = nui_clamp_size(h, st->min_h, st->max_h, avail_h);
         return;
@@ -1713,9 +1717,15 @@ static void nui_measure_intrinsic(NuiWindow *win, NuiElem *el, double avail_w, d
         return;
     }
 
-    /* Container intrinsic measurement */
-    double inner_avail_w = explicit_w >= 0.0 ? nui_fmaxd(0.0, explicit_w - pad_h) : (avail_w >= 0.0 ? nui_fmaxd(0.0, avail_w - pad_h) : -1.0);
-    double inner_avail_h = explicit_h >= 0.0 ? nui_fmaxd(0.0, explicit_h - pad_v) : (avail_h >= 0.0 ? nui_fmaxd(0.0, avail_h - pad_v) : -1.0);
+    /* Container intrinsic measurement (clamp width/height by min/max BEFORE measuring children!) */
+    double eff_w = explicit_w >= 0.0
+        ? nui_clamp_size(explicit_w, st->min_w, st->max_w, avail_w)
+        : (avail_w >= 0.0 && st->max_w.kind != NUI_DIM_AUTO ? nui_fmind(avail_w, nui_resolve_dim(st->max_w, avail_w, avail_w)) : avail_w);
+    double eff_h = explicit_h >= 0.0
+        ? nui_clamp_size(explicit_h, st->min_h, st->max_h, avail_h)
+        : avail_h;
+    double inner_avail_w = eff_w >= 0.0 ? nui_fmaxd(0.0, eff_w - pad_h) : -1.0;
+    double inner_avail_h = eff_h >= 0.0 ? nui_fmaxd(0.0, eff_h - pad_v) : -1.0;
     double cw = 0.0, ch = 0.0;
 
     if (st->display == NUI_DISPLAY_GRID) {
@@ -1739,6 +1749,44 @@ static void nui_measure_intrinsic(NuiWindow *win, NuiElem *el, double avail_w, d
             flow_idx++;
         }
         cw = inner_avail_w > 0.0 ? inner_avail_w : 0.0;
+    } else if (st->dir == NUI_DIR_ROW && inner_avail_w > 0.0 && !st->wrap) {
+        /* 2-pass row intrinsic measurement: measure fixed items first so flex_grow items wrap to their real column width */
+        int flow_count = 0;
+        double fixed_w = 0.0, total_grow = 0.0;
+        for (int i = 0; i < el->child_len; i++) {
+            NuiElem *c = el->children[i];
+            if (c->style.display == NUI_DISPLAY_NONE || c->style.position == NUI_POS_ABSOLUTE) continue;
+            flow_count++;
+            if (c->style.flex_grow > 0.0 && c->style.w.kind == NUI_DIM_AUTO) {
+                total_grow += c->style.flex_grow;
+                fixed_w += c->style.margin[1] + c->style.margin[3];
+            } else {
+                double mw = 0, mh = 0;
+                nui_measure_intrinsic(win, c, inner_avail_w, inner_avail_h, &mw, &mh);
+                mw += c->style.margin[1] + c->style.margin[3];
+                mh += c->style.margin[0] + c->style.margin[2];
+                fixed_w += mw;
+                if (mh > ch) ch = mh;
+            }
+        }
+        double total_gaps = flow_count > 1 ? st->gap_x * (double)(flow_count - 1) : 0.0;
+        double rem_w = nui_fmaxd(0.0, inner_avail_w - fixed_w - total_gaps);
+        cw = fixed_w + total_gaps;
+        if (total_grow > 0.0) {
+            for (int i = 0; i < el->child_len; i++) {
+                NuiElem *c = el->children[i];
+                if (c->style.display == NUI_DISPLAY_NONE || c->style.position == NUI_POS_ABSOLUTE) continue;
+                if (c->style.flex_grow > 0.0 && c->style.w.kind == NUI_DIM_AUTO) {
+                    double share_w = rem_w * (c->style.flex_grow / total_grow);
+                    share_w = nui_clamp_size(share_w, c->style.min_w, c->style.max_w, inner_avail_w);
+                    double mw = 0, mh = 0;
+                    nui_measure_intrinsic(win, c, share_w, inner_avail_h, &mw, &mh);
+                    mh += c->style.margin[0] + c->style.margin[2];
+                    if (mh > ch) ch = mh;
+                    cw += share_w;
+                }
+            }
+        }
     } else {
         int flow_count = 0;
         for (int i = 0; i < el->child_len; i++) {
@@ -1997,12 +2045,20 @@ static void nui_layout_elem(NuiWindow *win, NuiElem *el, double x, double y, dou
                 NuiElem *c = el->children[flow[line_start + k]];
                 used_after += final_main[k] + margin_main[line_start + k];
                 double cc = base_cross[line_start + k];
-                /* Re-measure wrapped text height if width changed in row */
-                if (is_row && c->kind == NUI_KIND_TEXT && c->style.h.kind == NUI_DIM_AUTO) {
-                    double tw = 0, th = 0;
-                    double inner_tw = nui_fmaxd(0.0, final_main[k] - c->style.pad[1] - c->style.pad[3]);
-                    nui_measure_text(win, c->text, c->style.font_size, c->style.font_weight, c->style.font_mono, inner_tw, &tw, &th);
-                    cc = th + c->style.pad[0] + c->style.pad[2];
+                /* Re-measure wrapped text or container height if width changed in row */
+                if (is_row && c->style.h.kind == NUI_DIM_AUTO) {
+                    if (c->kind == NUI_KIND_TEXT) {
+                        double tw = 0, th = 0;
+                        double inner_tw = nui_fmaxd(0.0, final_main[k] - c->style.pad[1] - c->style.pad[3]);
+                        nui_measure_text(win, c->text, c->style.font_size, c->style.font_weight, c->style.font_mono, inner_tw, &tw, &th);
+                        cc = th + c->style.pad[0] + c->style.pad[2];
+                        base_cross[line_start + k] = cc;
+                    } else if (c->child_len > 0 && nui_fabsd(final_main[k] - base_main[line_start + k]) > 1.0) {
+                        double rw = 0, rh = 0;
+                        nui_measure_intrinsic(win, c, final_main[k], inner_h, &rw, &rh);
+                        cc = rh;
+                        base_cross[line_start + k] = cc;
+                    }
                 }
                 double total_c = cc + margin_cross[line_start + k];
                 if (total_c > line_cross) line_cross = total_c;
@@ -3415,6 +3471,7 @@ void grace_nui_win_scroll_to(void *win_p, const char *id, int64_t x_bits, int64_
     if (!el) return;
     el->scroll_x = nui_clampd(nui_bits_to_f64(x_bits), 0.0, nui_fmaxd(0.0, el->content_w - el->w));
     el->scroll_y = nui_clampd(nui_bits_to_f64(y_bits), 0.0, nui_fmaxd(0.0, el->content_h - el->h));
+    el->scroll_gen++;
     nui_win_perform_layout(win);
     if (!win->headless) nui_plat_win_request_redraw(win);
 }

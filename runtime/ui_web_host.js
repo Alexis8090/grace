@@ -54,14 +54,15 @@
   }
 
   function measureText(text, fontSize, weight, mono, maxW) {
-    if (!text) return [0, fontSize * 1.35];
+    const lhMul = fontSize >= 48 ? 1.04 : 1.35;
+    if (!text) return [0, fontSize * lhMul];
     const cacheKey = weight + "|" + fontSize + "|" + mono + "|" + Math.round(maxW) + "|" + text;
     const hit = measureCache.get(cacheKey);
     if (hit) return hit;
 
     const fam = mono ? MONO : SANS;
     measureCtx.font = weight + " " + fontSize + "px " + fam;
-    const lineH = fontSize * 1.35;
+    const lineH = fontSize * lhMul;
     const rawLines = text.split("\n");
     let maxLineW = 0;
     let totalLines = 0;
@@ -266,7 +267,7 @@
     } else if (kind === K_WEBVIEW) {
       el = document.createElement("iframe");
       el.dataset.graceNativeWebview = "1";
-      el.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups");
+      el.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox");
     } else {
       el = document.createElement("div");
     }
@@ -414,6 +415,8 @@
 
       const x = f32(), y = f32(), w = f32(), h = f32();
       const cw = f32(), ch = f32();
+      const scrollX = f32(), scrollY = f32();
+      const scrollGen = u32();
       const pt = f32(), pr = f32(), pb = f32(), pl = f32();
       const bt = f32(), br = f32(), bb = f32(), bl = f32();
       const bgR = f32(), bgG = f32(), bgB = f32(), bgA = f32();
@@ -543,6 +546,11 @@
           rec.spacer.style.width = Math.max(1, cw) + "px";
           rec.spacer.style.height = Math.max(1, ch) + "px";
         }
+        if (rec.scrollGen !== scrollGen) {
+          rec.scrollGen = scrollGen;
+          el.scrollLeft = scrollX;
+          el.scrollTop = scrollY;
+        }
       } else if (kind !== K_PROGRESS) {
         s.overflowX = ovXScroll ? "auto" : (ovXHidden ? "hidden" : "");
         s.overflowY = ovYScroll ? "auto" : (ovYHidden ? "hidden" : "");
@@ -576,11 +584,14 @@
         rec.checkSvg.style.opacity = t > 0.35 ? "1" : "0";
       } else if (kind === K_SLIDER) {
         const t = Math.max(0, Math.min(1, thumbVal));
+        const fillCol = (fgA > 0.001 && (fgR !== 1 || fgG !== 1 || fgB !== 1)) ? rgbaCss(fgR, fgG, fgB, fgA) : "#6366f1";
         s.background = "transparent";
         rec.track.style.top = ((h - 4) * 0.5) + "px";
         rec.track.style.background = currentDark ? "#27272a" : "#e4e4e7";
+        rec.fill.style.background = fillCol;
         rec.fill.style.width = (t * 100).toFixed(2) + "%";
         const span = Math.max(1, w - 16);
+        rec.thumb.style.borderColor = fillCol;
         rec.thumb.style.top = ((h - 16) * 0.5) + "px";
         rec.thumb.style.left = (8 + t * span - 8).toFixed(2) + "px";
       } else if (kind === K_PROGRESS) {
@@ -588,6 +599,7 @@
         s.background = bgA > 0.001 ? rgbaCss(bgR, bgG, bgB, bgA) : (currentDark ? "#27272a" : "#e4e4e7");
         const fillCol = (fgA > 0.001 && (fgR !== 1 || fgG !== 1 || fgB !== 1)) ? rgbaCss(fgR, fgG, fgB, fgA) : "#6366f1";
         rec.fill.style.background = fillCol;
+        rec.fill.style.borderRadius = radCss;
         rec.fill.style.width = (t * 100).toFixed(2) + "%";
       } else if (kind !== K_CANVAS && kind !== K_WEBVIEW && kind !== K_IMAGE) {
         if (hasGrad) {
@@ -625,7 +637,7 @@
         s.fontSize = fontSize + "px";
         s.fontWeight = String(fontWeight || 400);
         s.fontFamily = fontMono ? MONO : SANS;
-        s.lineHeight = "1.35";
+        s.lineHeight = fontSize >= 48 ? "1.04" : "1.35";
         s.padding = pt + "px " + pr + "px " + pb + "px " + pl + "px";
         s.textAlign = textAlign === 1 ? "center" : (textAlign === 2 ? "right" : "left");
       }

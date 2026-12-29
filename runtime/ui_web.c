@@ -181,6 +181,9 @@ static void nui_web_write_elem(NuiElem *el, uint64_t parent_uid, uint32_t child_
     nui_wb_f32((float)el->h);
     nui_wb_f32((float)el->content_w);
     nui_wb_f32((float)el->content_h);
+    nui_wb_f32((float)el->scroll_x);
+    nui_wb_f32((float)el->scroll_y);
+    nui_wb_u32(el->scroll_gen);
 
     /* Padding & Border widths (t, r, b, l) */
     for (int i = 0; i < 4; i++) nui_wb_f32((float)st->pad[i]);

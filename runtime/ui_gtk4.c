@@ -806,7 +806,7 @@ static void nui_gtk_snapshot_elem(NuiWindow *win, void *root_widget, NuiElem *el
         NuiGdkRGBA tc = is_dark ? (NuiGdkRGBA){ 0.24f, 0.24f, 0.28f, 1.0f } : (NuiGdkRGBA){ 0.85f, 0.85f, 0.88f, 1.0f };
         g_gtk.gtk_snapshot_push_rounded_clip(snapshot, &tr);
         g_gtk.gtk_snapshot_append_color(snapshot, &tc, &tr.bounds);
-        NuiGdkRGBA ac = { 0.388f, 0.400f, 0.945f, 1.0f };
+        NuiGdkRGBA ac = st->color.set ? fg : (NuiGdkRGBA){ 0.388f, 0.400f, 0.945f, 1.0f };
         NuiGskRect fill_r = { { pad, cy - 3.0f }, { (float)(tw * t), 6.0f } };
         g_gtk.gtk_snapshot_append_color(snapshot, &ac, &fill_r);
         g_gtk.gtk_snapshot_pop(snapshot);
@@ -822,8 +822,7 @@ static void nui_gtk_snapshot_elem(NuiWindow *win, void *root_widget, NuiElem *el
         g_gtk.gtk_snapshot_append_color(snapshot, &white, &krr.bounds);
         g_gtk.gtk_snapshot_pop(snapshot);
         float kbw[4] = { 1.5f, 1.5f, 1.5f, 1.5f };
-        NuiGdkRGBA k_accent = { 0.388f, 0.400f, 0.945f, 1.0f };
-        NuiGdkRGBA kbc[4] = { k_accent, k_accent, k_accent, k_accent };
+        NuiGdkRGBA kbc[4] = { ac, ac, ac, ac };
         g_gtk.gtk_snapshot_append_border(snapshot, &krr, kbw, kbc);
     } else if (el->kind == NUI_KIND_PROGRESS) {
         double t = el->a_thumb.inited ? nui_clampd(el->a_thumb.cur, 0.0, 1.0) : el->progress_val;

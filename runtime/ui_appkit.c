@@ -632,7 +632,8 @@ static void nui_mac_paint_elem(NuiWindow *win, NuiElem *el, void *cg, void *cs, 
         g_mac.CGContextBeginPath(cg);
         nui_cg_add_rrect(cg, pad, cy - 3.0, tw, 6.0, 3.0);
         g_mac.CGContextFillPath(cg);
-        g_mac.CGContextSetRGBFillColor(cg, 0.388, 0.400, 0.945, 1.0);
+        NuiColor ac = st->color.set ? fg : nui_hex_u32(0x6366f1, 1.0f);
+        g_mac.CGContextSetRGBFillColor(cg, ac.r, ac.g, ac.b, ac.a);
         g_mac.CGContextBeginPath(cg);
         nui_cg_add_rrect(cg, pad, cy - 3.0, nui_fmaxd(6.0, tw * t), 6.0, 3.0);
         g_mac.CGContextFillPath(cg);
@@ -647,7 +648,7 @@ static void nui_mac_paint_elem(NuiWindow *win, NuiElem *el, void *cg, void *cs, 
         nui_cg_add_rrect(cg, kx, cy - 8.0, 16.0, 16.0, 8.0);
         g_mac.CGContextFillPath(cg);
         g_mac.CGContextRestoreGState(cg);
-        g_mac.CGContextSetRGBStrokeColor(cg, 0.388, 0.400, 0.945, 1.0);
+        g_mac.CGContextSetRGBStrokeColor(cg, ac.r, ac.g, ac.b, ac.a);
         g_mac.CGContextSetLineWidth(cg, 1.5);
         g_mac.CGContextBeginPath(cg);
         nui_cg_add_rrect(cg, kx + 0.75, cy - 7.25, 14.5, 14.5, 7.25);

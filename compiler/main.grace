@@ -550,7 +550,46 @@ fn cmd_web_build(site_dir: str, out_dir: str) -> i64 with fs.Read + fs.Write {
         return 1
     }
 
-    // 1. Compile all Wasm32 browser islands with direct pure-Grace Wasm emitter (zero clang/wasm-ld!)
+    // 1. If `<site_dir>/app.grace` exists, build the full `std.ui` WebAssembly app (`--target web --release`)
+    let app_entry = fs.path_join(site_dir, "app.grace")
+    var app_wasm_bytes: i64 = 0
+    if fs.is_file(app_entry) {
+        bp_set_cross_opts("wasm32-unknown-wasi", "", "")
+        bp_set_cpu_native(false)
+        let asrc = fs.read_text(app_entry)
+        let amod = parse_program(app_entry, asrc)
+        let aerrs = check_module(amod)
+        let arendered = diag_render_all(asrc, app_entry)
+        if str.len(arendered) > 0 { io.eprint(arendered) }
+        if aerrs > 0 { return 1 }
+        let air = cg_emit_module(amod, false, false)
+        let cached_wasm = bp_compile_ir_to_cached_web_wasm(air, 3, false)
+        if str.len(cached_wasm) == 0 {
+            io.eprintln(bp_last_error())
+            return 1
+        }
+        let app_title = if str.eq(site_dir, "site") {
+            "Grace — A systems language that proves its own code"
+        } else {
+            fs.path_stem(app_entry)
+        }
+        if !bp_write_web_bundle(cached_wasm, out_dir, app_title) {
+            io.eprintln(bp_last_error())
+            return 1
+        }
+        app_wasm_bytes = fs.file_size(cached_wasm)
+        var ln = StringBuilder.with_capacity(96)
+        ln.push_str("  ui app  ")
+        ln.push_str(app_entry)
+        ln.push_str(" -> ")
+        ln.push_str(out_dir)
+        ln.push_str("/app.wasm (")
+        ln.push_i64(app_wasm_bytes / 1024)
+        ln.push_str(" KB)")
+        println(ln.finish())
+    }
+
+    // 2. Compile any Wasm32 browser islands with direct pure-Grace Wasm emitter (zero clang/wasm-ld!)
     let islands_src = fs.path_join(site_dir, "islands")
     let islands_out = fs.path_join(out_dir, "islands")
     var island_count: i64 = 0
@@ -598,61 +637,71 @@ fn cmd_web_build(site_dir: str, out_dir: str) -> i64 with fs.Read + fs.Write {
         }
     }
 
-    // 2. Copy static assets from `<site_dir>/public/`
+    // 3. Copy static assets from `<site_dir>/public/`
     let copied = copy_dir_recursive(fs.path_join(site_dir, "public"), out_dir)
 
-    // 3. Compile & execute `<site_dir>/site.grace` via fast cached `--dev` pipeline
+    // 4. Compile & execute `<site_dir>/site.grace` if present (static companion pages / API docs / sitemap)
     let site_entry = fs.path_join(site_dir, "site.grace")
     if !fs.is_file(site_entry) {
-        io.eprintln(str.concat("error: missing `", str.concat(site_entry, "`")))
-        return 1
-    }
-    bp_set_cross_opts("native", "", "")
-    let ssrc = fs.read_text(site_entry)
-    let use_sep = !sys.has_env("GRACE_MONOLITHIC")
-    var smod: i64 = 0
-    if use_sep { smod = parse_program_cached(site_entry, ssrc, bp_mode_key(0, false)) }
-    else { smod = parse_program(site_entry, ssrc) }
-    let serrs = check_module(smod)
-    if serrs > 0 {
-        io.eprint(diag_render_all(ssrc, site_entry))
-        return 1
-    }
-    var bin: str = ""
-    if use_sep && g_mod_count >= 2 {
-        bin = bp_compile_separate_to_cached_bin(smod, 0, false, false)
+        if app_wasm_bytes == 0 {
+            io.eprintln(str.concat("error: missing `", str.concat(app_entry, str.concat("` or `", str.concat(site_entry, "`")))))
+            return 1
+        }
     } else {
-        let ir = cg_emit_module(smod, false, false)
-        bin = bp_compile_ir_to_cached_bin(ir, 0, false)
-    }
-    if str.len(bin) == 0 {
-        io.eprintln(bp_last_error())
-        return 1
-    }
+        bp_set_cross_opts("native", "", "")
+        let ssrc = fs.read_text(site_entry)
+        let use_sep = !sys.has_env("GRACE_MONOLITHIC")
+        var smod: i64 = 0
+        if use_sep { smod = parse_program_cached(site_entry, ssrc, bp_mode_key(0, false)) }
+        else { smod = parse_program(site_entry, ssrc) }
+        let serrs = check_module(smod)
+        if serrs > 0 {
+            io.eprint(diag_render_all(ssrc, site_entry))
+            return 1
+        }
+        var bin: str = ""
+        if use_sep && g_mod_count >= 2 {
+            bin = bp_compile_separate_to_cached_bin(smod, 0, false, false)
+        } else {
+            let ir = cg_emit_module(smod, false, false)
+            bin = bp_compile_ir_to_cached_bin(ir, 0, false)
+        }
+        if str.len(bin) == 0 {
+            io.eprintln(bp_last_error())
+            return 1
+        }
 
-    let _ = sys.set_env("GRACE_WEB_OUT", out_dir)
-    let self_bin = sys.arg(0)
-    if str.len(self_bin) > 0 {
-        let _ = sys.set_env("GRACE_BIN", fs.abs_path(self_bin))
+        let _ = sys.set_env("GRACE_WEB_OUT", out_dir)
+        let self_bin = sys.arg(0)
+        if str.len(self_bin) > 0 {
+            let _ = sys.set_env("GRACE_BIN", fs.abs_path(self_bin))
+        }
+        var argv = StrVec.with_capacity(1)
+        argv.push(bin)
+        let rc = sys.exec_argv(argv)
+        if rc != 0 { return rc }
     }
-    var argv = StrVec.with_capacity(1)
-    argv.push(bin)
-    let rc = sys.exec_argv(argv)
-    if rc != 0 { return rc }
 
     let dt = time.now_ns() - t0
-    var sum = StringBuilder.with_capacity(128)
+    var sum = StringBuilder.with_capacity(160)
     sum.push_str("built Grace site -> ")
     sum.push_str(out_dir)
     sum.push_str(" in ")
     sum.push_str(format_ms_tenths(dt))
     sum.push_str(" (")
-    sum.push_i64(island_count)
-    sum.push_str(" wasm islands = ")
-    sum.push_i64(island_bytes)
-    sum.push_str(" B, ")
+    if app_wasm_bytes > 0 {
+        sum.push_str("std.ui web app = ")
+        sum.push_i64(app_wasm_bytes / 1024)
+        sum.push_str(" KB wasm, ")
+    }
+    if island_count > 0 {
+        sum.push_i64(island_count)
+        sum.push_str(" wasm islands = ")
+        sum.push_i64(island_bytes)
+        sum.push_str(" B, ")
+    }
     sum.push_i64(copied)
-    sum.push_str(" static assets, zero Rust/Node/wasm-ld)")
+    sum.push_str(" static assets, zero Rust/Node/JS framework)")
     println(sum.finish())
     0
 }
