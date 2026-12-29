@@ -39,6 +39,24 @@ pub fn prefetch_write(buf: Bytes, off: i64) {
     __rt.hint_prefetch_write(buf, off)
 }
 
+/// Issues a non-faulting read cache prefetch for `Vec[f32]` at element index `idx`.
+@inline
+pub fn prefetch_vec_f32(v: Vec[f32], idx: i64) {
+    __rt.hint_prefetch_vec_f32(v, idx)
+}
+
+/// Issues a non-faulting read cache prefetch for `Vec[u32]` at element index `idx`.
+@inline
+pub fn prefetch_vec_u32(v: Vec[u32], idx: i64) {
+    __rt.hint_prefetch_vec_u32(v, idx)
+}
+
+/// Issues a non-faulting read cache prefetch for `Vec[i64]` at element index `idx`.
+@inline
+pub fn prefetch_vec_i64(v: Vec[i64], idx: i64) {
+    __rt.hint_prefetch_vec_i64(v, idx)
+}
+
 /// Signals a busy-wait spin loop iteration.
 @inline
 pub fn spin_loop() {

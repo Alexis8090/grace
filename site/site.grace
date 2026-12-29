@@ -87,7 +87,7 @@ pub fn main() -> i64 with fs.Read + fs.Write {
     assert fs.write_text(fs.path_join(out_dir, "sitemap.xml"), sitemap.finish())
 
     // llms.txt
-    let llms = "# Grace v0.2.12 (100% self-hosted)\n\nA systems language that proves its own code.\nZero GC. Native LLVM, Cross-Platform Native & Web UI (std.ui), and Wasm32. 100% self-hosted in pure Grace.\n\n- website (built 100% in Grace std.ui --target web): https://grace.egoist.dev/\n- source of this website: https://github.com/egoist/grace/blob/master/site/app.grace\n- repository: https://github.com/egoist/grace\n- install: `mise use -g github:egoist/grace`\n- searchable stdlib API reference (29 modules incl. std.ui, std.simd, std.hint, std.toml & std.yaml): https://grace.egoist.dev/std/\n"
+    let llms = "# Grace v0.2.12 (100% self-hosted)\n\nA systems language that proves its own code.\nZero GC. Native LLVM, Cross-Platform Native & Web UI (std.ui), SIMD Vector Search & GGUF Inference, and Wasm32. 100% self-hosted in pure Grace.\n\n- website (built 100% in Grace std.ui --target web): https://grace.egoist.dev/\n- source of this website: https://github.com/egoist/grace/blob/master/site/app.grace\n- repository: https://github.com/egoist/grace\n- install: `mise use -g github:egoist/grace`\n- searchable stdlib API reference (31 modules incl. std.ui, std.ann, std.gguf, std.simd, std.hint, std.toml & std.yaml): https://grace.egoist.dev/std/\n"
     assert fs.write_text(fs.path_join(out_dir, "llms.txt"), llms)
 
     println(str.concat("  static  ", str.concat(out_dir, str.concat(" (", str.concat(str.from_i64(std_mods.len()), " stdlib API doc pages + posters + sitemap + llms.txt)")))))

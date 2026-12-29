@@ -1064,7 +1064,7 @@ fn build_home_view(
                     "07",
                     "SELF-HOSTED",
                     "Built in Grace",
-                    "A 100% self-hosted compiler with 29 stdlib modules, unified html & ui view DSL, and a direct pure-Grace LLVM & Wasm32 pipeline.",
+                    "A 100% self-hosted compiler with 31 stdlib modules, unified html & ui view DSL, and a direct pure-Grace LLVM & Wasm32 pipeline.",
                     "stage-1 == stage-2 bit-identical llvm ir & elf · zero rust · zero node · zero wasm-ld"
                 )
                 VStack(gap: 16, style: Style.new().w_full().pt(28).pb(56)) {
@@ -1113,7 +1113,7 @@ fn build_home_view(
                         @cta_row("cta-docs",     "Documentation & Tour",     "Overview, Language Tour, Core Features (Comptime, Borrows, DBM, Effects, Tail Calls) & Guides", "→", || { go_doc(0) })
                         @cta_row("cta-ui",       "Native & Web UI (std.ui)", "One Grace codebase compiling to Linux GTK 4, macOS AppKit, and zero-dep Web WASM/DOM",         "→", || { go_doc(7) })
                         @cta_row("cta-comptime", "Comptime & Core Features", "comptime, include_str, re\"...\"/sql\"...\", split borrows, requires/DBM, effects & FFI",      "→", || { go_doc(2) })
-                        @cta_row("cta-stdlib",   "Standard Library (29)",    "Searchable 29-module catalog (std.ui, std.simd, std.toml, std.yaml, crypto, http, regex)",     "→", || { go_page(2) })
+                        @cta_row("cta-stdlib",   "Standard Library (31)",    "Searchable 31-module catalog (std.ui, std.ann, std.gguf, std.simd, std.toml, std.yaml, crypto)", "→", || { go_page(2) })
                         @cta_row("cta-ichor",    "Grace 0.2.10 vs Ichor",    "8/8 sweep on default -O3 (2.05× geomean) · full ARM64 + x86_64 SIMD/crypto parity",            "→", || { go_page(3) })
                         @cta_row("cta-kampfer",  "Grace 0.2.8 vs Kampfer",   "153 B effect-verified ELF (vs 167 B) · 6/6 soundness proofs vs 0/6 · real -O3 speedups",       "→", || { go_page(4) })
                         @cta_row("cta-spec",     "Architecture & Design",    "Provenance, algebraic effects, DBM prover, comptime, Blood vs Rust vs Grace (DESIGN.md)",      "→", || { go_spec(0) })
@@ -1186,7 +1186,7 @@ fn build_docs_view(
                 }
                 VStack(gap: 4, style: Style.new().w_full().pt(8).border_t(1, c_line())) {
                     Text(style: Style.new().px(14).pb(4).mono().font_size(11).color(c_ink3())) { "REFERENCE" }
-                    @sidebar_doc_btn("doc-ref-std",   "Stdlib Catalog (29) →",    false, || { go_page(2) })
+                    @sidebar_doc_btn("doc-ref-std",   "Stdlib Catalog (31) →",    false, || { go_page(2) })
                     @sidebar_doc_btn("doc-ref-spec",  "Architecture (DESIGN.md)", false, || { go_spec(0) })
                     @sidebar_doc_btn("doc-ref-grm",   "Formal Grammar (GRACE.md)", false, || { go_spec(1) })
                     @sidebar_doc_btn("doc-ref-api",   "Full API Reference ↗",     false, || { open_url_cb("./std/index.html") })
@@ -1230,110 +1230,116 @@ fn build_docs_view(
     }
 }
 
-// ── STDLIB CATALOG VIEW (Searchable 29-Module Directory) ───────────────────
+// ── STDLIB CATALOG VIEW (Searchable 31-Module Directory) ───────────────────
 
-const STDLIB_COUNT: i64 = 29
+const STDLIB_COUNT: i64 = 31
 
 fn std_mod_name(i: i64) -> str {
     if i == 0  { return "std.ui" }
-    if i == 1  { return "std.web" }
-    if i == 2  { return "std.simd" }
-    if i == 3  { return "std.toml" }
-    if i == 4  { return "std.yaml" }
-    if i == 5  { return "std.json" }
-    if i == 6  { return "std.crypto" }
-    if i == 7  { return "std.collections" }
-    if i == 8  { return "std.sort" }
-    if i == 9  { return "std.http" }
-    if i == 10 { return "std.regex" }
-    if i == 11 { return "std.fs" }
-    if i == 12 { return "std.cli" }
-    if i == 13 { return "std.effects" }
-    if i == 14 { return "std.mem" }
-    if i == 15 { return "std.hint" }
-    if i == 16 { return "std.str" }
-    if i == 17 { return "std.bytes" }
-    if i == 18 { return "std.bits" }
-    if i == 19 { return "std.hash" }
-    if i == 20 { return "std.enc" }
-    if i == 21 { return "std.math" }
-    if i == 22 { return "std.rand" }
-    if i == 23 { return "std.sync" }
-    if i == 24 { return "std.sys" }
-    if i == 25 { return "std.io" }
-    if i == 26 { return "std.time" }
-    if i == 27 { return "std.test" }
+    if i == 1  { return "std.ann" }
+    if i == 2  { return "std.gguf" }
+    if i == 3  { return "std.web" }
+    if i == 4  { return "std.simd" }
+    if i == 5  { return "std.toml" }
+    if i == 6  { return "std.yaml" }
+    if i == 7  { return "std.json" }
+    if i == 8  { return "std.crypto" }
+    if i == 9  { return "std.collections" }
+    if i == 10 { return "std.sort" }
+    if i == 11 { return "std.http" }
+    if i == 12 { return "std.regex" }
+    if i == 13 { return "std.fs" }
+    if i == 14 { return "std.cli" }
+    if i == 15 { return "std.effects" }
+    if i == 16 { return "std.mem" }
+    if i == 17 { return "std.hint" }
+    if i == 18 { return "std.str" }
+    if i == 19 { return "std.bytes" }
+    if i == 20 { return "std.bits" }
+    if i == 21 { return "std.hash" }
+    if i == 22 { return "std.enc" }
+    if i == 23 { return "std.math" }
+    if i == 24 { return "std.rand" }
+    if i == 25 { return "std.sync" }
+    if i == 26 { return "std.sys" }
+    if i == 27 { return "std.io" }
+    if i == 28 { return "std.time" }
+    if i == 29 { return "std.test" }
     "std.prelude"
 }
 
 fn std_mod_cat(i: i64) -> str {
-    if i == 0 || i == 1 || i == 9 { return "UI & Web" }
-    if i == 2 || i == 3 || i == 4 || i == 5 || i == 6 || i == 8 || i == 10 || i == 19 || i == 20 { return "Data & SIMD" }
-    if i == 11 || i == 12 || i == 24 || i == 25 || i == 26 || i == 27 { return "OS & Tooling" }
+    if i == 0 || i == 3 || i == 11 { return "UI & Web" }
+    if i == 1 || i == 2 || i == 4 || i == 5 || i == 6 || i == 7 || i == 8 || i == 10 || i == 12 || i == 21 || i == 22 { return "Data & SIMD" }
+    if i == 13 || i == 14 || i == 26 || i == 27 || i == 28 || i == 29 { return "OS & Tooling" }
     "Core & Systems"
 }
 
 fn std_mod_desc(i: i64) -> str {
     if i == 0  { return "Cross-platform native & web UI (GDK 4/GTK 4, macOS AppKit, Web WASM/DOM) with Style, Color, Signals, Canvas & WebView." }
-    if i == 1  { return "Compile-time html {} & ui {} node runtime, Markdown->HTML engine, CSS minifier, and Wasm32 island helpers." }
-    if i == 2  { return "Portable hardware-dispatched 128/256-bit SIMD vectors (AVX2 & ARM64 NEON) with zero-overhead lowering." }
-    if i == 3  { return "Zero-copy SIMD TOML v1.0 parser running at 1.55 GB/s with typed dot-path accessors." }
-    if i == 4  { return "Zero-copy SIMD YAML 1.2 parser running at 1.21 GB/s supporting nested maps, sequences, and multiline scalars." }
-    if i == 5  { return "Flat-tape SSE2/NEON JSON parser & serializer with zero per-node heap allocations." }
-    if i == 6  { return "Hardware-accelerated SHA-256 (SHA-NI & ARMv8 Crypto), HMAC-SHA256, CSPRNG, and constant-time comparison." }
-    if i == 7  { return "SIMD SwissTable HashMap, 4-ary prefetched Floyd BinaryHeap, unboxed Vec[T], StrVec & StringBuilder." }
-    if i == 8  { return "L1-resident 128-way IPS4o + 12-bit LSD radix sort with deterministic O(N log N) fallback." }
-    if i == 9  { return "Native HTTP/1.1 multi-route server, static directory server, and HTTP client with typed algebraic net effects." }
-    if i == 10 { return "Linear-time NFA/Thompson regular expression engine with compile-time checked re\"...\" literals." }
-    if i == 11 { return "Capability-typed filesystem I/O (fs.Read / fs.Write), recursive directory walk, globbing, and path manipulation." }
-    if i == 12 { return "Ergonomic CLI argument parser, subcommand dispatch, terminal width detection, and ANSI color helpers." }
-    if i == 13 { return "Built-in capability effect definitions (fs, net, time, Console) and deterministic concurrency scheduler." }
-    if i == 14 { return "Scoped O(1) bump Arena allocator, raw buffer utilities, alignment helpers, and explicit drop control." }
-    if i == 15 { return "Compiler optimization hints: likely/unlikely branch prediction, prefetch, black_box, and unreachable." }
-    if i == 16 { return "UTF-8 string operations: slice, find, split, replace_all, lines, trim, case conversion & integer/float formatting." }
-    if i == 17 { return "Growable byte buffer with zero-copy slicing, little/big-endian integer encoding, and hex formatting." }
-    if i == 18 { return "Zero-cost bit manipulation intrinsics: popcount, clz, ctz, rotate left/right, and byte swaps." }
-    if i == 19 { return "4-way hardware CRC-32C (SSE4.2 & ARMv8 CRC32), wyhash, FNV-1a, and fast avalanche mixing." }
-    if i == 20 { return "AVX2 Muła-Lemire & ARM64 NEON Base64/Base64URL codecs, hex encoding, and URL percent encoding." }
-    if i == 21 { return "IEEE-754 floating-point math, transcendental functions, clamping, rounding, and integer arithmetic helpers." }
-    if i == 22 { return "Fast deterministic xoshiro256** & splitmix64 PRNGs plus OS entropy seeding." }
-    if i == 23 { return "Atomic primitives, mutexes, channels, and scoped task synchronization." }
-    if i == 24 { return "Process arguments, environment variables, subprocess execution with stdout/stderr capture, and exit codes." }
-    if i == 25 { return "Buffered standard input/output/error streams and formatted printing." }
-    if i == 26 { return "Monotonic nanosecond clock, wall clock, duration literals (10.ms), and sleep." }
-    if i == 27 { return "Built-in assertion helpers, property checks, and structured test runner integration." }
+    if i == 1  { return "Pure-Grace SIMD vector search (HNSW, IVF-Flat, Product Quantization, cosine/L2/dot kernels) with zero native ML deps." }
+    if i == 2  { return "Pure-Grace GGUF v2/v3 parser and quantized transformer inference (Q4_0/Q4_K/Q8_0/F16/F32, RoPE, GQA, KV cache)." }
+    if i == 3  { return "Compile-time html {} & ui {} node runtime, Markdown->HTML engine, CSS minifier, and Wasm32 island helpers." }
+    if i == 4  { return "Portable hardware-dispatched 128/256-bit SIMD vectors (AVX2 & ARM64 NEON) with zero-overhead lowering." }
+    if i == 5  { return "Zero-copy SIMD TOML v1.0 parser running at 1.55 GB/s with typed dot-path accessors." }
+    if i == 6  { return "Zero-copy SIMD YAML 1.2 parser running at 1.21 GB/s supporting nested maps, sequences, and multiline scalars." }
+    if i == 7  { return "Flat-tape SSE2/NEON JSON parser & serializer with zero per-node heap allocations." }
+    if i == 8  { return "Hardware-accelerated SHA-256 (SHA-NI & ARMv8 Crypto), HMAC-SHA256, CSPRNG, and constant-time comparison." }
+    if i == 9  { return "SIMD SwissTable HashMap, 4-ary prefetched Floyd BinaryHeap, unboxed Vec[T], StrVec & StringBuilder." }
+    if i == 10 { return "L1-resident 128-way IPS4o + 12-bit LSD radix sort with deterministic O(N log N) fallback." }
+    if i == 11 { return "Native HTTP/1.1 multi-route server, static directory server, and HTTP client with typed algebraic net effects." }
+    if i == 12 { return "Linear-time NFA/Thompson regular expression engine with compile-time checked re\"...\" literals." }
+    if i == 13 { return "Capability-typed filesystem I/O (fs.Read / fs.Write), recursive directory walk, globbing, and path manipulation." }
+    if i == 14 { return "Ergonomic CLI argument parser, subcommand dispatch, terminal width detection, and ANSI color helpers." }
+    if i == 15 { return "Built-in capability effect definitions (fs, net, time, Console) and deterministic concurrency scheduler." }
+    if i == 16 { return "Scoped O(1) bump Arena allocator, raw buffer utilities, alignment helpers, and explicit drop control." }
+    if i == 17 { return "Compiler optimization hints: likely/unlikely branch prediction, prefetch, black_box, and unreachable." }
+    if i == 18 { return "UTF-8 string operations: slice, find, split, replace_all, lines, trim, case conversion & integer/float formatting." }
+    if i == 19 { return "Growable byte buffer with zero-copy slicing, little/big-endian integer encoding, and hex formatting." }
+    if i == 20 { return "Zero-cost bit manipulation intrinsics: popcount, clz, ctz, rotate left/right, and byte swaps." }
+    if i == 21 { return "4-way hardware CRC-32C (SSE4.2 & ARMv8 CRC32), wyhash, FNV-1a, and fast avalanche mixing." }
+    if i == 22 { return "AVX2 Muła-Lemire & ARM64 NEON Base64/Base64URL codecs, hex encoding, and URL percent encoding." }
+    if i == 23 { return "IEEE-754 floating-point math, transcendental functions, clamping, rounding, and integer arithmetic helpers." }
+    if i == 24 { return "Fast deterministic xoshiro256** & splitmix64 PRNGs plus OS entropy seeding." }
+    if i == 25 { return "Atomic primitives, mutexes, channels, and scoped task synchronization." }
+    if i == 26 { return "Process arguments, environment variables, subprocess execution with stdout/stderr capture, and exit codes." }
+    if i == 27 { return "Buffered standard input/output/error streams and formatted printing." }
+    if i == 28 { return "Monotonic nanosecond clock, wall clock, duration literals (10.ms), and sleep." }
+    if i == 29 { return "Built-in assertion helpers, property checks, and structured test runner integration." }
     "Auto-imported core types, Option/Result helpers, panic/assert, and ubiquitous utilities."
 }
 
 fn std_mod_exports(i: i64) -> str {
     if i == 0  { return "App · Window · Style · Color · Signal · StrSignal · UiCanvas" }
-    if i == 1  { return "UiNode · markdown_to_html · minify_css · slugify" }
-    if i == 2  { return "f32x8 · i64x4 · u8x16 · load · store · hsum" }
-    if i == 3  { return "TomlDoc.parse · get_path · get_path_i64 · get_path_bool" }
-    if i == 4  { return "YamlDoc.parse · get_path · get_path_i64" }
-    if i == 5  { return "JsonDoc.parse · get_str · get_i64 · stringify" }
-    if i == 6  { return "sha256_str · sha256_bytes · hmac_sha256" }
-    if i == 7  { return "HashMap · BinaryHeap · Vec · StrVec · StringBuilder" }
-    if i == 8  { return "sort_i64 · sort_f64 · is_sorted" }
-    if i == 9  { return "Server · serve_dir · get · post · Response" }
-    if i == 10 { return "Regex.compile · is_match · find · replace_all" }
-    if i == 11 { return "read_text · write_text · list_dir · walk · glob" }
-    if i == 12 { return "ArgParser · flag · option · ansi_bold" }
-    if i == 13 { return "fs.Read · fs.Write · net.Listen · time.Clock" }
-    if i == 14 { return "Arena.new · Bytes.zeroed · size_of · align_of" }
-    if i == 15 { return "likely · unlikely · prefetch · black_box" }
-    if i == 16 { return "concat · slice · split · contains · replace_all" }
-    if i == 17 { return "Bytes · push · read_u32_le · to_hex" }
-    if i == 18 { return "popcnt · clz · ctz · rotl · bswap64" }
-    if i == 19 { return "crc32c · wyhash · fnv1a" }
-    if i == 20 { return "base64_encode · base64_decode · hex_encode" }
-    if i == 21 { return "sin · cos · sqrt · floor · clamp" }
-    if i == 22 { return "Rng.seed · next_u64 · range_i64" }
-    if i == 23 { return "AtomicI64 · Mutex · Channel" }
-    if i == 24 { return "argc · arg · env · exec_argv · exec_capture" }
-    if i == 25 { return "print · println · eprintln · read_line" }
-    if i == 26 { return "now_ns · unix_s · sleep_ms" }
-    if i == 27 { return "assert_eq · assert_ne · approx_eq" }
+    if i == 1  { return "HnswIndex · IvfFlatIndex · FlatIndex · dot_f32 · l2_sq_f32" }
+    if i == 2  { return "GgufFile · LlamaModel · KvCache · forward · generate" }
+    if i == 3  { return "UiNode · markdown_to_html · minify_css · slugify" }
+    if i == 4  { return "f32x8 · i64x4 · u8x16 · load · store · hsum" }
+    if i == 5  { return "TomlDoc.parse · get_path · get_path_i64 · get_path_bool" }
+    if i == 6  { return "YamlDoc.parse · get_path · get_path_i64" }
+    if i == 7  { return "JsonDoc.parse · get_str · get_i64 · stringify" }
+    if i == 8  { return "sha256_str · sha256_bytes · hmac_sha256" }
+    if i == 9  { return "HashMap · BinaryHeap · Vec · StrVec · StringBuilder" }
+    if i == 10 { return "sort_i64 · sort_f64 · is_sorted" }
+    if i == 11 { return "Server · serve_dir · get · post · Response" }
+    if i == 12 { return "Regex.compile · is_match · find · replace_all" }
+    if i == 13 { return "read_text · write_text · list_dir · walk · glob" }
+    if i == 14 { return "ArgParser · flag · option · ansi_bold" }
+    if i == 15 { return "fs.Read · fs.Write · net.Listen · time.Clock" }
+    if i == 16 { return "Arena.new · Bytes.zeroed · size_of · align_of" }
+    if i == 17 { return "likely · unlikely · prefetch · black_box" }
+    if i == 18 { return "concat · slice · split · contains · replace_all" }
+    if i == 19 { return "Bytes · push · read_u32_le · to_hex" }
+    if i == 20 { return "popcnt · clz · ctz · rotl · bswap64" }
+    if i == 21 { return "crc32c · wyhash · fnv1a" }
+    if i == 22 { return "base64_encode · base64_decode · hex_encode" }
+    if i == 23 { return "sin · cos · sqrt · floor · clamp" }
+    if i == 24 { return "Rng.seed · next_u64 · range_i64" }
+    if i == 25 { return "AtomicI64 · Mutex · Channel" }
+    if i == 26 { return "argc · arg · env · exec_argv · exec_capture" }
+    if i == 27 { return "print · println · eprintln · read_line" }
+    if i == 28 { return "now_ns · unix_s · sleep_ms" }
+    if i == 29 { return "assert_eq · assert_ne · approx_eq" }
     "println · assert · panic · Option · Result"
 }
 
@@ -1374,7 +1380,7 @@ fn build_stdlib_view(
                     HStack(gap: 8) {
                         Text(style: Style.new().mono().font_size(12).color(c_ink3())) { "STANDARD LIBRARY" }
                         Text(style: Style.new().mono().font_size(12).color(c_accent())) { "/" }
-                        Text(style: Style.new().mono().font_size(12).color(c_ink3())) { "29 ZERO-DEPENDENCY MODULES" }
+                        Text(style: Style.new().mono().font_size(12).color(c_ink3())) { "31 ZERO-DEPENDENCY MODULES" }
                     }
                     HStack(gap: 0, style: Style.new().items("end")) {
                         Text(style: Style.new().font_size(60).bold().color(c_ink())) { "Batteries included" }
@@ -1399,7 +1405,7 @@ fn build_stdlib_view(
                         on_change: |v| { search_sig.set(v) }
                     )
                     HStack(gap: 8, style: Style.new().wrap()) {
-                        @tab_pill("cat-0", "All (29)",       ci == 0, || { cat_sig.set(0) })
+                        @tab_pill("cat-0", "All (31)",       ci == 0, || { cat_sig.set(0) })
                         @tab_pill("cat-1", "Core & Systems", ci == 1, || { cat_sig.set(1) })
                         @tab_pill("cat-2", "Data & SIMD",    ci == 2, || { cat_sig.set(2) })
                         @tab_pill("cat-3", "UI & Web",       ci == 3, || { cat_sig.set(3) })
@@ -1745,7 +1751,7 @@ pub fn main() -> i64 {
         } else if p == 1 {
             win.set_title(str.concat(doc_label(di), " · Grace Docs"))
         } else if p == 2 {
-            win.set_title("Standard Library (29 Modules) · Grace")
+            win.set_title("Standard Library (31 Modules) · Grace")
         } else if p == 3 {
             win.set_title("Grace 0.2.10 vs Ichor · Honest Audit")
         } else if p == 4 {

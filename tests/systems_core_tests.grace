@@ -9,7 +9,8 @@
 use std.str
 use std.bits
 use std.hint
-use std.simd.{u8x16, u8x32, m8x32, i32x4, i32x8, i64x4, f64x4}
+use std.math
+use std.simd.{u8x16, u8x32, m8x32, i32x4, i32x8, i64x4, f32x4, f32x8, f64x4}
 
 struct CfgNode {
     key_meta: u32,
@@ -311,4 +312,62 @@ test "inline hardware bit-ops, std.hint, inline Bytes wide codecs, and zero-copy
     var ssum: i64 = 0
     for ch in s { ssum += ch }
     assert(ssum == 71 + 114 + 97 + 99 + 101 + 83 + 73 + 77 + 68, "inline for ch in s")
+}
+
+test "f32x8 FMA/sqrt/abs, i32x8 widening loads, u8x16/u8x32 dot_i8 & Bytes float codecs" {
+    var va = Vec[f32].zeroed(16)
+    var vb = Vec[f32].zeroed(16)
+    var i: i64 = 0
+    while i < 16 {
+        va[i] = (i as f64) - 7.5
+        vb[i] = 2.0
+        i += 1
+    }
+    hint.prefetch_vec_f32(va, 0)
+    let f0 = f32x8.load_vec(va, 0)
+    let f1 = f32x8.load_vec(vb, 0)
+    let fma_v = f0.fma(f1, f32x8.splat(1.0))
+    assert(math.fabs(fma_v.lane(0) - (-7.5 * 2.0 + 1.0)) < 1.0e-5, "f32x8.fma")
+    let abs_v = f0.abs()
+    assert(math.fabs(abs_v.lane(0) - 7.5) < 1.0e-5, "f32x8.abs")
+    let sq_v = f32x8.splat(9.0).sqrt()
+    assert(math.fabs(sq_v.lane(3) - 3.0) < 1.0e-5, "f32x8.sqrt")
+    let i8v = f32x8.splat(4.0).to_i32x8()
+    assert(i8v.reduce_add() == 32, "f32x8.to_i32x8")
+
+    // i32x8.load_i8 / load_u8 -> to_f32x8
+    var sb = Bytes.zeroed(32)
+    i = 0
+    while i < 32 {
+        let sv = (i % 15) - 7
+        sb[i] = sv & 0xFF
+        i += 1
+    }
+    let w_i8 = i32x8.load_i8(sb, 0)
+    assert(w_i8.lane(0) == -7 && w_i8.lane(7) == 0, "i32x8.load_i8 sign-extension")
+    let wf = w_i8.to_f32x8()
+    assert(math.fabs(wf.lane(0) + 7.0) < 1.0e-5, "i32x8.to_f32x8")
+
+    // u8x16.concat + u8x32.dot_i8 (vpmaddwd / sdot)
+    let lo16 = u8x16.load(sb, 0)
+    let hi16 = u8x16.load(sb, 16)
+    let joined = lo16.concat(hi16)
+    let direct = u8x32.load(sb, 0)
+    let d_join = joined.dot_i8(direct)
+    var ref_d: i64 = 0
+    i = 0
+    while i < 32 {
+        let sv = (i % 15) - 7
+        ref_d += sv * sv
+        i += 1
+    }
+    assert(d_join == ref_d, "u8x16.concat + u8x32.dot_i8 exact match")
+    assert(lo16.dot_i8(lo16) + hi16.dot_i8(hi16) == ref_d, "u8x16.dot_i8 exact match")
+
+    // Inline Bytes float codecs (read_f32_le, write_f32_le, read_f64_le, write_f64_le)
+    var fb = Bytes.zeroed(16)
+    fb.write_f32_le(0, -3.25)
+    fb.write_f64_le(8, 123456.7890123)
+    assert(math.fabs(fb.read_f32_le(0) + 3.25) < 1.0e-6, "Bytes write/read_f32_le")
+    assert(math.fabs(fb.read_f64_le(8) - 123456.7890123) < 1.0e-12, "Bytes write/read_f64_le")
 }

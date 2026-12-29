@@ -131,24 +131,27 @@ if [ "$VERIFY" = "1" ]; then
     GRACE_TEST_BIN="$ROOT/build/grace" ./build/grace test tests/toml_yaml_tests.grace
     GRACE_TEST_BIN="$ROOT/build/grace" ./build/grace test tests/systems_core_tests.grace
     GRACE_TEST_BIN="$ROOT/build/grace" ./build/grace test tests/native_ui_tests.grace
+    GRACE_TEST_BIN="$ROOT/build/grace" ./build/grace test tests/ann_tests.grace
+    GRACE_TEST_BIN="$ROOT/build/grace" ./build/grace test tests/gguf_tests.grace
     ./build/grace test examples/wasm_math.grace
     ./build/grace test examples/ui_and_web_dsl.grace
     ./build/grace test examples/deterministic_sim.grace
     ./build/grace test examples/tailcall_vm.grace
     ./build/grace test bench/grace/det_race_1000.grace
 
-    echo "==> Verifying live web API server, CLI grep tool & pure-Grace SIMD TOML parser..."
+    echo "==> Verifying live web API server, CLI grep tool, SIMD TOML parser & local AI engine..."
     ./build/grace run examples/web_api_server.grace -- --self-test
     ./build/grace run examples/deterministic_sim.grace >/dev/null
     ./build/grace run examples/tailcall_vm.grace >/dev/null
     ./build/grace run examples/simd_toml_parser.grace >/dev/null
+    ./build/grace run examples/local_ai_engine.grace >/dev/null
     printf "alpha\ngrace-fast\nbeta\n" | ./build/grace run examples/cli_grep_tool.grace -- -n "grace-[a-z]+" | grep -q "2:grace-fast"
 
-    echo "==> Verifying all 8 examples & all 29 stdlib modules..."
+    echo "==> Verifying all 9 examples & all 31 stdlib modules..."
     for f in examples/*.grace std/*.grace; do
         ./build/grace check "$f" >/dev/null
     done
-    echo "  ALL TESTS, EXAMPLES (8/8), AND STDLIB MODULES (29/29) PASSED!"
+    echo "  ALL TESTS, EXAMPLES (9/9), AND STDLIB MODULES (31/31) PASSED!"
 fi
 
 echo "done: build/grace"
