@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Grace vs C++ AI — Mobile Benchmark Card</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 800px;
+    height: 1030px;
+    background: #F3F5F9;
+    color: #0F172A;
+    font-family: "Adwaita Sans", "Noto Sans", "Liberation Sans", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  .page {
+    width: 800px;
+    height: 1030px;
+    padding: 50px 56px 40px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  /* Header */
+  .header {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .title {
+    font-size: 62px;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    line-height: 1.0;
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+  }
+  .title .grace { color: #0F172A; }
+  .title .vs {
+    font-size: 36px;
+    font-weight: 600;
+    color: #94A3B8;
+    letter-spacing: -0.02em;
+  }
+  .title .alt { color: #1D54D8; }
+
+  .subrow {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 2px;
+  }
+  .subtitle {
+    font-size: 16px;
+    font-weight: 450;
+    color: #64748B;
+    letter-spacing: -0.01em;
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .leg-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .leg-box {
+    width: 11px;
+    height: 11px;
+    display: inline-block;
+  }
+  .leg-grace { color: #0F172A; }
+  .leg-grace .leg-box { background: #0F172A; }
+  .leg-alt { color: #1D54D8; }
+  .leg-alt .leg-box { background: #1D54D8; }
+
+  /* Rows */
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    margin-top: 6px;
+  }
+  .row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .row-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  .row-label {
+    display: flex;
+    align-items: baseline;
+    gap: 11px;
+  }
+  .row-name {
+    font-size: 21px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    color: #0F172A;
+  }
+  .row-desc {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 13px;
+    font-weight: 400;
+    color: #7B8798;
+    letter-spacing: -0.01em;
+  }
+  .row-mult {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: #0F172A;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bars {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .bar-line {
+    display: flex;
+    align-items: center;
+    height: 24px;
+    width: 100%;
+  }
+  .bar {
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-right: 11px;
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  .bar.grace {
+    background: #0F172A;
+    color: #F8FAFC;
+  }
+  .bar.alt {
+    background: #1D54D8;
+    color: #FFFFFF;
+  }
+  .bar-out {
+    margin-left: 10px;
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 13px;
+    font-weight: 650;
+    color: #0F172A;
+    white-space: nowrap;
+  }
+
+  /* Footer */
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding-top: 6px;
+  }
+  .foot-left {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 12.5px;
+    color: #7B8798;
+  }
+  .foot-right {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #0F172A;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="header">
+    <div class="title">
+      <span class="grace">Grace</span>
+      <span class="vs">vs</span>
+      <span class="alt">C++ AI</span>
+    </div>
+    <div class="subrow">
+      <div class="subtitle">Ryzen 7 9700X · 1 thread · lower is better</div>
+      <div class="legend">
+        <span class="leg-item leg-grace"><span class="leg-box"></span>Grace 0.2.12</span>
+        <span class="leg-item leg-alt"><span class="leg-box"></span>FAISS · llama.cpp · C</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="rows">
+    <!-- 1. IVF-PQ -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">ivf-pq</span>
+          <span class="row-desc">20k×128D · PQ16 · vs FAISS 1.16</span>
+        </div>
+        <div class="row-mult">3.6×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 27.7%"></div>
+          <span class="bar-out">17.9 µs · 21.1 MiB</span>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">64.7 µs · 68.7 MiB</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. Qwen3 Q8_0 -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">qwen3 q8</span>
+          <span class="row-desc">22M · 64 tok · vs llama.cpp</span>
+        </div>
+        <div class="row-mult">1.6×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 63.0%">0.35 ms/tok · 48.8 MiB</div>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">0.56 ms/tok · 70.7 MiB</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. HNSW Build -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">hnsw build</span>
+          <span class="row-desc">20k×128D · M=16 · vs hnswlib</span>
+        </div>
+        <div class="row-mult">1.4×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 71.4%">345 ms · 27.4 MiB</div>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">484 ms · 56.6 MiB</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. HNSW Search -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">hnsw search</span>
+          <span class="row-desc">20k×128D · 99.7% · vs FAISS 1.16</span>
+        </div>
+        <div class="row-mult">1.31×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 76.3%">14.0 µs · 27.4 MiB</div>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">18.3 µs · 68.0 MiB</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5. Q4_0 GEMV -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">q4_0 gemv</span>
+          <span class="row-desc">2048×1024 · x86-64-v3 · vs C -O3</span>
+        </div>
+        <div class="row-mult">1.29×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 77.3%">56.5 µs · 74.3 GOP/s</div>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">73.1 µs · 57.4 GOP/s</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 6. Qwen3 Q4_0 -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">qwen3 q4</span>
+          <span class="row-desc">22M · 64 tok · vs llama.cpp</span>
+        </div>
+        <div class="row-mult">1.24×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 80.5%">0.34 ms/tok · 27.9 MiB</div>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">0.42 ms/tok · 70.0 MiB</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 7. Q8_0 GEMV -->
+    <div class="row">
+      <div class="row-head">
+        <div class="row-label">
+          <span class="row-name">q8_0 gemv</span>
+          <span class="row-desc">2048×1024 · x86-64-v3 · vs C -O3</span>
+        </div>
+        <div class="row-mult">1.21×</div>
+      </div>
+      <div class="bars">
+        <div class="bar-line">
+          <div class="bar grace" style="width: 82.9%">56.4 µs · 74.4 GOP/s</div>
+        </div>
+        <div class="bar-line">
+          <div class="bar alt" style="width: 100%">68.0 µs · 61.7 GOP/s</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div class="foot-left">226 KB single binary · ABBA 5× median · Peak RSS</div>
+    <div class="foot-right">grace-lang</div>
+  </div>
+</div>
+</body>
+</html>
