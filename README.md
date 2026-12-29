@@ -10,7 +10,7 @@ Grace is a compiled, zero-GC, capability-tracked systems and web programming lan
 - **Specification & Full EBNF Grammar:** [GRACE.md](GRACE.md) ([grace.egoist.dev/grammar.html](https://grace.egoist.dev/grammar.html))
 - **Standard Library Reference & Benchmarks:** [STDLIB.md](STDLIB.md)
 - **Architectural Comparison (Blood vs. Rust vs. Grace):** [DESIGN.md](DESIGN.md)
-- **Runnable Examples:** [`examples/`](examples/) (`web_api_server.grace`, `cli_grep_tool.grace`, `ui_and_web_dsl.grace`, `deterministic_sim.grace`, `tailcall_vm.grace`, `wasm_math.grace`)
+- **Runnable Examples:** [`examples/`](examples/) (`native_ui_studio.grace`, `web_api_server.grace`, `cli_grep_tool.grace`, `ui_and_web_dsl.grace`, `deterministic_sim.grace`, `tailcall_vm.grace`, `wasm_math.grace`)
 
 ---
 
@@ -27,7 +27,7 @@ Grace is a compiled, zero-GC, capability-tracked systems and web programming lan
 | **Tail Calls (`become`), Traits, C FFI (`extern`) & Standalone Wasm32** | [docs/systems.md](docs/systems.md) |
 | **Packages & Third-Party Dependencies (`package.grace` + `grace.lock`)** | [docs/guide-packages.md](docs/guide-packages.md) |
 | **Data Formats (`std.json`, `std.toml`, `std.yaml`) & SIMD Stdlib** | [docs/guide-data.md](docs/guide-data.md) |
-| **Native CLI Tools, HTTP/1.1 Servers, `html`/`ui` DSL & Builds** | [guide-cli.md](docs/guide-cli.md) · [guide-http.md](docs/guide-http.md) · [guide-web-ui.md](docs/guide-web-ui.md) · [guide-testing.md](docs/guide-testing.md) · [guide-build.md](docs/guide-build.md) |
+| **Native CLI Tools, HTTP/1.1 Servers, `html`/`ui` DSL, Desktop UI & Builds** | [guide-cli.md](docs/guide-cli.md) · [guide-http.md](docs/guide-http.md) · [guide-web-ui.md](docs/guide-web-ui.md) · [guide-native-ui.md](docs/guide-native-ui.md) · [guide-testing.md](docs/guide-testing.md) · [guide-build.md](docs/guide-build.md) |
 
 ---
 

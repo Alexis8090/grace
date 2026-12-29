@@ -1632,10 +1632,32 @@ fn infer_expr_kind(e: i64) -> i64 {
         {
             g_infer_owned = 1; return LK_STRVEC
         }
+        if rk == LK_UI_APP && str.eq(mth, "window") {
+            g_infer_owned = 0; return LK_UI_WINDOW
+        }
         if (lk_is_str(rk) && (str.eq(mth, "parse_f64") || str.eq(mth, "parse_f64_or"))) ||
-            ((rk == LK_TOML || rk == LK_YAML) && (str.eq(mth, "get_f64") || str.eq(mth, "get_path_f64")))
+            ((rk == LK_TOML || rk == LK_YAML) && (str.eq(mth, "get_f64") || str.eq(mth, "get_path_f64"))) ||
+            (rk == LK_UINODE && str.eq(mth, "prop_f64")) ||
+            (rk == LK_UI_SIGNAL && str.eq(mth, "get_f64")) ||
+            (rk == LK_UI_WINDOW && (str.eq(mth, "scale") || str.eq(mth, "box_x") || str.eq(mth, "box_y") || str.eq(mth, "box_w") || str.eq(mth, "box_h"))) ||
+            (rk == LK_UI_CANVAS && (str.eq(mth, "width") || str.eq(mth, "height"))) ||
+            (rk == LK_UI_EVENT && (str.eq(mth, "x") || str.eq(mth, "y") || str.eq(mth, "dx") || str.eq(mth, "dy")))
         {
             g_infer_owned = 0; return LK_FLOAT
+        }
+        if (rk == LK_UI_STR_SIGNAL && (str.eq(mth, "get") || str.eq(mth, "peek"))) ||
+            (rk == LK_UI_APP && (str.eq(mth, "clipboard_get") || str.eq(mth, "backend"))) ||
+            (rk == LK_UI_WINDOW && (str.eq(mth, "open_file_dialog") || str.eq(mth, "save_file_dialog") || str.eq(mth, "node_text") || str.eq(mth, "node_prop") || str.eq(mth, "layout_json"))) ||
+            (rk == LK_UI_EVENT && (str.eq(mth, "kind") || str.eq(mth, "target_id") || str.eq(mth, "key") || str.eq(mth, "text")))
+        {
+            g_infer_owned = 1; return LK_OWNED_STR
+        }
+        if (rk == LK_UI_APP && (str.eq(mth, "is_dark") || str.eq(mth, "open_url") || str.eq(mth, "is_webview_available"))) ||
+            (rk == LK_UI_WINDOW && (str.eq(mth, "is_dark") || str.eq(mth, "screenshot") || str.eq(mth, "click_id") || str.eq(mth, "click_at") || str.eq(mth, "type_into") || str.eq(mth, "submit_id") || str.eq(mth, "send_webview_msg"))) ||
+            (rk == LK_UI_SIGNAL && (str.eq(mth, "get_bool") || str.eq(mth, "toggle"))) ||
+            (rk == LK_UI_EVENT && (str.eq(mth, "ctrl") || str.eq(mth, "shift") || str.eq(mth, "alt") || str.eq(mth, "meta")))
+        {
+            g_infer_owned = 0; return LK_BOOL
         }
         if str.eq(mth, "finish") || str.eq(mth, "get_str") || str.eq(mth, "at_str") ||
             str.eq(mth, "get_path") || str.eq(mth, "to_str") || str.eq(mth, "trim") ||
@@ -3344,7 +3366,25 @@ fn emit_ui_node_into(parent: str, vn: i64) {
             } else {
                 let ak = infer_expr_kind(av)
                 let owned = g_infer_owned
+                let saved_hint = g_closure_hint_p0
+                if ak == LK_FN {
+                    if str.eq(an, "on_change") || str.eq(an, "on_input") || str.eq(an, "on_submit") ||
+                        str.eq(an, "on_message") || str.eq(an, "on_navigate") || str.eq(an, "on_url") ||
+                        str.eq(an, "on_select")
+                    {
+                        g_closure_hint_p0 = LK_STR
+                    } else if str.eq(an, "on_draw") {
+                        g_closure_hint_p0 = LK_UI_CANVAS
+                    } else if str.eq(an, "on_toggle") || str.eq(an, "on_hover") {
+                        g_closure_hint_p0 = LK_BOOL
+                    } else if str.eq(an, "on_slide") || str.eq(an, "on_scroll") {
+                        g_closure_hint_p0 = LK_FLOAT
+                    } else {
+                        g_closure_hint_p0 = LK_UI_EVENT
+                    }
+                }
                 let val = emit_expr(av)
+                g_closure_hint_p0 = saved_hint
                 if lk_is_str(ak) {
                     let vp = to_ptr(val)
                     ir_s("  call void @grace_ui_set_prop_str(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", ptr "); ir_s(vp); ir_ln(")")
@@ -3353,6 +3393,18 @@ fn emit_ui_node_into(parent: str, vn: i64) {
                     }
                 } else if ak == LK_BOOL {
                     ir_s("  call void @grace_ui_set_prop_bool(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", i64 "); ir_s(val); ir_ln(")")
+                } else if ak == LK_FLOAT {
+                    ir_s("  call void @grace_ui_set_prop_f64(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", i64 "); ir_s(val); ir_ln(")")
+                } else if ak == LK_FN {
+                    var arity: i64 = 0
+                    if g_n_kind[av] == NK_CLOSURE { arity = ast_clen(av) }
+                    else if g_n_kind[av] == NK_PATH {
+                        let nid = mod_resolve_local(g_cur_cg_mod, g_n_s0.get(av))
+                        if nid >= 0 && g_n_kind[nid] == NK_FN {
+                            arity = g_fn_param_count.get_or(mod_mangle(g_res_mod, g_res_name), 0)
+                        }
+                    }
+                    ir_s("  call void @grace_ui_set_prop_fn(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", i64 "); ir_s(val); ir_s(", i64 "); ir_i(arity); ir_ln(")")
                 } else {
                     ir_s("  call void @grace_ui_set_prop_i64(ptr "); ir_s(el); ir_s(", ptr "); ir_s(asym); ir_s(", i64 "); ir_s(val); ir_ln(")")
                 }
@@ -5560,6 +5612,8 @@ fn emit_expr(e: i64) -> str {
         while i < nargs {
             let saved_hint = g_closure_hint_p0
             if is_http_route && i == nargs - 1 { g_closure_hint_p0 = LK_HTTP_REQ }
+            else if rk == LK_UI_WINDOW && str.eq(mth, "on_key") && i == 0 { g_closure_hint_p0 = LK_UI_EVENT }
+            else if rk == LK_UI_STR_SIGNAL && str.eq(mth, "on_change") && i == 0 { g_closure_hint_p0 = LK_STR }
             av.push(emit_expr(g_n_i0[ast_child(e, i)]))
             g_closure_hint_p0 = saved_hint
             if g_terminated != 0 { return "0" }

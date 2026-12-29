@@ -185,6 +185,12 @@ typedef struct GraceUiProp {
     char *val;
 } GraceUiProp;
 
+typedef struct GraceUiFnProp {
+    char *key;
+    GraceClosure *closure;
+    int64_t arity;
+} GraceUiFnProp;
+
 typedef struct GraceUiNode {
     int64_t rc;
     char *tag;
@@ -194,6 +200,9 @@ typedef struct GraceUiNode {
     GraceUiProp *props;
     int64_t prop_len;
     int64_t prop_cap;
+    GraceUiFnProp *fn_props;
+    int64_t fn_prop_len;
+    int64_t fn_prop_cap;
     struct GraceUiNode **children;
     int64_t child_len;
     int64_t child_cap;
@@ -245,6 +254,10 @@ void grace_ui_free(GraceUiNode *n) {
         free(n->props[i].val);
     }
     free(n->props);
+    for (int64_t i = 0; i < n->fn_prop_len; i++) {
+        free(n->fn_props[i].key);
+    }
+    free(n->fn_props);
     for (int64_t i = 0; i < n->child_len; i++) {
         grace_ui_free(n->children[i]);
     }
@@ -299,6 +312,54 @@ void grace_ui_set_prop_i64(GraceUiNode *n, const char *key, int64_t val) {
 
 void grace_ui_set_prop_bool(GraceUiNode *n, const char *key, int64_t val) {
     if (val) grace_ui_set_prop_str(n, key, "true");
+}
+
+void grace_ui_set_prop_f64(GraceUiNode *n, const char *key, int64_t f64_bits) {
+    double d = 0.0;
+    memcpy(&d, &f64_bits, sizeof(double));
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.6g", d);
+    grace_ui_set_prop_str(n, key, buf);
+}
+
+void grace_ui_set_prop_fn(GraceUiNode *n, const char *key, int64_t closure_i64, int64_t arity) {
+    if (!n || !key || !closure_i64) return;
+    GraceClosure *cl = (GraceClosure *)(uintptr_t)closure_i64;
+    for (int64_t i = 0; i < n->fn_prop_len; i++) {
+        if (strcmp(n->fn_props[i].key, key) == 0) {
+            n->fn_props[i].closure = cl;
+            n->fn_props[i].arity = arity;
+            return;
+        }
+    }
+    if (n->fn_prop_len >= n->fn_prop_cap) {
+        n->fn_prop_cap = n->fn_prop_cap ? n->fn_prop_cap * 2 : 4;
+        n->fn_props = (GraceUiFnProp *)realloc(
+            n->fn_props, (size_t)n->fn_prop_cap * sizeof(GraceUiFnProp)
+        );
+    }
+    n->fn_props[n->fn_prop_len].key = grace_ui_strdup(key);
+    n->fn_props[n->fn_prop_len].closure = cl;
+    n->fn_props[n->fn_prop_len].arity = arity;
+    n->fn_prop_len++;
+}
+
+int64_t grace_ui_prop_f64(GraceUiNode *n, const char *key, int64_t def_bits) {
+    double d = 0.0;
+    memcpy(&d, &def_bits, sizeof(double));
+    if (n && key) {
+        for (int64_t i = 0; i < n->prop_len; i++) {
+            if (strcmp(n->props[i].key, key) == 0 && n->props[i].val) {
+                char *end = NULL;
+                double parsed = strtod(n->props[i].val, &end);
+                if (end != n->props[i].val) d = parsed;
+                break;
+            }
+        }
+    }
+    int64_t out = 0;
+    memcpy(&out, &d, sizeof(double));
+    return out;
 }
 
 void grace_ui_append_child(GraceUiNode *parent, GraceUiNode *child) {

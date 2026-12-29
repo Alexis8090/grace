@@ -56,6 +56,8 @@ impl UiNode {
     pub fn text(self) -> str
     /// Returns the value of property `name`, or `""` if absent.
     pub fn prop(self, name: str) -> str
+    /// Parses numeric property `name` as `f64`, falling back to `default_val`.
+    pub fn prop_f64(self, name: str, default_val: f64) -> f64
     /// Returns `true` if property `name` is present on this node.
     pub fn has_prop(self, name: str) -> bool
     /// Returns the number of direct child nodes.

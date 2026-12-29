@@ -257,7 +257,9 @@ fn chk_is_module_owned_rt_type(name: str) -> bool {
     str.eq(name, "HashMap") || str.eq(name, "SecureMap") || str.eq(name, "HashSet") ||
         str.eq(name, "StrMap") || str.eq(name, "Dict") || str.eq(name, "Deque") ||
         str.eq(name, "BinaryHeap") || str.eq(name, "BitSet") || str.eq(name, "Html") ||
-        str.eq(name, "UiNode") || str.eq(name, "HttpServer") || str.eq(name, "Request") ||
+        str.eq(name, "UiNode") || str.eq(name, "App") || str.eq(name, "Window") ||
+        str.eq(name, "Signal") || str.eq(name, "StrSignal") || str.eq(name, "UiCanvas") ||
+        str.eq(name, "UiEvent") || str.eq(name, "HttpServer") || str.eq(name, "Request") ||
         str.eq(name, "Response") || str.eq(name, "HttpResp") || str.eq(name, "JsonDoc") ||
         str.eq(name, "JsonBuilder") || str.eq(name, "TomlDoc") || str.eq(name, "TomlBuilder") ||
         str.eq(name, "YamlDoc") || str.eq(name, "YamlBuilder") || str.eq(name, "Regex") || str.eq(name, "Cli") ||
@@ -407,6 +409,7 @@ fn chk_infer_expr_tname(e: i64) -> str {
         if r >= 0 && g_n_kind[r] == NK_PATH {
             let rn = g_n_s0.get(r)
             if chk_is_simd_type_name(rn) { return rn }
+            if str.eq(rn, "App") || str.eq(rn, "Signal") || str.eq(rn, "StrSignal") { return rn }
             if loc_find(rn) < 0 {
                 let tmod = mod_resolve_alias(g_cur_mod, rn)
                 if tmod >= 0 {
@@ -417,6 +420,7 @@ fn chk_infer_expr_tname(e: i64) -> str {
                 }
             }
         }
+        if str.eq(mth, "window") && str.eq(chk_infer_expr_tname(r), "App") { return "Window" }
         return ""
     }
     ""
@@ -2171,8 +2175,14 @@ fn check_expr(e: i64, discarded: bool) {
             }
         }
         var is_user_mut_self = false
+        var is_ui_handle = false
         if !is_mod_call {
             let r_tn = chk_infer_expr_tname(recv)
+            if str.eq(r_tn, "Signal") || str.eq(r_tn, "StrSignal") || str.eq(r_tn, "App") ||
+                str.eq(r_tn, "Window") || str.eq(r_tn, "UiCanvas") || str.eq(r_tn, "UiEvent")
+            {
+                is_ui_handle = true
+            }
             if str.len(r_tn) > 0 {
                 let imk = mod_key_of(g_cur_mod, str.concat(r_tn, str.concat(".", mname)))
                 let imf = g_impl_fn.get_or(imk, -1)
@@ -2183,7 +2193,10 @@ fn check_expr(e: i64, discarded: bool) {
             }
         }
         let recv_ty = chk_infer_expr_ty(recv)
-        if !is_mod_call && recv_ty != TY_SIMD && (is_mutating_method(mname) || is_user_mut_self) {
+        let is_readonly_overload = (str.eq(mname, "key") && nargs == 0) ||
+            (str.eq(mname, "text") && nargs == 0) ||
+            (str.eq(mname, "clear") && nargs == 1)
+        if !is_mod_call && !is_ui_handle && !is_readonly_overload && recv_ty != TY_SIMD && (is_mutating_method(mname) || is_user_mut_self) {
             check_place_mutable(recv, g_n_start[recv], g_n_end[recv])
             check_active_borrows(recv, false, g_n_start[recv], g_n_end[recv])
             let rroot = root_place_name(recv)

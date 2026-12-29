@@ -32,6 +32,7 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "sync")        { return include_str("std/sync.grace") }
     if str.eq(name, "test")        { return include_str("std/test.grace") }
     if str.eq(name, "web")         { return include_str("std/web.grace") }
+    if str.eq(name, "ui")          { return include_str("std/ui.grace") }
     if str.eq(name, "http")        { return include_str("std/http.grace") }
     if str.eq(name, "sys")         { return include_str("std/sys.grace") }
     if str.eq(name, "cli")         { return include_str("std/cli.grace") }
@@ -44,7 +45,7 @@ pub fn embedded_has_std(name: str) -> bool {
 }
 
 pub fn embedded_full_runtime_c() -> str {
-    var sb = StringBuilder.with_capacity(240000)
+    var sb = StringBuilder.with_capacity(512000)
     sb.push_str(include_str("runtime/core.c"))
     sb.push_byte(10)
     sb.push_str(include_str("runtime/swisstable.c"))
@@ -58,6 +59,12 @@ pub fn embedded_full_runtime_c() -> str {
     sb.push_str(include_str("runtime/sys_cli.c"))
     sb.push_byte(10)
     sb.push_str(include_str("runtime/toml_yaml.c"))
+    sb.push_byte(10)
+    sb.push_str(include_str("runtime/ui_core.c"))
+    sb.push_byte(10)
+    sb.push_str(include_str("runtime/ui_gtk4.c"))
+    sb.push_byte(10)
+    sb.push_str(include_str("runtime/ui_appkit.c"))
     sb.push_byte(10)
     sb.finish()
 }

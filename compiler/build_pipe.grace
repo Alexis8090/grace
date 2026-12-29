@@ -637,7 +637,13 @@ fn bp_ensure_runtime(rt_dir: str, cache_dir: str, shared: bool, pid: i64, seq: i
         } else {
             argv.push("-shared")
         }
-        if !target_is_win { argv.push("-pthread") }
+        if !target_is_win {
+            argv.push("-pthread")
+            if !target_is_mac {
+                argv.push("-ldl")
+                argv.push("-lm")
+            }
+        }
     } else {
         if !bp_target_is_msvc(triple) {
             argv.push("-ffunction-sections")
@@ -697,6 +703,10 @@ fn bp_push_link_tail(mut link_argv: StrVec, is_cross: bool, triple: str, fast_ld
         link_argv.push("-lws2_32")
     } else {
         link_argv.push("-pthread")
+        if !target_is_mac {
+            link_argv.push("-ldl")
+            link_argv.push("-lm")
+        }
         if use_fast_dev && !target_is_mac {
             link_argv.push(str.concat("-Wl,-rpath,", rt_dir))
         }
@@ -843,7 +853,13 @@ pub fn bp_compile_ir_to_cached_bin(ir: str, opt_level: i64, checked_arith: bool)
         if bp_target_is_macos(triple) { argv.push("-Wl,-dead_strip") }
         else if !bp_target_is_msvc(triple) { argv.push("-Wl,--gc-sections") }
         if target_is_win { argv.push("-lws2_32") }
-        else { argv.push("-pthread") }
+        else {
+            argv.push("-pthread")
+            if !bp_target_is_macos(triple) {
+                argv.push("-ldl")
+                argv.push("-lm")
+            }
+        }
         argv.push("-Wno-override-module")
         argv.push("-x")
         argv.push("ir")
