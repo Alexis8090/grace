@@ -15,6 +15,8 @@ pub struct u8x32
 pub struct i32x4
 /// 8-lane signed 32-bit integer vector (256-bit).
 pub struct i32x8
+/// 16-lane signed 32-bit integer vector (512-bit AVX-512 / 2x AVX2 / 4x NEON).
+pub struct i32x16
 /// 2-lane signed 64-bit integer vector (128-bit).
 pub struct i64x2
 /// 4-lane signed 64-bit integer vector (256-bit).
@@ -23,6 +25,8 @@ pub struct i64x4
 pub struct f32x4
 /// 8-lane 32-bit float vector (256-bit).
 pub struct f32x8
+/// 16-lane 32-bit float vector (512-bit AVX-512 / 2x AVX2 / 4x NEON).
+pub struct f32x16
 /// 2-lane 64-bit float vector (128-bit).
 pub struct f64x2
 /// 4-lane 64-bit float vector (256-bit).
@@ -36,6 +40,8 @@ pub struct m8x32
 pub struct m32x4
 /// 8-lane hardware comparison mask (`<8 x i1>`).
 pub struct m32x8
+/// 16-lane hardware comparison mask (`<16 x i1>`).
+pub struct m32x16
 /// 2-lane hardware comparison mask (`<2 x i1>`).
 pub struct m64x2
 /// 4-lane hardware comparison mask (`<4 x i1>`).
@@ -133,8 +139,22 @@ impl u8x32 {
     pub fn lane(self, idx: i64) -> i64
     /// Returns a new vector with lane `idx` replaced by `val`.
     pub fn with_lane(self, idx: i64, val: i64) -> u8x32
-    /// Signed 32-lane int8×int8 dot product (`sum(sext(self[i]) * sext(other[i]))` -> AVX2 `vpmaddwd` / NEON `smull+saddlv`).
+    /// Packs four `i32x8` vectors (truncated to low 8 bits per lane) into 32 contiguous bytes.
+    pub fn pack_i32x8(a: i32x8, b: i32x8, c: i32x8, d: i32x8) -> u8x32
+    /// Signed sum of all 32 `i8` lanes.
+    pub fn sum_i8(self) -> i64
+    /// Signed 32-lane int8×int8 dot product (`sum(sext(self[i]) * sext(other[i]))` -> AVX2/AVX-512 `vpmaddwd` / NEON `sdot`).
     pub fn dot_i8(self, other: u8x32) -> i64
+    /// Unsigned×signed 32-lane dot product (`sum(zext(self[i]) * sext(other[i]))` -> AVX-512 VNNI `vpdpbusd` / NEON `usdot`).
+    pub fn dot_u8_i8(self, other: u8x32) -> i64
+    /// Zero-hsum signed 32-lane dot product returning 8 partial `i32` sums (`i32x8`).
+    pub fn dot_i8_vec(self, other: u8x32) -> i32x8
+    /// Zero-hsum unsigned×signed 32-lane dot product returning 8 partial `i32` sums (`i32x8`).
+    pub fn dot_u8_i8_vec(self, other: u8x32) -> i32x8
+    /// Zero-hsum signed 32-lane pairwise dot product returning 16 `i32` partial sums (`i32x16` -> single AVX-512 `vpmaddwd zmm`).
+    pub fn dot_i8_vec16(self, other: u8x32) -> i32x16
+    /// Zero-hsum unsigned×signed 32-lane pairwise dot product returning 16 `i32` partial sums (`i32x16` -> single AVX-512 `vpmaddwd zmm`).
+    pub fn dot_u8_i8_vec16(self, other: u8x32) -> i32x16
 }
 
 impl m8x32 {
@@ -229,6 +249,33 @@ impl i32x8 {
     pub fn with_lane(self, idx: i64, val: i64) -> i32x8
 }
 
+impl i32x16 {
+    pub fn splat(v: i64) -> i32x16
+    pub fn zero() -> i32x16
+    pub fn load(buf: Bytes, off: i64) -> i32x16
+    pub fn load_vec(v: Vec[i32], idx: i64) -> i32x16
+    pub fn load_i8(buf: Bytes, off: i64) -> i32x16
+    pub fn load_u8(buf: Bytes, off: i64) -> i32x16
+    pub fn load_i16(buf: Bytes, off: i64) -> i32x16
+    pub fn load_u16(buf: Bytes, off: i64) -> i32x16
+    pub fn store(self, mut buf: Bytes, off: i64)
+    pub fn store_vec(self, mut v: Vec[i32], idx: i64)
+    /// Converts 16 signed `i32` lanes to `f32x16` (`vcvtdq2ps zmm` / 2x AVX2).
+    pub fn to_f32x16(self) -> f32x16
+    /// Reinterprets the raw 32-bit patterns of 16 `i32` lanes as `f32x16` (zero-cost bitcast).
+    pub fn as_f32x16(self) -> f32x16
+    pub fn eq(self, other: i32x16) -> m32x16
+    pub fn lt(self, other: i32x16) -> m32x16
+    pub fn gt(self, other: i32x16) -> m32x16
+    pub fn min(self, other: i32x16) -> i32x16
+    pub fn max(self, other: i32x16) -> i32x16
+    pub fn reduce_add(self) -> i64
+    pub fn reduce_min(self) -> i64
+    pub fn reduce_max(self) -> i64
+    pub fn lane(self, idx: i64) -> i64
+    pub fn with_lane(self, idx: i64, val: i64) -> i32x16
+}
+
 impl f32x4 {
     pub fn splat(v: f64) -> f32x4
     pub fn zero() -> f32x4
@@ -281,6 +328,32 @@ impl f32x8 {
     pub fn reduce_max(self) -> f64
     pub fn lane(self, idx: i64) -> f64
     pub fn with_lane(self, idx: i64, val: f64) -> f32x8
+    /// Concatenates `self` (low 8 floats) and `hi` (high 8 floats) into a 16-lane `f32x16`.
+    pub fn concat(self, hi: f32x8) -> f32x16
+}
+
+impl f32x16 {
+    pub fn splat(v: f64) -> f32x16
+    pub fn zero() -> f32x16
+    pub fn load(buf: Bytes, off: i64) -> f32x16
+    pub fn load_vec(v: Vec[f32], idx: i64) -> f32x16
+    pub fn store(self, mut buf: Bytes, off: i64)
+    pub fn store_vec(self, mut v: Vec[f32], idx: i64)
+    /// Fused multiply-add `self * b + c` (`vfmadd231ps zmm` / 2x AVX2 / 4x NEON).
+    pub fn fma(self, b: f32x16, c: f32x16) -> f32x16
+    pub fn sqrt(self) -> f32x16
+    pub fn abs(self) -> f32x16
+    pub fn to_i32x16(self) -> i32x16
+    pub fn eq(self, other: f32x16) -> m32x16
+    pub fn lt(self, other: f32x16) -> m32x16
+    pub fn gt(self, other: f32x16) -> m32x16
+    pub fn min(self, other: f32x16) -> f32x16
+    pub fn max(self, other: f32x16) -> f32x16
+    pub fn reduce_add(self) -> f64
+    pub fn reduce_min(self) -> f64
+    pub fn reduce_max(self) -> f64
+    pub fn lane(self, idx: i64) -> f64
+    pub fn with_lane(self, idx: i64, val: f64) -> f32x16
 }
 
 impl m32x4 {
@@ -301,6 +374,16 @@ impl m32x8 {
     pub fn count_ones(self) -> i64
     pub fn first_set(self) -> i64
     pub fn select(self, a: f32x8, b: f32x8) -> f32x8
+}
+
+impl m32x16 {
+    pub fn bitmask(self) -> i64
+    pub fn any(self) -> bool
+    pub fn all(self) -> bool
+    pub fn none(self) -> bool
+    pub fn count_ones(self) -> i64
+    pub fn first_set(self) -> i64
+    pub fn select(self, a: f32x16, b: f32x16) -> f32x16
 }
 
 impl i64x4 {

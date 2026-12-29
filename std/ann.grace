@@ -13,7 +13,7 @@
 use std.math
 use std.bits
 use std.hint
-use std.simd.{f32x8, u8x16, u8x32}
+use std.simd.{f32x8, f32x16, u8x16, u8x32}
 
 /// Squared Euclidean distance (`sum((a_i - b_i)^2)`).
 pub const METRIC_L2: i64     = 0
@@ -63,34 +63,40 @@ pub struct AnnFileHeader {
 // Portable Hardware SIMD Distance & Quantization Kernels (100% DBM-Elided)
 // ---------------------------------------------------------------------------
 
-/// 4x-unrolled `f32x8` FMA inner product `sum(a[a_off+i] * b[b_off+i])` for `i in 0..dim`.
 @hot
-pub fn dot_f32(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f64 {
+fn dot_f32_off(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f64 {
     if a_off < 0 || b_off < 0 || dim <= 0 { return 0.0 }
     let a_end = a_off + dim
     let b_end = b_off + dim
     if a_end > a.len() || b_end > b.len() { return 0.0 }
+    hint.assume(a_end < 0x100000000000 && b_end < 0x100000000000)
     var pa = a_off
     var pb = b_off
-    var acc0 = f32x8.zero()
-    var acc1 = f32x8.zero()
-    var acc2 = f32x8.zero()
-    var acc3 = f32x8.zero()
-    while pa + 32 <= a_end && pb + 32 <= b_end {
-        acc0 = f32x8.load_vec(a, pa).fma(f32x8.load_vec(b, pb), acc0)
-        acc1 = f32x8.load_vec(a, pa + 8).fma(f32x8.load_vec(b, pb + 8), acc1)
-        acc2 = f32x8.load_vec(a, pa + 16).fma(f32x8.load_vec(b, pb + 16), acc2)
-        acc3 = f32x8.load_vec(a, pa + 24).fma(f32x8.load_vec(b, pb + 24), acc3)
-        pa += 32
-        pb += 32
+    var acc0 = f32x16.zero()
+    var acc1 = f32x16.zero()
+    var acc2 = f32x16.zero()
+    var acc3 = f32x16.zero()
+    while pa + 64 <= a_end && pb + 64 <= b_end {
+        acc0 = f32x16.load_vec(a, pa).fma(f32x16.load_vec(b, pb), acc0)
+        acc1 = f32x16.load_vec(a, pa + 16).fma(f32x16.load_vec(b, pb + 16), acc1)
+        acc2 = f32x16.load_vec(a, pa + 32).fma(f32x16.load_vec(b, pb + 32), acc2)
+        acc3 = f32x16.load_vec(a, pa + 48).fma(f32x16.load_vec(b, pb + 48), acc3)
+        pa += 64
+        pb += 64
     }
     var acc = (acc0 + acc1) + (acc2 + acc3)
+    if pa == a_end { return acc.reduce_add() }
+    while pa + 16 <= a_end && pb + 16 <= b_end {
+        acc = f32x16.load_vec(a, pa).fma(f32x16.load_vec(b, pb), acc)
+        pa += 16
+        pb += 16
+    }
+    var sum = acc.reduce_add()
     while pa + 8 <= a_end && pb + 8 <= b_end {
-        acc = f32x8.load_vec(a, pa).fma(f32x8.load_vec(b, pb), acc)
+        sum += (f32x8.load_vec(a, pa) * f32x8.load_vec(b, pb)).reduce_add()
         pa += 8
         pb += 8
     }
-    var sum = acc.reduce_add()
     while pa < a_end && pb < b_end {
         sum += a[pa] * b[pb]
         pa += 1
@@ -99,44 +105,130 @@ pub fn dot_f32(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f6
     sum
 }
 
-/// 4x-unrolled `f32x8` FMA squared Euclidean distance `sum((a[a_off+i] - b[b_off+i])^2)`.
+/// 2x-unrolled `2x f32x16` (64 floats/iter, 4 YMM on AVX2 / 2 ZMM on AVX-512) FMA inner product (100% DBM-elided).
 @hot
-pub fn l2_sq_f32(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f64 {
+pub fn dot_f32(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f64 {
+    if hint.unlikely(a_off != 0 || b_off != 0) {
+        return dot_f32_off(a, a_off, b, b_off, dim)
+    }
+    if hint.unlikely(dim <= 0 || dim > a.len() || dim > b.len()) { return 0.0 }
+    hint.assume(dim < 0x100000000000)
+    var i: i64 = 0
+    var acc0 = f32x16.zero()
+    var acc1 = f32x16.zero()
+    while i + 64 <= dim {
+        acc0 = f32x16.load_vec(a, i).fma(f32x16.load_vec(b, i), acc0)
+        acc1 = f32x16.load_vec(a, i + 16).fma(f32x16.load_vec(b, i + 16), acc1)
+        acc0 = f32x16.load_vec(a, i + 32).fma(f32x16.load_vec(b, i + 32), acc0)
+        acc1 = f32x16.load_vec(a, i + 48).fma(f32x16.load_vec(b, i + 48), acc1)
+        i += 64
+    }
+    var acc = acc0 + acc1
+    if hint.likely(i == dim) { return acc.reduce_add() }
+    while i + 16 <= dim {
+        acc = f32x16.load_vec(a, i).fma(f32x16.load_vec(b, i), acc)
+        i += 16
+    }
+    var sum = acc.reduce_add()
+    while i + 8 <= dim {
+        sum += (f32x8.load_vec(a, i) * f32x8.load_vec(b, i)).reduce_add()
+        i += 8
+    }
+    while i < dim {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+@hot
+fn l2_sq_f32_off(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f64 {
     if a_off < 0 || b_off < 0 || dim <= 0 { return 0.0 }
     let a_end = a_off + dim
     let b_end = b_off + dim
     if a_end > a.len() || b_end > b.len() { return 0.0 }
+    hint.assume(a_end < 0x100000000000 && b_end < 0x100000000000)
     var pa = a_off
     var pb = b_off
-    var acc0 = f32x8.zero()
-    var acc1 = f32x8.zero()
-    var acc2 = f32x8.zero()
-    var acc3 = f32x8.zero()
-    while pa + 32 <= a_end && pb + 32 <= b_end {
-        let d0 = f32x8.load_vec(a, pa) - f32x8.load_vec(b, pb)
-        let d1 = f32x8.load_vec(a, pa + 8) - f32x8.load_vec(b, pb + 8)
-        let d2 = f32x8.load_vec(a, pa + 16) - f32x8.load_vec(b, pb + 16)
-        let d3 = f32x8.load_vec(a, pa + 24) - f32x8.load_vec(b, pb + 24)
+    var acc0 = f32x16.zero()
+    var acc1 = f32x16.zero()
+    var acc2 = f32x16.zero()
+    var acc3 = f32x16.zero()
+    while pa + 64 <= a_end && pb + 64 <= b_end {
+        let d0 = f32x16.load_vec(a, pa) - f32x16.load_vec(b, pb)
         acc0 = d0.fma(d0, acc0)
+        let d1 = f32x16.load_vec(a, pa + 16) - f32x16.load_vec(b, pb + 16)
         acc1 = d1.fma(d1, acc1)
+        let d2 = f32x16.load_vec(a, pa + 32) - f32x16.load_vec(b, pb + 32)
         acc2 = d2.fma(d2, acc2)
+        let d3 = f32x16.load_vec(a, pa + 48) - f32x16.load_vec(b, pb + 48)
         acc3 = d3.fma(d3, acc3)
-        pa += 32
-        pb += 32
+        pa += 64
+        pb += 64
     }
     var acc = (acc0 + acc1) + (acc2 + acc3)
+    if pa == a_end { return acc.reduce_add() }
+    while pa + 16 <= a_end && pb + 16 <= b_end {
+        let d = f32x16.load_vec(a, pa) - f32x16.load_vec(b, pb)
+        acc = d.fma(d, acc)
+        pa += 16
+        pb += 16
+    }
+    var sum = acc.reduce_add()
     while pa + 8 <= a_end && pb + 8 <= b_end {
         let d = f32x8.load_vec(a, pa) - f32x8.load_vec(b, pb)
-        acc = d.fma(d, acc)
+        sum += (d * d).reduce_add()
         pa += 8
         pb += 8
     }
-    var sum = acc.reduce_add()
     while pa < a_end && pb < b_end {
         let d = a[pa] - b[pb]
         sum += d * d
         pa += 1
         pb += 1
+    }
+    sum
+}
+
+/// 2x-unrolled `2x f32x16` (64 floats/iter, 4 YMM on AVX2 / 2 ZMM on AVX-512) FMA squared L2 distance (100% DBM-elided).
+@hot
+pub fn l2_sq_f32(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f64 {
+    if hint.unlikely(a_off != 0 || b_off != 0) {
+        return l2_sq_f32_off(a, a_off, b, b_off, dim)
+    }
+    if hint.unlikely(dim <= 0 || dim > a.len() || dim > b.len()) { return 0.0 }
+    hint.assume(dim < 0x100000000000)
+    var i: i64 = 0
+    var acc0 = f32x16.zero()
+    var acc1 = f32x16.zero()
+    while i + 64 <= dim {
+        let d0 = f32x16.load_vec(a, i) - f32x16.load_vec(b, i)
+        let d1 = f32x16.load_vec(a, i + 16) - f32x16.load_vec(b, i + 16)
+        acc0 = d0.fma(d0, acc0)
+        acc1 = d1.fma(d1, acc1)
+        let d2 = f32x16.load_vec(a, i + 32) - f32x16.load_vec(b, i + 32)
+        let d3 = f32x16.load_vec(a, i + 48) - f32x16.load_vec(b, i + 48)
+        acc0 = d2.fma(d2, acc0)
+        acc1 = d3.fma(d3, acc1)
+        i += 64
+    }
+    var acc = acc0 + acc1
+    if hint.likely(i == dim) { return acc.reduce_add() }
+    while i + 16 <= dim {
+        let d = f32x16.load_vec(a, i) - f32x16.load_vec(b, i)
+        acc = d.fma(d, acc)
+        i += 16
+    }
+    var sum = acc.reduce_add()
+    while i + 8 <= dim {
+        let d = f32x8.load_vec(a, i) - f32x8.load_vec(b, i)
+        sum += (d * d).reduce_add()
+        i += 8
+    }
+    while i < dim {
+        let d = a[i] - b[i]
+        sum += d * d
+        i += 1
     }
     sum
 }
@@ -318,25 +410,20 @@ pub fn hamming_u64(a: Vec[u64], a_off: i64, b: Vec[u64], b_off: i64, words: i64)
 // ---------------------------------------------------------------------------
 
 @inline
-fn hit_swap(mut h: Vec[SearchHit], i: i64, j: i64) {
-    let ti = h[i].id
-    let td = h[i].dist
-    h[i].id = h[j].id
-    h[i].dist = h[j].dist
-    h[j].id = ti
-    h[j].dist = td
-}
-
-@inline
 fn min_heap_push(mut h: Vec[SearchHit], id: i64, dist: f64) {
     var i = h.len()
     h.push(SearchHit { id: id, dist: dist })
     while i > 0 {
         let p = (i - 1) >> 1
-        if h[p].dist <= h[i].dist { break }
-        hit_swap(mut h, p, i)
+        let pd = h[p].dist
+        if pd <= dist { break }
+        let pid = h[p].id
+        h[i].id = pid
+        h[i].dist = pd
         i = p
     }
+    h[i].id = id
+    h[i].dist = dist
 }
 
 @inline
@@ -346,20 +433,30 @@ fn min_heap_pop_top(mut h: Vec[SearchHit]) {
         h.set_len(0)
         return
     }
-    h[0].id = h[last].id
-    h[0].dist = h[last].dist
+    let cid = h[last].id
+    let cd = h[last].dist
     h.set_len(last)
     var i: i64 = 0
-    while true {
-        let l = (i << 1) + 1
-        if l >= last { break }
-        var best = l
-        let r = l + 1
-        if r < last && h[r].dist < h[l].dist { best = r }
-        if h[i].dist <= h[best].dist { break }
-        hit_swap(mut h, i, best)
+    let half = last >> 1
+    while i < half {
+        var best = (i << 1) + 1
+        var bd = h[best].dist
+        let r = best + 1
+        if r < last {
+            let rd = h[r].dist
+            if rd < bd {
+                best = r
+                bd = rd
+            }
+        }
+        if cd <= bd { break }
+        let bid = h[best].id
+        h[i].id = bid
+        h[i].dist = bd
         i = best
     }
+    h[i].id = cid
+    h[i].dist = cd
 }
 
 @inline
@@ -368,10 +465,15 @@ fn max_heap_push(mut h: Vec[SearchHit], id: i64, dist: f64) {
     h.push(SearchHit { id: id, dist: dist })
     while i > 0 {
         let p = (i - 1) >> 1
-        if h[p].dist >= h[i].dist { break }
-        hit_swap(mut h, p, i)
+        let pd = h[p].dist
+        if pd >= dist { break }
+        let pid = h[p].id
+        h[i].id = pid
+        h[i].dist = pd
         i = p
     }
+    h[i].id = id
+    h[i].dist = dist
 }
 
 @inline
@@ -381,38 +483,181 @@ fn max_heap_pop(mut h: Vec[SearchHit]) {
         h.set_len(0)
         return
     }
-    h[0].id = h[last].id
-    h[0].dist = h[last].dist
+    let cid = h[last].id
+    let cd = h[last].dist
     h.set_len(last)
     var i: i64 = 0
-    while true {
-        let l = (i << 1) + 1
-        if l >= last { break }
-        var best = l
-        let r = l + 1
-        if r < last && h[r].dist > h[l].dist { best = r }
-        if h[i].dist >= h[best].dist { break }
-        hit_swap(mut h, i, best)
+    let half = last >> 1
+    while i < half {
+        var best = (i << 1) + 1
+        var bd = h[best].dist
+        let r = best + 1
+        if r < last {
+            let rd = h[r].dist
+            if rd > bd {
+                best = r
+                bd = rd
+            }
+        }
+        if cd >= bd { break }
+        let bid = h[best].id
+        h[i].id = bid
+        h[i].dist = bd
         i = best
     }
+    h[i].id = cid
+    h[i].dist = cd
 }
 
 @inline
 fn max_heap_replace_top(mut h: Vec[SearchHit], id: i64, dist: f64) {
     let n = h.len()
-    h[0].id = id
-    h[0].dist = dist
     var i: i64 = 0
-    while true {
-        let l = (i << 1) + 1
-        if l >= n { break }
-        var best = l
-        let r = l + 1
-        if r < n && h[r].dist > h[l].dist { best = r }
-        if h[i].dist >= h[best].dist { break }
-        hit_swap(mut h, i, best)
+    let half = n >> 1
+    while i < half {
+        var best = (i << 1) + 1
+        var bd = h[best].dist
+        let r = best + 1
+        if r < n {
+            let rd = h[r].dist
+            if rd > bd {
+                best = r
+                bd = rd
+            }
+        }
+        if dist >= bd { break }
+        let bid = h[best].id
+        h[i].id = bid
+        h[i].dist = bd
         i = best
     }
+    h[i].id = id
+    h[i].dist = dist
+}
+
+// Single-word packed `u64` integer heaps: key = ((f32_bits(dist >= 0) & 0x7FFFFFFF) << 32) | id.
+// Zero struct-field splitting, zero FP conversions inside sift loops, single 64-bit load/store/cmp!
+@inline
+fn u64_pack_l2(dist: f64, id: i64) -> i64 {
+    ((math.f32_to_bits(dist) & 0x7FFFFFFF) << 32) | (id & 0xFFFFFFFF)
+}
+
+@inline
+fn u64_min_heap_push(mut h: Vec[u64], key: i64) {
+    var i = h.len()
+    h.push(key)
+    let n = h.len()
+    while i > 0 && i < n {
+        let p = (i - 1) >> 1
+        if p < 0 || p >= n { break }
+        let pk = h[p]
+        if pk <= key { break }
+        h[i] = pk
+        i = p
+    }
+    if i >= 0 && i < n { h[i] = key }
+}
+
+@inline
+fn u64_min_heap_pop_top(mut h: Vec[u64]) {
+    let last = h.len() - 1
+    if last <= 0 {
+        h.set_len(0)
+        return
+    }
+    let ck = h[last]
+    h.set_len(last)
+    let n = h.len()
+    var i: i64 = 0
+    let half = n >> 1
+    while i < half && i < n {
+        var best = (i << 1) + 1
+        if best >= n { break }
+        var bk = h[best]
+        let r = best + 1
+        if r < n {
+            let rk = h[r]
+            if rk < bk {
+                best = r
+                bk = rk
+            }
+        }
+        if ck <= bk { break }
+        h[i] = bk
+        i = best
+    }
+    if i < n { h[i] = ck }
+}
+
+@inline
+fn u64_max_heap_push(mut h: Vec[u64], key: i64) {
+    var i = h.len()
+    h.push(key)
+    let n = h.len()
+    while i > 0 && i < n {
+        let p = (i - 1) >> 1
+        if p < 0 || p >= n { break }
+        let pk = h[p]
+        if pk >= key { break }
+        h[i] = pk
+        i = p
+    }
+    if i >= 0 && i < n { h[i] = key }
+}
+
+@inline
+fn u64_max_heap_pop(mut h: Vec[u64]) {
+    let last = h.len() - 1
+    if last <= 0 {
+        h.set_len(0)
+        return
+    }
+    let ck = h[last]
+    h.set_len(last)
+    let n = h.len()
+    var i: i64 = 0
+    let half = n >> 1
+    while i < half && i < n {
+        var best = (i << 1) + 1
+        if best >= n { break }
+        var bk = h[best]
+        let r = best + 1
+        if r < n {
+            let rk = h[r]
+            if rk > bk {
+                best = r
+                bk = rk
+            }
+        }
+        if ck >= bk { break }
+        h[i] = bk
+        i = best
+    }
+    if i < n { h[i] = ck }
+}
+
+@inline
+fn u64_max_heap_replace_top(mut h: Vec[u64], key: i64) {
+    let n = h.len()
+    var i: i64 = 0
+    let half = n >> 1
+    while i < half && i < n {
+        var best = (i << 1) + 1
+        if best >= n { break }
+        var bk = h[best]
+        let r = best + 1
+        if r < n {
+            let rk = h[r]
+            if rk > bk {
+                best = r
+                bk = rk
+            }
+        }
+        if key >= bk { break }
+        h[i] = bk
+        i = best
+    }
+    if i < n { h[i] = key }
 }
 
 /// Sorts a `Vec[SearchHit]` in ascending distance order (closest first).
@@ -495,10 +740,15 @@ pub struct HnswIndex {
     meta: Vec[HnswNodeMeta],
     l0_links: Vec[u32],
     up_links: Vec[u32],
-    vis_tag: Vec[u32],
+    vis_tag: Vec[u16],
     cur_tag: i64,
     cand_heap: Vec[SearchHit],
     res_heap: Vec[SearchHit],
+    cand_keys: Vec[u64],
+    res_keys: Vec[u64],
+    unvis_buf: Vec[u32],
+    heur_cands: Vec[SearchHit],
+    heur_sel: Vec[u32],
     q_norm: Vec[f32],
 }
 
@@ -528,9 +778,14 @@ impl HnswIndex {
         var meta = Vec[HnswNodeMeta].with_capacity(64)
         var l0_links = Vec[u32].with_capacity((m0 + 1) * 64)
         var up_links = Vec[u32].with_capacity((m + 1) * 16)
-        var vis_tag = Vec[u32].with_capacity(64)
+        var vis_tag = Vec[u16].with_capacity(64)
         var cand_heap = Vec[SearchHit].with_capacity(ef_c + 16)
         var res_heap = Vec[SearchHit].with_capacity(ef_c + 16)
+        var cand_keys = Vec[u64].with_capacity(ef_c * 4 + 64)
+        var res_keys = Vec[u64].with_capacity(ef_c + 16)
+        var unvis_buf = Vec[u32].zeroed(m0 + 4)
+        var heur_cands = Vec[SearchHit].with_capacity(ef_c + 16)
+        var heur_sel = Vec[u32].with_capacity(m0 + 4)
         var q_norm = Vec[f32].zeroed(dim)
         HnswIndex {
             dim: dim,
@@ -551,6 +806,11 @@ impl HnswIndex {
             cur_tag: 0,
             cand_heap: cand_heap,
             res_heap: res_heap,
+            cand_keys: cand_keys,
+            res_keys: res_keys,
+            unvis_buf: unvis_buf,
+            heur_cands: heur_cands,
+            heur_sel: heur_sel,
             q_norm: q_norm,
         }
     }
@@ -580,7 +840,7 @@ impl HnswIndex {
     @inline
     fn next_visit_tag(mut self) -> i64 {
         self.cur_tag += 1
-        if hint.unlikely(self.cur_tag >= 0x7FFFFFF0) {
+        if hint.unlikely(self.cur_tag >= 65530) {
             var vt = self.vis_tag
             var i: i64 = 0
             let n = vt.len()
@@ -614,6 +874,98 @@ impl HnswIndex {
         let l0 = self.l0_links
         let up = self.up_links
         let meta = self.meta
+
+        if dim == 128 && metric == METRIC_L2 && q_off >= 0 && q_off + 128 <= query.len() {
+            let q0 = f32x16.load_vec(query, q_off)
+            let q1 = f32x16.load_vec(query, q_off + 16)
+            let q2 = f32x16.load_vec(query, q_off + 32)
+            let q3 = f32x16.load_vec(query, q_off + 48)
+            let q4 = f32x16.load_vec(query, q_off + 64)
+            let q5 = f32x16.load_vec(query, q_off + 80)
+            let q6 = f32x16.load_vec(query, q_off + 96)
+            let q7 = f32x16.load_vec(query, q_off + 112)
+            let vecs_len = vecs.len()
+            var cur = start_ep
+            var cur_d: f64 = 1.0e38
+            let coff = cur * 128
+            if coff >= 0 && coff + 128 <= vecs_len {
+                let d0 = f32x16.load_vec(vecs, coff) - q0
+                let d1 = f32x16.load_vec(vecs, coff + 16) - q1
+                let d2 = f32x16.load_vec(vecs, coff + 32) - q2
+                let d3 = f32x16.load_vec(vecs, coff + 48) - q3
+                let d4 = f32x16.load_vec(vecs, coff + 64) - q4
+                let d5 = f32x16.load_vec(vecs, coff + 80) - q5
+                let d6 = f32x16.load_vec(vecs, coff + 96) - q6
+                let d7 = f32x16.load_vec(vecs, coff + 112) - q7
+                cur_d = ((d4.fma(d4, d0 * d0) + d5.fma(d5, d1 * d1)) + (d6.fma(d6, d2 * d2) + d7.fma(d7, d3 * d3))).reduce_add()
+            }
+            var improved = true
+            while improved {
+                improved = false
+                if layer == 0 {
+                    let base = cur * l0_stride
+                    let deg = l0[base]
+                    let nb_s = base + 1
+                    let nb_e = nb_s + deg
+                    if nb_s >= 0 && nb_e <= l0.len() {
+                        var p = nb_s
+                        while p < nb_e {
+                            let nb = l0[p]
+                            if p + 1 < nb_e { hint.prefetch_vec_f32(vecs, l0[p + 1] * 128) }
+                            let voff = nb * 128
+                            if voff >= 0 && voff + 128 <= vecs_len {
+                                let d0 = f32x16.load_vec(vecs, voff) - q0
+                                let d1 = f32x16.load_vec(vecs, voff + 16) - q1
+                                let d2 = f32x16.load_vec(vecs, voff + 32) - q2
+                                let d3 = f32x16.load_vec(vecs, voff + 48) - q3
+                                let d4 = f32x16.load_vec(vecs, voff + 64) - q4
+                                let d5 = f32x16.load_vec(vecs, voff + 80) - q5
+                                let d6 = f32x16.load_vec(vecs, voff + 96) - q6
+                                let d7 = f32x16.load_vec(vecs, voff + 112) - q7
+                                let d = ((d4.fma(d4, d0 * d0) + d5.fma(d5, d1 * d1)) + (d6.fma(d6, d2 * d2) + d7.fma(d7, d3 * d3))).reduce_add()
+                                if d < cur_d {
+                                    cur_d = d
+                                    cur = nb
+                                    improved = true
+                                }
+                            }
+                            p += 1
+                        }
+                    }
+                } else {
+                    let base = meta[cur].up_off + (layer - 1) * m_stride
+                    let deg = up[base]
+                    let nb_s = base + 1
+                    let nb_e = nb_s + deg
+                    if nb_s >= 0 && nb_e <= up.len() {
+                        var p = nb_s
+                        while p < nb_e {
+                            let nb = up[p]
+                            if p + 1 < nb_e { hint.prefetch_vec_f32(vecs, up[p + 1] * 128) }
+                            let voff = nb * 128
+                            if voff >= 0 && voff + 128 <= vecs_len {
+                                let d0 = f32x16.load_vec(vecs, voff) - q0
+                                let d1 = f32x16.load_vec(vecs, voff + 16) - q1
+                                let d2 = f32x16.load_vec(vecs, voff + 32) - q2
+                                let d3 = f32x16.load_vec(vecs, voff + 48) - q3
+                                let d4 = f32x16.load_vec(vecs, voff + 64) - q4
+                                let d5 = f32x16.load_vec(vecs, voff + 80) - q5
+                                let d6 = f32x16.load_vec(vecs, voff + 96) - q6
+                                let d7 = f32x16.load_vec(vecs, voff + 112) - q7
+                                let d = ((d4.fma(d4, d0 * d0) + d5.fma(d5, d1 * d1)) + (d6.fma(d6, d2 * d2) + d7.fma(d7, d3 * d3))).reduce_add()
+                                if d < cur_d {
+                                    cur_d = d
+                                    cur = nb
+                                    improved = true
+                                }
+                            }
+                            p += 1
+                        }
+                    }
+                }
+            }
+            return cur
+        }
 
         var cur = start_ep
         var cur_d = hnsw_dist_internal(vecs, cur * dim, query, q_off, dim, metric)
@@ -654,6 +1006,200 @@ impl HnswIndex {
             }
         }
         cur
+    }
+
+    // Ultra-hot specialized Layer-0 L2 beam search with L1-resident `u16` visited tags,
+    // single-word `u64` integer heaps, LFB-balanced pipelined prefetching, 100% DBM-elided loads,
+    // and register-pinned 128D `f32x16` query vectors! Populates `self.res_keys` (max-heap of packed `u64`).
+    @hot
+    fn search_layer0_l2_keys(mut self, query: Vec[f32], q_off: i64, ep: i64, ef: i64) {
+        let tag = self.next_visit_tag()
+        let vecs = self.vectors
+        let dim = self.dim
+        let l0_stride = self.m0 + 1
+        let l0 = self.l0_links
+        var vt = self.vis_tag
+        var cands = self.cand_keys
+        var res = self.res_keys
+        var unvis = self.unvis_buf
+        cands.clear()
+        res.clear()
+
+        if dim == 128 && q_off >= 0 && q_off + 128 <= query.len() {
+            // Pin all 128 query floats inside 8 ZMM registers for the ENTIRE beam search (zero query reloads, zero call spills)!
+            let q0 = f32x16.load_vec(query, q_off)
+            let q1 = f32x16.load_vec(query, q_off + 16)
+            let q2 = f32x16.load_vec(query, q_off + 32)
+            let q3 = f32x16.load_vec(query, q_off + 48)
+            let q4 = f32x16.load_vec(query, q_off + 64)
+            let q5 = f32x16.load_vec(query, q_off + 80)
+            let q6 = f32x16.load_vec(query, q_off + 96)
+            let q7 = f32x16.load_vec(query, q_off + 112)
+
+            let ep_off = ep * 128
+            var ep_d: f64 = 0.0
+            let vecs_len = vecs.len()
+            if ep_off >= 0 && ep_off + 128 <= vecs_len {
+                let e0 = f32x16.load_vec(vecs, ep_off) - q0
+                let e1 = f32x16.load_vec(vecs, ep_off + 16) - q1
+                let e2 = f32x16.load_vec(vecs, ep_off + 32) - q2
+                let e3 = f32x16.load_vec(vecs, ep_off + 48) - q3
+                let e4 = f32x16.load_vec(vecs, ep_off + 64) - q4
+                let e5 = f32x16.load_vec(vecs, ep_off + 80) - q5
+                let e6 = f32x16.load_vec(vecs, ep_off + 96) - q6
+                let e7 = f32x16.load_vec(vecs, ep_off + 112) - q7
+                let ea0 = e4.fma(e4, e0 * e0)
+                let ea1 = e5.fma(e5, e1 * e1)
+                let ea2 = e6.fma(e6, e2 * e2)
+                let ea3 = e7.fma(e7, e3 * e3)
+                ep_d = ((ea0 + ea1) + (ea2 + ea3)).reduce_add()
+            }
+            let ep_key = u64_pack_l2(ep_d, ep)
+            vt[ep] = tag
+            u64_min_heap_push(mut cands, ep_key)
+            u64_max_heap_push(mut res, ep_key)
+            var worst_key: i64 = 0x7FFFFFFF00000000
+            if ef <= 1 { worst_key = ep_key }
+            let v_len = vt.len()
+            let u_len = unvis.len()
+            let l0_len = l0.len()
+
+            while cands.len() > 0 {
+                let cur_key = cands[0]
+                u64_min_heap_pop_top(mut cands)
+                if cur_key > worst_key {
+                    break
+                }
+                if cands.len() > 0 {
+                    hint.prefetch_vec_u32(l0, (cands[0] & 0xFFFFFFFF) * l0_stride)
+                }
+                let cid = cur_key & 0xFFFFFFFF
+                let base = cid * l0_stride
+                if base < 0 || base >= l0_len { continue }
+                let deg = l0[base]
+                let nb_s = base + 1
+                let nb_e = nb_s + deg
+                if nb_e > l0_len { continue }
+
+                // Phase 1: L1-hot u16 visited filter + LFB-balanced initial prefetch (first 4 unvisited vectors = 16 lines)
+                var nu: i64 = 0
+                var p = nb_s
+                while p < nb_e {
+                    let nb = l0[p]
+                    if nb >= 0 && nb < v_len {
+                        if vt[nb] != tag {
+                            vt[nb] = tag
+                            if nu < u_len {
+                                unvis[nu] = nb
+                                if nu < 4 {
+                                    let poff = nb * 128
+                                    hint.prefetch_vec_f32(vecs, poff)
+                                    hint.prefetch_vec_f32(vecs, poff + 32)
+                                    hint.prefetch_vec_f32(vecs, poff + 64)
+                                    hint.prefetch_vec_f32(vecs, poff + 96)
+                                }
+                                nu += 1
+                            }
+                        }
+                    }
+                    p += 1
+                }
+
+                // Phase 2: 100% DBM-elided 8x f32x16 L2² evaluation + pipelined lookahead prefetch (`ui + 4`)
+                if nu > u_len { continue }
+                var ui: i64 = 0
+                while ui < nu {
+                    if ui + 4 < nu {
+                        let pnb = unvis[ui + 4]
+                        let poff = pnb * 128
+                        hint.prefetch_vec_f32(vecs, poff)
+                        hint.prefetch_vec_f32(vecs, poff + 32)
+                        hint.prefetch_vec_f32(vecs, poff + 64)
+                        hint.prefetch_vec_f32(vecs, poff + 96)
+                    }
+                    let nb = unvis[ui]
+                    let voff = nb * 128
+                    if voff >= 0 && voff + 128 <= vecs_len {
+                        let d0 = f32x16.load_vec(vecs, voff) - q0
+                        let d1 = f32x16.load_vec(vecs, voff + 16) - q1
+                        let d2 = f32x16.load_vec(vecs, voff + 32) - q2
+                        let d3 = f32x16.load_vec(vecs, voff + 48) - q3
+                        let d4 = f32x16.load_vec(vecs, voff + 64) - q4
+                        let d5 = f32x16.load_vec(vecs, voff + 80) - q5
+                        let d6 = f32x16.load_vec(vecs, voff + 96) - q6
+                        let d7 = f32x16.load_vec(vecs, voff + 112) - q7
+                        let a0 = d4.fma(d4, d0 * d0)
+                        let a1 = d5.fma(d5, d1 * d1)
+                        let a2 = d6.fma(d6, d2 * d2)
+                        let a3 = d7.fma(d7, d3 * d3)
+                        let dist = ((a0 + a1) + (a2 + a3)).reduce_add()
+                        let key = u64_pack_l2(dist, nb)
+                        if key < worst_key {
+                            u64_min_heap_push(mut cands, key)
+                            if res.len() < ef {
+                                u64_max_heap_push(mut res, key)
+                                if res.len() >= ef {
+                                    worst_key = res[0]
+                                }
+                            } else {
+                                u64_max_heap_replace_top(mut res, key)
+                                worst_key = res[0]
+                            }
+                        }
+                    }
+                    ui += 1
+                }
+            }
+            return
+        }
+
+        // General dimension Layer-0 L2 path with single-word u64 heaps & batch prefetching
+        let ep_d = l2_sq_f32(vecs, ep * dim, query, q_off, dim)
+        let ep_key = u64_pack_l2(ep_d, ep)
+        vt[ep] = tag
+        u64_min_heap_push(mut cands, ep_key)
+        u64_max_heap_push(mut res, ep_key)
+        var worst_key: i64 = 0x7FFFFFFF00000000
+        if ef <= 1 { worst_key = ep_key }
+        while cands.len() > 0 {
+            let cur_key = cands[0]
+            u64_min_heap_pop_top(mut cands)
+            if cur_key > worst_key { break }
+            if cands.len() > 0 { hint.prefetch_vec_u32(l0, (cands[0] & 0xFFFFFFFF) * l0_stride) }
+            let cid = cur_key & 0xFFFFFFFF
+            let base = cid * l0_stride
+            let deg = l0[base]
+            var nu: i64 = 0
+            var i: i64 = 0
+            while i < deg {
+                let nb = l0[base + 1 + i]
+                if vt[nb] != tag {
+                    vt[nb] = tag
+                    unvis[nu] = nb
+                    nu += 1
+                    hint.prefetch_vec_f32(vecs, nb * dim)
+                    if dim > 32 { hint.prefetch_vec_f32(vecs, nb * dim + 32) }
+                }
+                i += 1
+            }
+            var ui: i64 = 0
+            while ui < nu {
+                let nb = unvis[ui]
+                let d = l2_sq_f32(vecs, nb * dim, query, q_off, dim)
+                let key = u64_pack_l2(d, nb)
+                if key < worst_key {
+                    u64_min_heap_push(mut cands, key)
+                    if res.len() < ef {
+                        u64_max_heap_push(mut res, key)
+                        if res.len() >= ef { worst_key = res[0] }
+                    } else {
+                        u64_max_heap_replace_top(mut res, key)
+                        worst_key = res[0]
+                    }
+                }
+                ui += 1
+            }
+        }
     }
 
     // Core beam search on `layer`, populating `self.res_heap` (max-heap of up to `ef` closest hits).
@@ -733,55 +1279,118 @@ impl HnswIndex {
         }
     }
 
-    // Algorithm 4 (Malkov & Yashunin 2018): diversity-preserving neighbor selection with pruned backfill.
-    fn select_neighbors_heuristic(self, mut cands: Vec[SearchHit], max_m: i64) -> Vec[u32] {
-        sort_hits_asc(mut cands)
+    // Zero-alloc Algorithm 4 (Malkov & Yashunin 2018): diversity-preserving neighbor selection into `self.heur_sel`.
+    // Assumes `self.heur_cands` is ALREADY sorted ascending when `already_sorted == true`.
+    @hot
+    fn select_neighbors_heuristic_into(mut self, max_m: i64, already_sorted: bool) {
+        var cands = self.heur_cands
+        var selected = self.heur_sel
+        selected.clear()
+        if !already_sorted {
+            sort_hits_asc(mut cands)
+        }
         let nc = cands.len()
-        var selected = Vec[u32].with_capacity(max_m)
         if nc <= max_m {
             var i: i64 = 0
             while i < nc {
                 selected.push(cands[i].id)
                 i += 1
             }
-            return selected
+            return
         }
         let vecs = self.vectors
+        let vecs_len = vecs.len()
         let dim = self.dim
         let metric = self.metric
-        var discarded = Vec[u32].with_capacity(max_m)
-        var i: i64 = 0
-        while i < nc && selected.len() < max_m {
-            let cid = cands[i].id
-            let cd = cands[i].dist
-            var good = true
-            var j: i64 = 0
-            let ns = selected.len()
-            while j < ns {
-                let sid = selected[j]
-                let d_cs = hnsw_dist_internal(vecs, cid * dim, vecs, sid * dim, dim, metric)
-                if d_cs < cd {
-                    good = false
-                    break
+        if dim == 128 && metric == METRIC_L2 {
+            var i: i64 = 0
+            while i < nc && selected.len() < max_m {
+                let cid = cands[i].id
+                let cd = cands[i].dist
+                var good = true
+                let ns = selected.len()
+                let coff = cid * 128
+                if ns > 0 && coff >= 0 && coff + 128 <= vecs_len {
+                    // Pin candidate vector `cid` in 8 ZMM registers across all `ns` comparisons!
+                    let c0 = f32x16.load_vec(vecs, coff)
+                    let c1 = f32x16.load_vec(vecs, coff + 16)
+                    let c2 = f32x16.load_vec(vecs, coff + 32)
+                    let c3 = f32x16.load_vec(vecs, coff + 48)
+                    let c4 = f32x16.load_vec(vecs, coff + 64)
+                    let c5 = f32x16.load_vec(vecs, coff + 80)
+                    let c6 = f32x16.load_vec(vecs, coff + 96)
+                    let c7 = f32x16.load_vec(vecs, coff + 112)
+                    var j: i64 = 0
+                    while j < ns {
+                        if j + 1 < ns {
+                            let poff = selected[j + 1] * 128
+                            hint.prefetch_vec_f32(vecs, poff)
+                            hint.prefetch_vec_f32(vecs, poff + 64)
+                        }
+                        let sid = selected[j]
+                        let soff = sid * 128
+                        if soff >= 0 && soff + 128 <= vecs_len {
+                            let d0 = f32x16.load_vec(vecs, soff) - c0
+                            let d1 = f32x16.load_vec(vecs, soff + 16) - c1
+                            let d2 = f32x16.load_vec(vecs, soff + 32) - c2
+                            let d3 = f32x16.load_vec(vecs, soff + 48) - c3
+                            let d4 = f32x16.load_vec(vecs, soff + 64) - c4
+                            let d5 = f32x16.load_vec(vecs, soff + 80) - c5
+                            let d6 = f32x16.load_vec(vecs, soff + 96) - c6
+                            let d7 = f32x16.load_vec(vecs, soff + 112) - c7
+                            let a0 = d4.fma(d4, d0 * d0)
+                            let a1 = d5.fma(d5, d1 * d1)
+                            let a2 = d6.fma(d6, d2 * d2)
+                            let a3 = d7.fma(d7, d3 * d3)
+                            if ((a0 + a1) + (a2 + a3)).reduce_add() < cd {
+                                good = false
+                                break
+                            }
+                        }
+                        j += 1
+                    }
                 }
-                j += 1
+                if good {
+                    selected.push(cid)
+                }
+                i += 1
             }
-            if good {
-                selected.push(cid)
-            } else if discarded.len() < max_m {
-                discarded.push(cid)
+        } else {
+            var i: i64 = 0
+            while i < nc && selected.len() < max_m {
+                let cid = cands[i].id
+                let cd = cands[i].dist
+                var good = true
+                var j: i64 = 0
+                let ns = selected.len()
+                if metric == METRIC_L2 {
+                    while j < ns {
+                        let sid = selected[j]
+                        if l2_sq_f32(vecs, cid * dim, vecs, sid * dim, dim) < cd {
+                            good = false
+                            break
+                        }
+                        j += 1
+                    }
+                } else {
+                    while j < ns {
+                        let sid = selected[j]
+                        if hnsw_dist_internal(vecs, cid * dim, vecs, sid * dim, dim, metric) < cd {
+                            good = false
+                            break
+                        }
+                        j += 1
+                    }
+                }
+                if good {
+                    selected.push(cid)
+                }
+                i += 1
             }
-            i += 1
         }
-        // Keep pruned connections if diversity filter left spare slots
-        var di: i64 = 0
-        while selected.len() < max_m && di < discarded.len() {
-            selected.push(discarded[di])
-            di += 1
-        }
-        selected
     }
 
+    @hot
     fn connect_bidir(mut self, node_id: i64, nb_id: i64, layer: i64, max_m: i64) {
         let l0_stride = self.m0 + 1
         let m_stride = self.m + 1
@@ -789,7 +1398,6 @@ impl HnswIndex {
             var l0 = self.l0_links
             let base = nb_id * l0_stride
             let deg = l0[base]
-            // Avoid duplicate edge
             var k: i64 = 0
             while k < deg {
                 if l0[base + 1 + k] == node_id { return }
@@ -800,21 +1408,89 @@ impl HnswIndex {
                 l0[base] = deg + 1
                 return
             }
-            // Degree full -> heuristic prune over `deg + 1` neighbors
+            // Degree full -> zero-alloc heuristic prune over `deg + 1` neighbors (register-pinned 128D L2²!)
             let vecs = self.vectors
+            let vecs_len = vecs.len()
             let dim = self.dim
             let metric = self.metric
-            var cands = Vec[SearchHit].with_capacity(max_m + 1)
+            var cands = self.heur_cands
+            cands.clear()
             k = 0
-            while k < deg {
-                let existing = l0[base + 1 + k]
-                let d = hnsw_dist_internal(vecs, nb_id * dim, vecs, existing * dim, dim, metric)
-                cands.push(SearchHit { id: existing, dist: d })
-                k += 1
+            if dim == 128 && metric == METRIC_L2 {
+                let nb_off = nb_id * 128
+                if nb_off >= 0 && nb_off + 128 <= vecs_len {
+                    let q0 = f32x16.load_vec(vecs, nb_off)
+                    let q1 = f32x16.load_vec(vecs, nb_off + 16)
+                    let q2 = f32x16.load_vec(vecs, nb_off + 32)
+                    let q3 = f32x16.load_vec(vecs, nb_off + 48)
+                    let q4 = f32x16.load_vec(vecs, nb_off + 64)
+                    let q5 = f32x16.load_vec(vecs, nb_off + 80)
+                    let q6 = f32x16.load_vec(vecs, nb_off + 96)
+                    let q7 = f32x16.load_vec(vecs, nb_off + 112)
+                    while k < deg {
+                        if k + 2 < deg {
+                            let poff = l0[base + 1 + k + 2] * 128
+                            hint.prefetch_vec_f32(vecs, poff)
+                            hint.prefetch_vec_f32(vecs, poff + 64)
+                        }
+                        let existing = l0[base + 1 + k]
+                        let eoff = existing * 128
+                        var ed: f64 = 0.0
+                        if eoff >= 0 && eoff + 128 <= vecs_len {
+                            let d0 = f32x16.load_vec(vecs, eoff) - q0
+                            let d1 = f32x16.load_vec(vecs, eoff + 16) - q1
+                            let d2 = f32x16.load_vec(vecs, eoff + 32) - q2
+                            let d3 = f32x16.load_vec(vecs, eoff + 48) - q3
+                            let d4 = f32x16.load_vec(vecs, eoff + 64) - q4
+                            let d5 = f32x16.load_vec(vecs, eoff + 80) - q5
+                            let d6 = f32x16.load_vec(vecs, eoff + 96) - q6
+                            let d7 = f32x16.load_vec(vecs, eoff + 112) - q7
+                            let a0 = d4.fma(d4, d0 * d0)
+                            let a1 = d5.fma(d5, d1 * d1)
+                            let a2 = d6.fma(d6, d2 * d2)
+                            let a3 = d7.fma(d7, d3 * d3)
+                            ed = ((a0 + a1) + (a2 + a3)).reduce_add()
+                        }
+                        cands.push(SearchHit { id: existing, dist: ed })
+                        k += 1
+                    }
+                    let noff = node_id * 128
+                    var nd: f64 = 0.0
+                    if noff >= 0 && noff + 128 <= vecs_len {
+                        let d0 = f32x16.load_vec(vecs, noff) - q0
+                        let d1 = f32x16.load_vec(vecs, noff + 16) - q1
+                        let d2 = f32x16.load_vec(vecs, noff + 32) - q2
+                        let d3 = f32x16.load_vec(vecs, noff + 48) - q3
+                        let d4 = f32x16.load_vec(vecs, noff + 64) - q4
+                        let d5 = f32x16.load_vec(vecs, noff + 80) - q5
+                        let d6 = f32x16.load_vec(vecs, noff + 96) - q6
+                        let d7 = f32x16.load_vec(vecs, noff + 112) - q7
+                        let a0 = d4.fma(d4, d0 * d0)
+                        let a1 = d5.fma(d5, d1 * d1)
+                        let a2 = d6.fma(d6, d2 * d2)
+                        let a3 = d7.fma(d7, d3 * d3)
+                        nd = ((a0 + a1) + (a2 + a3)).reduce_add()
+                    }
+                    cands.push(SearchHit { id: node_id, dist: nd })
+                }
+            } else if metric == METRIC_L2 {
+                let nb_off = nb_id * dim
+                while k < deg {
+                    let existing = l0[base + 1 + k]
+                    cands.push(SearchHit { id: existing, dist: l2_sq_f32(vecs, nb_off, vecs, existing * dim, dim) })
+                    k += 1
+                }
+                cands.push(SearchHit { id: node_id, dist: l2_sq_f32(vecs, nb_off, vecs, node_id * dim, dim) })
+            } else {
+                while k < deg {
+                    let existing = l0[base + 1 + k]
+                    cands.push(SearchHit { id: existing, dist: hnsw_dist_internal(vecs, nb_id * dim, vecs, existing * dim, dim, metric) })
+                    k += 1
+                }
+                cands.push(SearchHit { id: node_id, dist: hnsw_dist_internal(vecs, nb_id * dim, vecs, node_id * dim, dim, metric) })
             }
-            let d_new = hnsw_dist_internal(vecs, nb_id * dim, vecs, node_id * dim, dim, metric)
-            cands.push(SearchHit { id: node_id, dist: d_new })
-            let kept = self.select_neighbors_heuristic(mut cands, max_m)
+            self.select_neighbors_heuristic_into(max_m, false)
+            let kept = self.heur_sel
             let nk = kept.len()
             l0[base] = nk
             k = 0
@@ -839,7 +1515,8 @@ impl HnswIndex {
             let vecs = self.vectors
             let dim = self.dim
             let metric = self.metric
-            var cands = Vec[SearchHit].with_capacity(max_m + 1)
+            var cands = self.heur_cands
+            cands.clear()
             k = 0
             while k < deg {
                 let existing = up[base + 1 + k]
@@ -849,7 +1526,8 @@ impl HnswIndex {
             }
             let d_new = hnsw_dist_internal(vecs, nb_id * dim, vecs, node_id * dim, dim, metric)
             cands.push(SearchHit { id: node_id, dist: d_new })
-            let kept = self.select_neighbors_heuristic(mut cands, max_m)
+            self.select_neighbors_heuristic_into(max_m, false)
+            let kept = self.heur_sel
             let nk = kept.len()
             up[base] = nk
             k = 0
@@ -861,29 +1539,37 @@ impl HnswIndex {
     }
 
     /// Inserts vector `vec[off .. off + dim]` with external ID `ext_id`. Returns internal node index.
+    @hot
     pub fn add(mut self, ext_id: i64, vec: Vec[f32], off: i64) -> i64 {
         let dim = self.dim
         let node_id = self.count
         let lvl = self.sample_level()
 
-        // Append vector into flat contiguous arena (L2-normalize if Cosine metric)
+        // Fast SIMD copy into flat contiguous arena (L2-normalize if Cosine metric)
         var vecs = self.vectors
         let v_start = vecs.len()
-        vecs.reserve(v_start + dim)
+        vecs.reserve(dim)
+        vecs.set_len(v_start + dim)
         var i: i64 = 0
+        while i + 16 <= dim {
+            f32x16.load_vec(vec, off + i).store_vec(mut vecs, v_start + i)
+            i += 16
+        }
         while i < dim {
-            vecs.push(vec[off + i])
+            vecs[v_start + i] = vec[off + i]
             i += 1
         }
         if self.metric == METRIC_COSINE {
             let _ = l2_normalize_f32(mut vecs, v_start, dim)
         }
 
-        // Allocate flat layer-0 adjacency slot `[deg = 0, ...]`
+        // Allocate flat layer-0 adjacency slot `[deg = 0, ...]` without full memset
         var l0 = self.l0_links
         let l0_stride = self.m0 + 1
         let l0_start = l0.len()
-        l0.resize_zeroed(l0_start + l0_stride)
+        l0.reserve(l0_stride)
+        l0.set_len(l0_start + l0_stride)
+        l0[l0_start] = 0
 
         // Allocate flat upper-layer adjacency slots only if `lvl > 0`
         var up_off: i64 = 0
@@ -923,26 +1609,57 @@ impl HnswIndex {
         if top_l > self.max_level { top_l = self.max_level }
         lc = top_l
         while lc >= 0 {
-            self.search_layer(vecs, v_start, ep, self.ef_construction, lc)
-            let nres = self.res_heap.len()
-            var cands = Vec[SearchHit].with_capacity(nres)
-            var ri: i64 = 0
-            while ri < nres {
-                cands.push(SearchHit { id: self.res_heap[ri].id, dist: self.res_heap[ri].dist })
-                ri += 1
+            var hc = self.heur_cands
+            hc.clear()
+            if lc == 0 && self.metric == METRIC_L2 {
+                self.search_layer0_l2_keys(vecs, v_start, ep, self.ef_construction)
+                var rk = self.res_keys
+                let nres = rk.len()
+                hc.reserve(nres)
+                hc.set_len(nres)
+                var ri = nres - 1
+                while ri >= 0 {
+                    let k0 = rk[0]
+                    hc[ri].id = k0 & 0xFFFFFFFF
+                    hc[ri].dist = math.f32_from_bits(k0 >> 32)
+                    u64_max_heap_pop(mut rk)
+                    ri -= 1
+                }
+            } else {
+                self.search_layer(vecs, v_start, ep, self.ef_construction, lc)
+                var rh = self.res_heap
+                let nres = rh.len()
+                hc.reserve(nres)
+                hc.set_len(nres)
+                var ri = nres - 1
+                while ri >= 0 {
+                    hc[ri].id = rh[0].id
+                    hc[ri].dist = rh[0].dist
+                    max_heap_pop(mut rh)
+                    ri -= 1
+                }
             }
-            var max_m = self.m
-            if lc == 0 { max_m = self.m0 }
-            let nbs = self.select_neighbors_heuristic(mut cands, max_m)
+            var prune_cap = self.m
+            if lc == 0 { prune_cap = self.m0 }
+            self.select_neighbors_heuristic_into(self.m, true)
+            let nbs = self.heur_sel
             let nnb = nbs.len()
 
-            // Write outgoing links for `node_id`
+            // Write outgoing links for `node_id` (and capture `ep = nbs[0]` before `connect_bidir` reuses `heur_sel`!)
+            var next_ep = ep
+            if nnb > 0 { next_ep = nbs[0] }
             if lc == 0 {
                 let base = node_id * l0_stride
                 l0[base] = nnb
                 var k: i64 = 0
                 while k < nnb {
                     l0[base + 1 + k] = nbs[k]
+                    k += 1
+                }
+                // Write reciprocal links reading from `l0[base + 1 + k]` (safe against `heur_sel` reuse!)
+                k = 0
+                while k < nnb {
+                    self.connect_bidir(node_id, l0[base + 1 + k], 0, prune_cap)
                     k += 1
                 }
             } else {
@@ -954,16 +1671,14 @@ impl HnswIndex {
                     up[base + 1 + k] = nbs[k]
                     k += 1
                 }
+                k = 0
+                while k < nnb {
+                    self.connect_bidir(node_id, up[base + 1 + k], lc, prune_cap)
+                    k += 1
+                }
             }
 
-            // Write reciprocal links + prune if full
-            var k: i64 = 0
-            while k < nnb {
-                self.connect_bidir(node_id, nbs[k], lc, max_m)
-                k += 1
-            }
-
-            if nnb > 0 { ep = nbs[0] }
+            ep = next_ep
             lc -= 1
         }
 
@@ -975,7 +1690,7 @@ impl HnswIndex {
     }
 
     /// Searches for the `k` nearest neighbors of `query[q_off .. q_off + dim]` with beam width `ef_search`.
-    /// Uses zero-allocation reusable scratch heaps and epoch-stamped visited tracking.
+    /// Uses zero-intermediate-allocation reusable scratch heaps and L1-hot u16 epoch-stamped visited tracking.
     @hot
     pub fn search(mut self, query: Vec[f32], q_off: i64, k: i64, ef_search: i64) -> Vec[SearchHit] {
         var out = Vec[SearchHit].with_capacity(k)
@@ -1007,26 +1722,52 @@ impl HnswIndex {
             lc -= 1
         }
 
-        // Full beam search on layer 0
-        self.search_layer(qv, qstart, ep, ef, 0)
+        // Full beam search on layer 0 + zero-intermediate-alloc top-`k` extraction!
+        let meta = self.meta
+        if self.metric == METRIC_L2 {
+            self.search_layer0_l2_keys(qv, qstart, ep, ef)
+            let rk = self.res_keys
+            let nr = rk.len()
+            var i: i64 = 0
+            var worst_key: i64 = 0x7FFFFFFF00000000
+            while i < nr {
+                let k0 = rk[i]
+                if out.len() < k {
+                    let id0 = k0 & 0xFFFFFFFF
+                    let d0 = math.f32_from_bits(k0 >> 32)
+                    max_heap_push(mut out, meta[id0].ext_id, d0)
+                    if out.len() >= k {
+                        worst_key = u64_pack_l2(out[0].dist, 0xFFFFFFFF)
+                    }
+                } else if k0 < worst_key {
+                    let id0 = k0 & 0xFFFFFFFF
+                    let d0 = math.f32_from_bits(k0 >> 32)
+                    max_heap_replace_top(mut out, meta[id0].ext_id, d0)
+                    worst_key = u64_pack_l2(out[0].dist, 0xFFFFFFFF)
+                }
+                i += 1
+            }
+            sort_hits_asc(mut out)
+            return out
+        }
 
-        // Extract top-`k` results sorted ascending with external IDs
-        let nr = self.res_heap.len()
-        var all = Vec[SearchHit].with_capacity(nr)
+        self.search_layer(qv, qstart, ep, ef, 0)
+        let res = self.res_heap
+        let nr = res.len()
         var i: i64 = 0
+        var worst_k: f64 = 1.0e30
         while i < nr {
-            let nid = self.res_heap[i].id
-            all.push(SearchHit { id: self.meta[nid].ext_id, dist: self.res_heap[i].dist })
+            let d = res[i].dist
+            if out.len() < k {
+                max_heap_push(mut out, meta[res[i].id].ext_id, d)
+                worst_k = out[0].dist
+            } else if d < worst_k {
+                max_heap_replace_top(mut out, meta[res[i].id].ext_id, d)
+                worst_k = out[0].dist
+            }
             i += 1
         }
-        sort_hits_asc(mut all)
-        var take_n = k
-        if take_n > nr { take_n = nr }
-        i = 0
-        while i < take_n {
-            out.push(SearchHit { id: all[i].id, dist: all[i].dist })
-            i += 1
-        }
+        sort_hits_asc(mut out)
         out
     }
 
@@ -1200,9 +1941,11 @@ pub struct IvfPqIndex {
     csr_ids: Vec[u32],
     lut: Vec[f32],
     tmp_res: Vec[f32],
+    probes: Vec[SearchHit],
 }
 
 // Deterministic k-means++ seeding + Lloyd iterations for `n_pts` vectors of width `d` into `k` centroids.
+@hot
 fn kmeans_train_slice(
     data: Vec[f32], n_pts: i64, stride: i64, col_off: i64, d: i64,
     mut centroids: Vec[f32], cent_off: i64, k: i64, iters: i64, seed: i64
@@ -1220,9 +1963,18 @@ fn kmeans_train_slice(
     }
     var min_d = Vec[f32].zeroed(n_pts)
     var i: i64 = 0
-    while i < n_pts {
-        min_d[i] = l2_sq_f32(data, i * stride + col_off, centroids, cent_off, d)
-        i += 1
+    if d == 8 {
+        let vc0 = f32x8.load_vec(centroids, cent_off)
+        while i < n_pts {
+            let diff = f32x8.load_vec(data, i * stride + col_off) - vc0
+            min_d[i] = (diff * diff).reduce_add()
+            i += 1
+        }
+    } else {
+        while i < n_pts {
+            min_d[i] = l2_sq_f32(data, i * stride + col_off, centroids, cent_off, d)
+            i += 1
+        }
     }
     var c: i64 = 1
     while c < k {
@@ -1251,16 +2003,26 @@ fn kmeans_train_slice(
         }
         if c + 1 < k {
             i = 0
-            while i < n_pts {
-                let dd = l2_sq_f32(data, i * stride + col_off, centroids, cent_off + c * d, d)
-                if dd < min_d[i] { min_d[i] = dd }
-                i += 1
+            if d == 8 {
+                let vcc = f32x8.load_vec(centroids, cent_off + c * 8)
+                while i < n_pts {
+                    let diff = f32x8.load_vec(data, i * stride + col_off) - vcc
+                    let dd = (diff * diff).reduce_add()
+                    if dd < min_d[i] { min_d[i] = dd }
+                    i += 1
+                }
+            } else {
+                while i < n_pts {
+                    let dd = l2_sq_f32(data, i * stride + col_off, centroids, cent_off + c * d, d)
+                    if dd < min_d[i] { min_d[i] = dd }
+                    i += 1
+                }
             }
         }
         c += 1
     }
 
-    // 2. Lloyd iterations
+    // 2. Lloyd iterations (fast hoisted `f32x8` path for `d == 8` PQ subspaces!)
     var sums = Vec[f32].zeroed(k * d)
     var counts = Vec[u32].zeroed(k)
     var it: i64 = 0
@@ -1270,28 +2032,52 @@ fn kmeans_train_slice(
         var ci: i64 = 0
         while ci < k { counts[ci] = 0; ci += 1 }
 
-        i = 0
-        while i < n_pts {
-            let poff = i * stride + col_off
-            var best_c: i64 = 0
-            var best_d = l2_sq_f32(data, poff, centroids, cent_off, d)
-            c = 1
-            while c < k {
-                let dd = l2_sq_f32(data, poff, centroids, cent_off + c * d, d)
-                if dd < best_d {
-                    best_d = dd
-                    best_c = c
+        if d == 8 {
+            i = 0
+            while i < n_pts {
+                let vp = f32x8.load_vec(data, i * stride + col_off)
+                var best_c: i64 = 0
+                let d0 = vp - f32x8.load_vec(centroids, cent_off)
+                var best_d = (d0 * d0).reduce_add()
+                c = 1
+                while c < k {
+                    let dc = vp - f32x8.load_vec(centroids, cent_off + c * 8)
+                    let dd = (dc * dc).reduce_add()
+                    if dd < best_d {
+                        best_d = dd
+                        best_c = c
+                    }
+                    c += 1
                 }
-                c += 1
+                counts[best_c] += 1
+                let sbase = best_c * 8
+                (f32x8.load_vec(sums, sbase) + vp).store_vec(mut sums, sbase)
+                i += 1
             }
-            counts[best_c] += 1
-            let sbase = best_c * d
-            j = 0
-            while j < d {
-                sums[sbase + j] += data[poff + j]
-                j += 1
+        } else {
+            i = 0
+            while i < n_pts {
+                let poff = i * stride + col_off
+                var best_c: i64 = 0
+                var best_d = l2_sq_f32(data, poff, centroids, cent_off, d)
+                c = 1
+                while c < k {
+                    let dd = l2_sq_f32(data, poff, centroids, cent_off + c * d, d)
+                    if dd < best_d {
+                        best_d = dd
+                        best_c = c
+                    }
+                    c += 1
+                }
+                counts[best_c] += 1
+                let sbase = best_c * d
+                j = 0
+                while j < d {
+                    sums[sbase + j] += data[poff + j]
+                    j += 1
+                }
+                i += 1
             }
-            i += 1
         }
 
         c = 0
@@ -1307,7 +2093,6 @@ fn kmeans_train_slice(
                     j += 1
                 }
             } else {
-                // Re-seed empty cluster deterministically
                 rng = ann_splitmix64(rng)
                 let rp = (rng & 0x7FFFFFFFFFFFFFFF) % n_pts
                 j = 0
@@ -1353,6 +2138,7 @@ impl IvfPqIndex {
             csr_ids: Vec[u32].new(),
             lut: Vec[f32].zeroed(pq_m * ksub),
             tmp_res: Vec[f32].zeroed(dim),
+            probes: Vec[SearchHit].with_capacity(n_lists + 1),
         }
     }
 
@@ -1421,6 +2207,7 @@ impl IvfPqIndex {
     }
 
     /// Encodes and inserts `vec[off .. off + dim]` as a `pq_m`-byte compressed residual code.
+    @hot
     pub fn add(mut self, ext_id: i64, vec: Vec[f32], off: i64) -> i64 {
         let dim = self.dim
         let n_lists = self.n_lists
@@ -1440,31 +2227,54 @@ impl IvfPqIndex {
             l += 1
         }
 
-        // 2. Compute residual vector into reusable scratch
+        // 2. Compute residual vector into reusable scratch with `f32x16` SIMD
         var res = self.tmp_res
         let coff = best_l * dim
         var j: i64 = 0
+        while j + 16 <= dim {
+            (f32x16.load_vec(vec, off + j) - f32x16.load_vec(coarse, coff + j)).store_vec(mut res, j)
+            j += 16
+        }
         while j < dim {
             res[j] = vec[off + j] - coarse[coff + j]
             j += 1
         }
 
-        // 3. Quantize each subspace into 1 byte
+        // 3. Quantize each subspace into 1 byte (direct hoisted `f32x8` fast path for `dsub == 8`!)
         var rcodes = self.raw_codes
         var m: i64 = 0
-        while m < pq_m {
-            let rsub = m * dsub
-            let cb_base = m * ksub * dsub
-            var best_c: i64 = 0
-            var best_cd = l2_sq_f32(res, rsub, cb, cb_base, dsub)
-            var c: i64 = 1
-            while c < ksub {
-                let dd = l2_sq_f32(res, rsub, cb, cb_base + c * dsub, dsub)
-                if dd < best_cd { best_cd = dd; best_c = c }
-                c += 1
+        if dsub == 8 {
+            while m < pq_m {
+                let vr = f32x8.load_vec(res, m * 8)
+                let cb_base = m * ksub * 8
+                var best_c: i64 = 0
+                let d0 = vr - f32x8.load_vec(cb, cb_base)
+                var best_cd = (d0 * d0).reduce_add()
+                var c: i64 = 1
+                while c < ksub {
+                    let dc = vr - f32x8.load_vec(cb, cb_base + c * 8)
+                    let dd = (dc * dc).reduce_add()
+                    if dd < best_cd { best_cd = dd; best_c = c }
+                    c += 1
+                }
+                rcodes.push(best_c)
+                m += 1
             }
-            rcodes.push(best_c)
-            m += 1
+        } else {
+            while m < pq_m {
+                let rsub = m * dsub
+                let cb_base = m * ksub * dsub
+                var best_c: i64 = 0
+                var best_cd = l2_sq_f32(res, rsub, cb, cb_base, dsub)
+                var c: i64 = 1
+                while c < ksub {
+                    let dd = l2_sq_f32(res, rsub, cb, cb_base + c * dsub, dsub)
+                    if dd < best_cd { best_cd = dd; best_c = c }
+                    c += 1
+                }
+                rcodes.push(best_c)
+                m += 1
+            }
         }
 
         let idx = self.count
@@ -1477,9 +2287,9 @@ impl IvfPqIndex {
 
     /// Batch-encodes `n_vecs` contiguous vectors with IDs `0..n_vecs`.
     pub fn add_batch(mut self, vecs: Vec[f32], n_vecs: i64) {
-        self.raw_codes.reserve(self.raw_codes.len() + n_vecs * self.pq_m)
-        self.raw_ids.reserve(self.raw_ids.len() + n_vecs)
-        self.raw_list.reserve(self.raw_list.len() + n_vecs)
+        self.raw_codes.reserve(n_vecs * self.pq_m)
+        self.raw_ids.reserve(n_vecs)
+        self.raw_list.reserve(n_vecs)
         var i: i64 = 0
         while i < n_vecs {
             let _ = self.add(i, vecs, i * self.dim)
@@ -1552,16 +2362,20 @@ impl IvfPqIndex {
         if nprobe < 1 { nprobe = 1 }
         if nprobe > n_lists { nprobe = n_lists }
 
-        // 1. Find top-`nprobe` closest coarse Voronoi cells via SIMD `l2_sq_f32`
+        // 1. Find top-`nprobe` closest coarse Voronoi cells via SIMD `l2_sq_f32` (reusable scratch, zero alloc!)
         let coarse = self.coarse
-        var probes = Vec[SearchHit].with_capacity(nprobe + 1)
+        var probes = self.probes
+        probes.clear()
         var l: i64 = 0
+        var worst_p: f64 = 1.0e30
         while l < n_lists {
             let d = l2_sq_f32(query, q_off, coarse, l * dim, dim)
             if probes.len() < nprobe {
                 max_heap_push(mut probes, l, d)
-            } else if d < probes[0].dist {
+                worst_p = probes[0].dist
+            } else if d < worst_p {
                 max_heap_replace_top(mut probes, l, d)
+                worst_p = probes[0].dist
             }
             l += 1
         }
@@ -1573,6 +2387,7 @@ impl IvfPqIndex {
         let ids = self.csr_ids
         var lut = self.lut
         var rq = self.tmp_res
+        var worst_h: f64 = 1.0e30
 
         // 2. For each probed cell, build L1-hot `pq_m * ksub` distance LUT and scan CSR codes
         var pi: i64 = 0
@@ -1583,50 +2398,117 @@ impl IvfPqIndex {
             if start < end {
                 let coff = cid * dim
                 var j: i64 = 0
+                while j + 16 <= dim {
+                    (f32x16.load_vec(query, q_off + j) - f32x16.load_vec(coarse, coff + j)).store_vec(mut rq, j)
+                    j += 16
+                }
                 while j < dim {
                     rq[j] = query[q_off + j] - coarse[coff + j]
                     j += 1
                 }
                 var m: i64 = 0
-                while m < pq_m {
-                    let rsub = m * dsub
-                    let lbase = m * ksub
-                    let cb_base = lbase * dsub
-                    var c: i64 = 0
-                    while c < ksub {
-                        lut[lbase + c] = l2_sq_f32(rq, rsub, cb, cb_base + c * dsub, dsub)
-                        c += 1
+                if dsub == 8 {
+                    while m < pq_m {
+                        let vr = f32x8.load_vec(rq, m * 8)
+                        let lbase = m * ksub
+                        let cb_base = lbase * 8
+                        var c: i64 = 0
+                        while c + 4 <= ksub {
+                            let d0 = vr - f32x8.load_vec(cb, cb_base + c * 8)
+                            let d1 = vr - f32x8.load_vec(cb, cb_base + (c + 1) * 8)
+                            let d2 = vr - f32x8.load_vec(cb, cb_base + (c + 2) * 8)
+                            let d3 = vr - f32x8.load_vec(cb, cb_base + (c + 3) * 8)
+                            lut[lbase + c] = (d0 * d0).reduce_add()
+                            lut[lbase + c + 1] = (d1 * d1).reduce_add()
+                            lut[lbase + c + 2] = (d2 * d2).reduce_add()
+                            lut[lbase + c + 3] = (d3 * d3).reduce_add()
+                            c += 4
+                        }
+                        while c < ksub {
+                            let dc = vr - f32x8.load_vec(cb, cb_base + c * 8)
+                            lut[lbase + c] = (dc * dc).reduce_add()
+                            c += 1
+                        }
+                        m += 1
                     }
-                    m += 1
+                } else {
+                    while m < pq_m {
+                        let rsub = m * dsub
+                        let lbase = m * ksub
+                        let cb_base = lbase * dsub
+                        var c: i64 = 0
+                        while c < ksub {
+                            lut[lbase + c] = l2_sq_f32(rq, rsub, cb, cb_base + c * dsub, dsub)
+                            c += 1
+                        }
+                        m += 1
+                    }
                 }
 
-                // Scan contiguous CSR PQ codes with 4-way unrolled L1 LUT accumulation
-                var idx = start
-                while idx < end {
-                    let c_off = idx * pq_m
-                    var dist: f64 = 0.0
-                    m = 0
-                    var lbase: i64 = 0
-                    while m + 4 <= pq_m {
-                        let d0 = lut[lbase + codes[c_off + m]]
-                        let d1 = lut[lbase + ksub + codes[c_off + m + 1]]
-                        let d2 = lut[lbase + ksub * 2 + codes[c_off + m + 2]]
-                        let d3 = lut[lbase + ksub * 3 + codes[c_off + m + 3]]
-                        dist += (d0 + d1) + (d2 + d3)
-                        m += 4
-                        lbase += ksub * 4
+                // Scan contiguous CSR PQ codes with fully unrolled L1 LUT accumulation + register threshold check
+                if pq_m == 16 {
+                    let s1 = ksub
+                    let s2 = ksub * 2
+                    let s3 = ksub * 3
+                    let s4 = ksub * 4
+                    let s5 = ksub * 5
+                    let s6 = ksub * 6
+                    let s7 = ksub * 7
+                    let s8 = ksub * 8
+                    let s9 = ksub * 9
+                    let s10 = ksub * 10
+                    let s11 = ksub * 11
+                    let s12 = ksub * 12
+                    let s13 = ksub * 13
+                    let s14 = ksub * 14
+                    let s15 = ksub * 15
+                    var idx = start
+                    while idx < end {
+                        let c_off = idx * 16
+                        let g0 = (lut[codes[c_off]] + lut[s1 + codes[c_off + 1]]) + (lut[s2 + codes[c_off + 2]] + lut[s3 + codes[c_off + 3]])
+                        let g1 = (lut[s4 + codes[c_off + 4]] + lut[s5 + codes[c_off + 5]]) + (lut[s6 + codes[c_off + 6]] + lut[s7 + codes[c_off + 7]])
+                        let g2 = (lut[s8 + codes[c_off + 8]] + lut[s9 + codes[c_off + 9]]) + (lut[s10 + codes[c_off + 10]] + lut[s11 + codes[c_off + 11]])
+                        let g3 = (lut[s12 + codes[c_off + 12]] + lut[s13 + codes[c_off + 13]]) + (lut[s14 + codes[c_off + 14]] + lut[s15 + codes[c_off + 15]])
+                        let dist = (g0 + g1) + (g2 + g3)
+                        if heap.len() < k {
+                            max_heap_push(mut heap, ids[idx], dist)
+                            worst_h = heap[0].dist
+                        } else if dist < worst_h {
+                            max_heap_replace_top(mut heap, ids[idx], dist)
+                            worst_h = heap[0].dist
+                        }
+                        idx += 1
                     }
-                    while m < pq_m {
-                        dist += lut[lbase + codes[c_off + m]]
-                        m += 1
-                        lbase += ksub
+                } else {
+                    var idx = start
+                    while idx < end {
+                        let c_off = idx * pq_m
+                        var dist: f64 = 0.0
+                        m = 0
+                        var lbase: i64 = 0
+                        while m + 4 <= pq_m {
+                            let d0 = lut[lbase + codes[c_off + m]]
+                            let d1 = lut[lbase + ksub + codes[c_off + m + 1]]
+                            let d2 = lut[lbase + ksub * 2 + codes[c_off + m + 2]]
+                            let d3 = lut[lbase + ksub * 3 + codes[c_off + m + 3]]
+                            dist += (d0 + d1) + (d2 + d3)
+                            m += 4
+                            lbase += ksub * 4
+                        }
+                        while m < pq_m {
+                            dist += lut[lbase + codes[c_off + m]]
+                            m += 1
+                            lbase += ksub
+                        }
+                        if heap.len() < k {
+                            max_heap_push(mut heap, ids[idx], dist)
+                            worst_h = heap[0].dist
+                        } else if dist < worst_h {
+                            max_heap_replace_top(mut heap, ids[idx], dist)
+                            worst_h = heap[0].dist
+                        }
+                        idx += 1
                     }
-                    if heap.len() < k {
-                        max_heap_push(mut heap, ids[idx], dist)
-                    } else if dist < heap[0].dist {
-                        max_heap_replace_top(mut heap, ids[idx], dist)
-                    }
-                    idx += 1
                 }
             }
             pi += 1

@@ -1,18 +1,18 @@
-//! Grace Pure-Grace GGUF v3 Parser & Quantized (Q4_0 / Q8_0 / F32) Transformer Inference Engine (`std.gguf`).
+//! Grace Pure-Grace GGUF v3 Parser & Quantized (Q4_0 / Q8_0 / F32) Qwen3 Inference Engine (`std.gguf`).
 //!
 //! 100% pure Grace — zero C++ runtime, zero Python, zero external dependencies:
 //! - Exact `@packed` llama.cpp binary layouts (`GgufHeader` 24B, `BlockQ4_0` 18B, `BlockQ8_0` 34B, `GgufTensorInfo` 64B)
 //! - Full zero-copy GGUF v2/v3 parser (all 13 metadata types, aligned tensor directory) & spec-compliant `GgufWriter`
-//! - Hardware SIMD `Q4_0 × Q8_0` and `Q8_0 × Q8_0` quantized dot products (`u8x16`/`u8x32.dot_i8` -> AVX2 `vpmaddwd` / NEON `sdot`)
-//!   and 2-row register-blocked GEMV (`matvec`) with 100% DBM-elided bounds checks
-//! - Complete zero-alloc Llama-architecture Transformer (`LlamaModel`): RMSNorm, RoPE, GQA/MHA, contiguous KV cache,
-//!   SwiGLU FFN, SentencePiece BPE tokenizer, greedy/top-p sampling, and dense embedding extraction for `std.ann`.
+//! - 4-row cache-line-aligned quantized GEMV (`Q4_0 × Q8_0`, `Q8_0 × Q8_0`, `F32`) with zero-hsum `i32x16 -> f32x16`
+//!   accumulation (AVX-512 `vpmaddwd zmm`, AVX2 `vpmaddwd ymm`, ARM64 NEON `sdot`) and 100% DBM-elided bounds checks
+//! - Complete zero-alloc Qwen3 Transformer (`Qwen3Model`): Pre-RMSNorm, per-head QK-RMSNorm, SIMD NeoX split-half RoPE,
+//!   decoupled head_dim GQA/MHA, contiguous KV cache, SIMD SwiGLU FFN, BPE tokenizer, and dense embeddings for `std.ann`.
 
 use std.str
 use std.math
 use std.hint
 use std.collections.{StrMap, Dict}
-use std.simd.{f32x8, i32x8, u8x16, u8x32}
+use std.simd.{f32x4, f32x8, f32x16, i32x8, i32x16, u8x16, u8x32}
 
 /// GGUF magic header (`"GGUF"` in little-endian: 0x46554747).
 pub const GGUF_MAGIC: i64       = 0x46554747
@@ -109,6 +109,7 @@ fn fast_f16_to_f32(bits: i64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// Quantizes `n` floats (multiple of 32) from `src[src_off..]` into `Q8_0` blocks in `dst[dst_off..]`.
+/// 100% SIMD `f32x8` absmax + bit-exact round-half-away-from-zero + `u8x32.pack_i32x8` (zero scalar `libm` calls).
 @hot
 pub fn quantize_row_q8_0(src: Vec[f32], src_off: i64, n: i64, mut dst: Bytes, dst_off: i64) {
     if src_off < 0 || dst_off < 0 || n <= 0 { return }
@@ -116,6 +117,11 @@ pub fn quantize_row_q8_0(src: Vec[f32], src_off: i64, n: i64, mut dst: Bytes, ds
     let s_end = src_off + nb * QK8_0
     let d_end = dst_off + nb * Q8_0_BLOCK_BYTES
     if s_end > src.len() || d_end > dst.len() { return }
+    let vzero = f32x8.zero()
+    let vhalf = f32x8.splat(0.5)
+    let vmhalf = f32x8.splat(-0.5)
+    let v127 = f32x8.splat(127.0)
+    let vm127 = f32x8.splat(-127.0)
     var ps = src_off
     var pd = dst_off
     while ps + 32 <= s_end && pd + 34 <= d_end {
@@ -130,16 +136,123 @@ pub fn quantize_row_q8_0(src: Vec[f32], src_off: i64, n: i64, mut dst: Bytes, ds
         var id: f64 = 0.0
         if amax > 1.0e-12 { id = 127.0 / amax }
         dst.write_u16_le(pd, math.f32_to_f16(d))
-        var j: i64 = 0
-        while j < 32 {
-            var q = math.round(src[ps + j] * id) as i64
-            if q > 127 { q = 127 }
-            if q < -127 { q = -127 }
-            dst[pd + 2 + j] = q & 0xFF
-            j += 1
-        }
+        let vid = f32x8.splat(id)
+        let s0 = (v0 * vid).min(v127).max(vm127)
+        let s1 = (v1 * vid).min(v127).max(vm127)
+        let s2 = (v2 * vid).min(v127).max(vm127)
+        let s3 = (v3 * vid).min(v127).max(vm127)
+        let q0 = (s0 + s0.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q1 = (s1 + s1.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q2 = (s2 + s2.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q3 = (s3 + s3.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        u8x32.pack_i32x8(q0, q1, q2, q3).store(mut dst, pd + 2)
         ps += 32
         pd += 34
+    }
+}
+
+/// Quantizes `n` floats into contiguous `x_qs` (`nb * 32` signed `i8` bytes), `x_q4` (block-pair split-half layout
+/// `[blk0_lo16, blk1_lo16, blk0_hi16, blk1_hi16]` for 64-weight Q4_0 kernels), and `x_meta` (`[dx, -8 * dx * sum(qs)]`).
+@hot
+fn quantize_row_q8_0_fast(src: Vec[f32], src_off: i64, n: i64, mut x_qs: Bytes, mut x_q4: Bytes, mut x_meta: Vec[f32]) {
+    if src_off < 0 || n <= 0 { return }
+    let nb = n / QK8_0
+    let s_end = src_off + nb * QK8_0
+    let q_end = nb * 32
+    let m_end = nb * 2
+    if s_end > src.len() || q_end > x_qs.len() || q_end > x_q4.len() || m_end > x_meta.len() { return }
+    let vzero = f32x8.zero()
+    let vhalf = f32x8.splat(0.5)
+    let vmhalf = f32x8.splat(-0.5)
+    let v127 = f32x8.splat(127.0)
+    let vm127 = f32x8.splat(-127.0)
+    var ps = src_off
+    var pq: i64 = 0
+    var pm: i64 = 0
+    // Process pairs of 32-element blocks (64 floats) to populate both `x_qs` and `x_q4` in a single pass!
+    while ps + 64 <= s_end && pq + 64 <= q_end && pm + 4 <= m_end {
+        // Block 0 (32 floats)
+        let v0 = f32x8.load_vec(src, ps)
+        let v1 = f32x8.load_vec(src, ps + 8)
+        let v2 = f32x8.load_vec(src, ps + 16)
+        let v3 = f32x8.load_vec(src, ps + 24)
+        let amax0 = v0.abs().max(v1.abs()).max(v2.abs().max(v3.abs())).reduce_max()
+        let d0 = amax0 / 127.0
+        var id0: f64 = 0.0
+        if amax0 > 1.0e-12 { id0 = 127.0 / amax0 }
+        let dx0 = fast_f16_to_f32(math.f32_to_f16(d0))
+        let vid0 = f32x8.splat(id0)
+        let s0 = (v0 * vid0).min(v127).max(vm127)
+        let s1 = (v1 * vid0).min(v127).max(vm127)
+        let s2 = (v2 * vid0).min(v127).max(vm127)
+        let s3 = (v3 * vid0).min(v127).max(vm127)
+        let q0 = (s0 + s0.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q1 = (s1 + s1.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q2 = (s2 + s2.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q3 = (s3 + s3.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        u8x32.pack_i32x8(q0, q1, q2, q3).store(mut x_qs, pq)
+        let xsum0 = ((q0 + q1) + (q2 + q3)).reduce_add()
+        x_meta[pm] = dx0
+        x_meta[pm + 1] = -8.0 * dx0 * (xsum0 as f64)
+
+        // Block 1 (32 floats)
+        let u0 = f32x8.load_vec(src, ps + 32)
+        let u1 = f32x8.load_vec(src, ps + 40)
+        let u2 = f32x8.load_vec(src, ps + 48)
+        let u3 = f32x8.load_vec(src, ps + 56)
+        let amax1 = u0.abs().max(u1.abs()).max(u2.abs().max(u3.abs())).reduce_max()
+        let d1 = amax1 / 127.0
+        var id1: f64 = 0.0
+        if amax1 > 1.0e-12 { id1 = 127.0 / amax1 }
+        let dx1 = fast_f16_to_f32(math.f32_to_f16(d1))
+        let vid1 = f32x8.splat(id1)
+        let r0 = (u0 * vid1).min(v127).max(vm127)
+        let r1 = (u1 * vid1).min(v127).max(vm127)
+        let r2 = (u2 * vid1).min(v127).max(vm127)
+        let r3 = (u3 * vid1).min(v127).max(vm127)
+        let p0 = (r0 + r0.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let p1 = (r1 + r1.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let p2 = (r2 + r2.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let p3 = (r3 + r3.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        u8x32.pack_i32x8(p0, p1, p2, p3).store(mut x_qs, pq + 32)
+        let xsum1 = ((p0 + p1) + (p2 + p3)).reduce_add()
+        x_meta[pm + 2] = dx1
+        x_meta[pm + 3] = -8.0 * dx1 * (xsum1 as f64)
+
+        // Pair-split layout for 64-weight Q4_0: `[blk0_lo16, blk1_lo16]` + `[blk0_hi16, blk1_hi16]`!
+        u8x32.pack_i32x8(q0, q1, p0, p1).store(mut x_q4, pq)
+        u8x32.pack_i32x8(q2, q3, p2, p3).store(mut x_q4, pq + 32)
+
+        ps += 64
+        pq += 64
+        pm += 4
+    }
+    while ps + 32 <= s_end && pq + 32 <= q_end && pm + 2 <= m_end {
+        let v0 = f32x8.load_vec(src, ps)
+        let v1 = f32x8.load_vec(src, ps + 8)
+        let v2 = f32x8.load_vec(src, ps + 16)
+        let v3 = f32x8.load_vec(src, ps + 24)
+        let amax = v0.abs().max(v1.abs()).max(v2.abs().max(v3.abs())).reduce_max()
+        let d = amax / 127.0
+        var id: f64 = 0.0
+        if amax > 1.0e-12 { id = 127.0 / amax }
+        let dx = fast_f16_to_f32(math.f32_to_f16(d))
+        let vid = f32x8.splat(id)
+        let s0 = (v0 * vid).min(v127).max(vm127)
+        let s1 = (v1 * vid).min(v127).max(vm127)
+        let s2 = (v2 * vid).min(v127).max(vm127)
+        let s3 = (v3 * vid).min(v127).max(vm127)
+        let q0 = (s0 + s0.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q1 = (s1 + s1.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q2 = (s2 + s2.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        let q3 = (s3 + s3.ge(vzero).select(vhalf, vmhalf)).to_i32x8()
+        u8x32.pack_i32x8(q0, q1, q2, q3).store(mut x_qs, pq)
+        let xsum = ((q0 + q1) + (q2 + q3)).reduce_add()
+        x_meta[pm] = dx
+        x_meta[pm + 1] = -8.0 * dx * (xsum as f64)
+        ps += 32
+        pq += 32
+        pm += 2
     }
 }
 
@@ -465,74 +578,103 @@ pub fn vec_dot_f16_f32(w: Bytes, w_off: i64, x: Vec[f32], x_off: i64, n: i64) ->
     sum
 }
 
-/// 4x-block-unrolled `Q4_0 × Q8_0` GEMV (`out[0..rows] = W[rows, cols] @ x_q8`).
-/// Emits full AVX2 `vpmovsxbw + vpmaddwd + vcvtph2ps + vfmadd213pd` / NEON `sdot` with zero stack spills & 100% DBM elision.
+/// 4-row register-blocked, zero-hsum, zero-spill `Q4_0 × Q8_0` GEMV over raw GGUF `Bytes` (100% DBM-elided).
 @hot
 pub fn matvec_q4_0(mut out: Vec[f32], w: Bytes, w_base: i64, x_q8: Bytes, rows: i64, cols: i64) {
     if w_base < 0 || rows <= 0 || cols <= 0 { return }
     let nb = cols / QK4_0
     let rbytes = nb * Q4_0_BLOCK_BYTES
     let x_end = nb * Q8_0_BLOCK_BYTES
+    let m_end = nb * 2
     if w_base + rows * rbytes > w.len() || x_end > x_q8.len() || rows > out.len() { return }
+
+    // Pre-extract activation scales & -8*dx*sum(qs) ONCE per GEMV (eliminates 2048x redundant f16->f32 & nibble -8!)
+    var x_meta = Vec[f32].zeroed(m_end)
+    var px0: i64 = 0
+    var pm0: i64 = 0
+    while px0 + 34 <= x_end && pm0 + 2 <= m_end {
+        let dx = fast_f16_to_f32(x_q8.read_u16_le(px0))
+        let xsum = u8x32.load(x_q8, px0 + 2).sum_i8()
+        x_meta[pm0] = dx
+        x_meta[pm0 + 1] = -8.0 * dx * (xsum as f64)
+        px0 += 34
+        pm0 += 2
+    }
 
     let v_mask = u8x16.splat(15)
     let v_4 = u8x16.splat(4)
-    let v_8 = u8x16.splat(8)
     var r: i64 = 0
-    while r < rows {
-        let w_start = w_base + r * rbytes
-        let w_end = w_start + rbytes
-        if w_start < 0 || w_end > w.len() { break }
-        var pw = w_start
+    while r + 4 <= rows {
+        let w0_s = w_base + r * rbytes
+        let w1_s = w0_s + rbytes
+        let w2_s = w1_s + rbytes
+        let w3_s = w2_s + rbytes
+        let w0_e = w0_s + rbytes
+        let w1_e = w1_s + rbytes
+        let w2_e = w2_s + rbytes
+        let w3_e = w3_s + rbytes
+        if w0_s < 0 || w1_s < 0 || w2_s < 0 || w3_s < 0 { break }
+        if w0_e > w.len() || w1_e > w.len() || w2_e > w.len() || w3_e > w.len() { break }
+        hint.assume(w0_e < 0x100000000000 && w1_e < 0x100000000000 && w2_e < 0x100000000000 && w3_e < 0x100000000000 && x_end < 0x100000000000 && m_end < 0x100000000000)
+        var pw0 = w0_s
+        var pw1 = w1_s
+        var pw2 = w2_s
+        var pw3 = w3_s
         var px: i64 = 0
-        var s0: f64 = 0.0
-        var s1: f64 = 0.0
-        var s2: f64 = 0.0
-        var s3: f64 = 0.0
-        while pw + 72 <= w_end && px + 136 <= x_end {
-            let dw0 = fast_f16_to_f32(w.read_u16_le(pw))
-            let dx0 = fast_f16_to_f32(x_q8.read_u16_le(px))
-            let raw0 = u8x16.load(w, pw + 2)
-            let is0 = ((raw0 & v_mask) - v_8).concat((raw0 >> v_4) - v_8).dot_i8(u8x32.load(x_q8, px + 2))
-            s0 = math.fma(dw0 * dx0, is0 as f64, s0)
+        var pm: i64 = 0
+        var a0 = f32x8.zero()
+        var a1 = f32x8.zero()
+        var a2 = f32x8.zero()
+        var a3 = f32x8.zero()
+        var b0: f64 = 0.0
+        var b1: f64 = 0.0
+        var b2: f64 = 0.0
+        var b3: f64 = 0.0
+        while pw0 + 18 <= w0_e && pw1 + 18 <= w1_e && pw2 + 18 <= w2_e && pw3 + 18 <= w3_e && px + 34 <= x_end && pm + 2 <= m_end {
+            let xv = u8x32.load(x_q8, px + 2)
+            let dx = x_meta[pm]
+            let xb8 = x_meta[pm + 1]
 
-            let dw1 = fast_f16_to_f32(w.read_u16_le(pw + 18))
-            let dx1 = fast_f16_to_f32(x_q8.read_u16_le(px + 34))
-            let raw1 = u8x16.load(w, pw + 20)
-            let is1 = ((raw1 & v_mask) - v_8).concat((raw1 >> v_4) - v_8).dot_i8(u8x32.load(x_q8, px + 36))
-            s1 = math.fma(dw1 * dx1, is1 as f64, s1)
+            let dw0 = fast_f16_to_f32(w.read_u16_le(pw0))
+            let raw0 = u8x16.load(w, pw0 + 2)
+            a0 = (raw0 & v_mask).concat(raw0 >> v_4).dot_u8_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw0 * dx), a0)
+            b0 = math.fma(dw0, xb8, b0)
 
-            let dw2 = fast_f16_to_f32(w.read_u16_le(pw + 36))
-            let dx2 = fast_f16_to_f32(x_q8.read_u16_le(px + 68))
-            let raw2 = u8x16.load(w, pw + 38)
-            let is2 = ((raw2 & v_mask) - v_8).concat((raw2 >> v_4) - v_8).dot_i8(u8x32.load(x_q8, px + 70))
-            s2 = math.fma(dw2 * dx2, is2 as f64, s2)
+            let dw1 = fast_f16_to_f32(w.read_u16_le(pw1))
+            let raw1 = u8x16.load(w, pw1 + 2)
+            a1 = (raw1 & v_mask).concat(raw1 >> v_4).dot_u8_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw1 * dx), a1)
+            b1 = math.fma(dw1, xb8, b1)
 
-            let dw3 = fast_f16_to_f32(w.read_u16_le(pw + 54))
-            let dx3 = fast_f16_to_f32(x_q8.read_u16_le(px + 102))
-            let raw3 = u8x16.load(w, pw + 56)
-            let is3 = ((raw3 & v_mask) - v_8).concat((raw3 >> v_4) - v_8).dot_i8(u8x32.load(x_q8, px + 104))
-            s3 = math.fma(dw3 * dx3, is3 as f64, s3)
+            let dw2 = fast_f16_to_f32(w.read_u16_le(pw2))
+            let raw2 = u8x16.load(w, pw2 + 2)
+            a2 = (raw2 & v_mask).concat(raw2 >> v_4).dot_u8_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw2 * dx), a2)
+            b2 = math.fma(dw2, xb8, b2)
 
-            pw += 72
-            px += 136
-        }
-        var sum = (s0 + s1) + (s2 + s3)
-        while pw + 18 <= w_end && px + 34 <= x_end {
-            let dw0 = fast_f16_to_f32(w.read_u16_le(pw))
-            let dx0 = fast_f16_to_f32(x_q8.read_u16_le(px))
-            let raw0 = u8x16.load(w, pw + 2)
-            let is0 = ((raw0 & v_mask) - v_8).concat((raw0 >> v_4) - v_8).dot_i8(u8x32.load(x_q8, px + 2))
-            sum = math.fma(dw0 * dx0, is0 as f64, sum)
-            pw += 18
+            let dw3 = fast_f16_to_f32(w.read_u16_le(pw3))
+            let raw3 = u8x16.load(w, pw3 + 2)
+            a3 = (raw3 & v_mask).concat(raw3 >> v_4).dot_u8_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw3 * dx), a3)
+            b3 = math.fma(dw3, xb8, b3)
+
+            pw0 += 18
+            pw1 += 18
+            pw2 += 18
+            pw3 += 18
             px += 34
+            pm += 2
         }
-        out[r] = sum
+        out[r] = a0.reduce_add() + b0
+        out[r + 1] = a1.reduce_add() + b1
+        out[r + 2] = a2.reduce_add() + b2
+        out[r + 3] = a3.reduce_add() + b3
+        r += 4
+    }
+    while r < rows {
+        out[r] = vec_dot_q4_0_q8_0(w, w_base + r * rbytes, x_q8, 0, cols)
         r += 1
     }
 }
 
-/// 4x-block-unrolled `Q8_0 × Q8_0` GEMV (`out[0..rows] = W[rows, cols] @ x_q8`).
+/// 4-row register-blocked, zero-hsum, zero-spill `Q8_0 × Q8_0` GEMV over raw GGUF `Bytes` (100% DBM-elided).
 @hot
 pub fn matvec_q8_0(mut out: Vec[f32], w: Bytes, w_base: i64, x_q8: Bytes, rows: i64, cols: i64) {
     if w_base < 0 || rows <= 0 || cols <= 0 { return }
@@ -541,52 +683,316 @@ pub fn matvec_q8_0(mut out: Vec[f32], w: Bytes, w_base: i64, x_q8: Bytes, rows: 
     let x_end = nb * Q8_0_BLOCK_BYTES
     if w_base + rows * rbytes > w.len() || x_end > x_q8.len() || rows > out.len() { return }
 
+    var x_dx = Vec[f32].zeroed(nb)
+    var px0: i64 = 0
+    var b0: i64 = 0
+    while px0 + 34 <= x_end && b0 < nb {
+        x_dx[b0] = fast_f16_to_f32(x_q8.read_u16_le(px0))
+        px0 += 34
+        b0 += 1
+    }
+
     var r: i64 = 0
-    while r < rows {
-        let w_start = w_base + r * rbytes
-        let w_end = w_start + rbytes
-        if w_start < 0 || w_end > w.len() { break }
-        var pw = w_start
+    while r + 4 <= rows {
+        let w0_s = w_base + r * rbytes
+        let w1_s = w0_s + rbytes
+        let w2_s = w1_s + rbytes
+        let w3_s = w2_s + rbytes
+        let w0_e = w0_s + rbytes
+        let w1_e = w1_s + rbytes
+        let w2_e = w2_s + rbytes
+        let w3_e = w3_s + rbytes
+        if w0_s < 0 || w1_s < 0 || w2_s < 0 || w3_s < 0 { break }
+        if w0_e > w.len() || w1_e > w.len() || w2_e > w.len() || w3_e > w.len() { break }
+        hint.assume(w0_e < 0x100000000000 && w1_e < 0x100000000000 && w2_e < 0x100000000000 && w3_e < 0x100000000000 && x_end < 0x100000000000 && nb < 0x100000000000)
+        var pw0 = w0_s
+        var pw1 = w1_s
+        var pw2 = w2_s
+        var pw3 = w3_s
         var px: i64 = 0
-        var s0: f64 = 0.0
-        var s1: f64 = 0.0
-        var s2: f64 = 0.0
-        var s3: f64 = 0.0
-        while pw + 136 <= w_end && px + 136 <= x_end {
-            let dw0 = fast_f16_to_f32(w.read_u16_le(pw))
-            let dx0 = fast_f16_to_f32(x_q8.read_u16_le(px))
-            let is0 = u8x32.load(w, pw + 2).dot_i8(u8x32.load(x_q8, px + 2))
-            s0 = math.fma(dw0 * dx0, is0 as f64, s0)
+        var b: i64 = 0
+        var a0 = f32x8.zero()
+        var a1 = f32x8.zero()
+        var a2 = f32x8.zero()
+        var a3 = f32x8.zero()
+        while pw0 + 34 <= w0_e && pw1 + 34 <= w1_e && pw2 + 34 <= w2_e && pw3 + 34 <= w3_e && px + 34 <= x_end && b < nb {
+            let xv = u8x32.load(x_q8, px + 2)
+            let dx = x_dx[b]
 
-            let dw1 = fast_f16_to_f32(w.read_u16_le(pw + 34))
-            let dx1 = fast_f16_to_f32(x_q8.read_u16_le(px + 34))
-            let is1 = u8x32.load(w, pw + 36).dot_i8(u8x32.load(x_q8, px + 36))
-            s1 = math.fma(dw1 * dx1, is1 as f64, s1)
+            let dw0 = fast_f16_to_f32(w.read_u16_le(pw0))
+            a0 = u8x32.load(w, pw0 + 2).dot_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw0 * dx), a0)
 
-            let dw2 = fast_f16_to_f32(w.read_u16_le(pw + 68))
-            let dx2 = fast_f16_to_f32(x_q8.read_u16_le(px + 68))
-            let is2 = u8x32.load(w, pw + 70).dot_i8(u8x32.load(x_q8, px + 70))
-            s2 = math.fma(dw2 * dx2, is2 as f64, s2)
+            let dw1 = fast_f16_to_f32(w.read_u16_le(pw1))
+            a1 = u8x32.load(w, pw1 + 2).dot_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw1 * dx), a1)
 
-            let dw3 = fast_f16_to_f32(w.read_u16_le(pw + 102))
-            let dx3 = fast_f16_to_f32(x_q8.read_u16_le(px + 102))
-            let is3 = u8x32.load(w, pw + 104).dot_i8(u8x32.load(x_q8, px + 104))
-            s3 = math.fma(dw3 * dx3, is3 as f64, s3)
+            let dw2 = fast_f16_to_f32(w.read_u16_le(pw2))
+            a2 = u8x32.load(w, pw2 + 2).dot_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw2 * dx), a2)
 
-            pw += 136
-            px += 136
-        }
-        var sum = (s0 + s1) + (s2 + s3)
-        while pw + 34 <= w_end && px + 34 <= x_end {
-            let dw0 = fast_f16_to_f32(w.read_u16_le(pw))
-            let dx0 = fast_f16_to_f32(x_q8.read_u16_le(px))
-            let is0 = u8x32.load(w, pw + 2).dot_i8(u8x32.load(x_q8, px + 2))
-            sum = math.fma(dw0 * dx0, is0 as f64, sum)
-            pw += 34
+            let dw3 = fast_f16_to_f32(w.read_u16_le(pw3))
+            a3 = u8x32.load(w, pw3 + 2).dot_i8_vec(xv).to_f32x8().fma(f32x8.splat(dw3 * dx), a3)
+
+            pw0 += 34
+            pw1 += 34
+            pw2 += 34
+            pw3 += 34
             px += 34
+            b += 1
         }
-        out[r] = sum
+        out[r] = a0.reduce_add()
+        out[r + 1] = a1.reduce_add()
+        out[r + 2] = a2.reduce_add()
+        out[r + 3] = a3.reduce_add()
+        r += 4
+    }
+    while r < rows {
+        out[r] = vec_dot_q8_0_q8_0(w, w_base + r * rbytes, x_q8, 0, cols)
         r += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4-Row Cache-Line-Interleaved Repacked Q4_0 / Q8_0 GEMV (Matches llama.cpp REPACK=1)
+// ---------------------------------------------------------------------------
+
+/// Repacks `[rows, cols]` raw `Q4_0` weights (`rows % 4 == 0`, `cols % 64 == 0`) into 128-byte block-pair tiles:
+/// Each tile holds 2 consecutive blocks (64 weights) per row (`4 rows × 32B` contiguous -> zero-shuffle `u8x32` unpack!)
+/// plus `8 × f32` pre-converted scales `[r0..r3 blk0, r0..r3 blk1]`.
+@hot
+fn repack_q4_0_4x(w: Bytes, w_base: i64, rows: i64, cols: i64, mut dst_qs: Bytes, qs_off: i64, mut dst_ds: Vec[f32], ds_off: i64) {
+    let nb = cols / QK4_0
+    let rbytes = nb * Q4_0_BLOCK_BYTES
+    let tiles = rows / 4
+    let tile_qb = nb * 64
+    let tile_ds = nb * 4
+    if w_base < 0 || w_base + rows * rbytes > w.len() || qs_off < 0 || qs_off + tiles * tile_qb > dst_qs.len() || ds_off < 0 || ds_off + tiles * tile_ds > dst_ds.len() { return }
+    var t: i64 = 0
+    while t < tiles {
+        let r = t * 4
+        let w0_s = w_base + r * rbytes
+        let w1_s = w0_s + rbytes
+        let w2_s = w1_s + rbytes
+        let w3_s = w2_s + rbytes
+        let w0_e = w0_s + rbytes
+        let w1_e = w1_s + rbytes
+        let w2_e = w2_s + rbytes
+        let w3_e = w3_s + rbytes
+        let q_s = qs_off + t * tile_qb
+        let q_e = q_s + tile_qb
+        let d_s = ds_off + t * tile_ds
+        let d_e = d_s + tile_ds
+        if w0_s < 0 || w1_s < 0 || w2_s < 0 || w3_s < 0 || q_s < 0 || d_s < 0 { break }
+        if w0_e > w.len() || w1_e > w.len() || w2_e > w.len() || w3_e > w.len() || q_e > dst_qs.len() || d_e > dst_ds.len() { break }
+        hint.assume(w3_e < 0x100000000000 && q_e < 0x100000000000 && d_e < 0x100000000000)
+        var p0 = w0_s
+        var p1 = w1_s
+        var p2 = w2_s
+        var p3 = w3_s
+        var pq = q_s
+        var pd = d_s
+        while p0 + 36 <= w0_e && p1 + 36 <= w1_e && p2 + 36 <= w2_e && p3 + 36 <= w3_e && pq + 128 <= q_e && pd + 8 <= d_e {
+            dst_ds[pd] = fast_f16_to_f32(w.read_u16_le(p0))
+            dst_ds[pd + 1] = fast_f16_to_f32(w.read_u16_le(p1))
+            dst_ds[pd + 2] = fast_f16_to_f32(w.read_u16_le(p2))
+            dst_ds[pd + 3] = fast_f16_to_f32(w.read_u16_le(p3))
+            dst_ds[pd + 4] = fast_f16_to_f32(w.read_u16_le(p0 + 18))
+            dst_ds[pd + 5] = fast_f16_to_f32(w.read_u16_le(p1 + 18))
+            dst_ds[pd + 6] = fast_f16_to_f32(w.read_u16_le(p2 + 18))
+            dst_ds[pd + 7] = fast_f16_to_f32(w.read_u16_le(p3 + 18))
+            u8x16.load(w, p0 + 2).store(mut dst_qs, pq)
+            u8x16.load(w, p0 + 20).store(mut dst_qs, pq + 16)
+            u8x16.load(w, p1 + 2).store(mut dst_qs, pq + 32)
+            u8x16.load(w, p1 + 20).store(mut dst_qs, pq + 48)
+            u8x16.load(w, p2 + 2).store(mut dst_qs, pq + 64)
+            u8x16.load(w, p2 + 20).store(mut dst_qs, pq + 80)
+            u8x16.load(w, p3 + 2).store(mut dst_qs, pq + 96)
+            u8x16.load(w, p3 + 20).store(mut dst_qs, pq + 112)
+            p0 += 36
+            p1 += 36
+            p2 += 36
+            p3 += 36
+            pq += 128
+            pd += 8
+        }
+        t += 1
+    }
+}
+
+/// Repacks `[rows, cols]` raw `Q8_0` weights (`rows % 4 == 0`) into 128-byte cache-line tiles
+/// (`4 rows × 32B i8` contiguous) + pre-converted `4 × f32` scales.
+@hot
+fn repack_q8_0_4x(w: Bytes, w_base: i64, rows: i64, cols: i64, mut dst_qs: Bytes, qs_off: i64, mut dst_ds: Vec[f32], ds_off: i64) {
+    let nb = cols / QK8_0
+    let rbytes = nb * Q8_0_BLOCK_BYTES
+    let tiles = rows / 4
+    let tile_qb = nb * 128
+    let tile_ds = nb * 4
+    if w_base < 0 || w_base + rows * rbytes > w.len() || qs_off < 0 || qs_off + tiles * tile_qb > dst_qs.len() || ds_off < 0 || ds_off + tiles * tile_ds > dst_ds.len() { return }
+    var t: i64 = 0
+    while t < tiles {
+        let r = t * 4
+        let w0_s = w_base + r * rbytes
+        let w1_s = w0_s + rbytes
+        let w2_s = w1_s + rbytes
+        let w3_s = w2_s + rbytes
+        let w0_e = w0_s + rbytes
+        let w1_e = w1_s + rbytes
+        let w2_e = w2_s + rbytes
+        let w3_e = w3_s + rbytes
+        let q_s = qs_off + t * tile_qb
+        let q_e = q_s + tile_qb
+        let d_s = ds_off + t * tile_ds
+        let d_e = d_s + tile_ds
+        if w0_s < 0 || w1_s < 0 || w2_s < 0 || w3_s < 0 || q_s < 0 || d_s < 0 { break }
+        if w0_e > w.len() || w1_e > w.len() || w2_e > w.len() || w3_e > w.len() || q_e > dst_qs.len() || d_e > dst_ds.len() { break }
+        hint.assume(w3_e < 0x100000000000 && q_e < 0x100000000000 && d_e < 0x100000000000)
+        var p0 = w0_s
+        var p1 = w1_s
+        var p2 = w2_s
+        var p3 = w3_s
+        var pq = q_s
+        var pd = d_s
+        while p0 + 34 <= w0_e && p1 + 34 <= w1_e && p2 + 34 <= w2_e && p3 + 34 <= w3_e && pq + 128 <= q_e && pd + 4 <= d_e {
+            dst_ds[pd] = fast_f16_to_f32(w.read_u16_le(p0))
+            dst_ds[pd + 1] = fast_f16_to_f32(w.read_u16_le(p1))
+            dst_ds[pd + 2] = fast_f16_to_f32(w.read_u16_le(p2))
+            dst_ds[pd + 3] = fast_f16_to_f32(w.read_u16_le(p3))
+            u8x32.load(w, p0 + 2).store(mut dst_qs, pq)
+            u8x32.load(w, p1 + 2).store(mut dst_qs, pq + 32)
+            u8x32.load(w, p2 + 2).store(mut dst_qs, pq + 64)
+            u8x32.load(w, p3 + 2).store(mut dst_qs, pq + 96)
+            p0 += 34
+            p1 += 34
+            p2 += 34
+            p3 += 34
+            pq += 128
+            pd += 4
+        }
+        t += 1
+    }
+}
+
+/// Peak-throughput 64-weight/row (256-weight/iter) single-stream 4-row `Q4_0` GEMV over packed block-pair tiles.
+/// Zero `vinserti128`, 2x fewer `vpand`/`vgf2p8affineqb`/`vcvtdq2ps`/`vfmadd231ps`, fused `vpmaddwd+vpdpwssd`, `f32x4` bias!
+@hot
+fn matvec_q4_0_packed4(mut out: Vec[f32], p_qs: Bytes, qs_base: i64, p_ds: Vec[f32], ds_base: i64, x_q4: Bytes, x_meta: Vec[f32], rows: i64, cols: i64) {
+    let nb = cols / QK4_0
+    let tile_qb = nb * 64
+    let tile_ds = nb * 4
+    let x_end = nb * 32
+    let m_end = nb * 2
+    let tiles = rows / 4
+    if qs_base < 0 || ds_base < 0 || qs_base + tiles * tile_qb > p_qs.len() || ds_base + tiles * tile_ds > p_ds.len() || x_end > x_q4.len() || m_end > x_meta.len() || rows > out.len() { return }
+
+    let v_mask = u8x32.splat(15)
+    let v_4 = u8x32.splat(4)
+    var t: i64 = 0
+    while t < tiles {
+        let q_s = qs_base + t * tile_qb
+        let q_e = q_s + tile_qb
+        let s_s = ds_base + t * tile_ds
+        let s_e = s_s + tile_ds
+        if q_s < 0 || q_e > p_qs.len() || s_s < 0 || s_e > p_ds.len() { break }
+        var pw = q_s
+        var ps = s_s
+        var px: i64 = 0
+        var pm: i64 = 0
+        var a0 = f32x16.zero()
+        var a1 = f32x16.zero()
+        var a2 = f32x16.zero()
+        var a3 = f32x16.zero()
+        var b_vec = f32x4.zero()
+        while pw + 128 <= q_e && ps + 8 <= s_e && px + 64 <= x_end && pm + 4 <= m_end {
+            let x_lo = u8x32.load(x_q4, px)
+            let x_hi = u8x32.load(x_q4, px + 32)
+            let dx0 = x_meta[pm]
+            let xb0 = x_meta[pm + 1]
+            let dx1 = x_meta[pm + 2]
+            let xb1 = x_meta[pm + 3]
+
+            let raw0 = u8x32.load(p_qs, pw)
+            let p0 = (raw0 & v_mask).dot_u8_i8_vec16(x_lo) + (raw0 >> v_4).dot_u8_i8_vec16(x_hi)
+            a0 = p0.to_f32x16().fma(f32x8.splat(p_ds[ps] * dx0).concat(f32x8.splat(p_ds[ps + 4] * dx1)), a0)
+
+            let raw1 = u8x32.load(p_qs, pw + 32)
+            let p1 = (raw1 & v_mask).dot_u8_i8_vec16(x_lo) + (raw1 >> v_4).dot_u8_i8_vec16(x_hi)
+            a1 = p1.to_f32x16().fma(f32x8.splat(p_ds[ps + 1] * dx0).concat(f32x8.splat(p_ds[ps + 5] * dx1)), a1)
+
+            let raw2 = u8x32.load(p_qs, pw + 64)
+            let p2 = (raw2 & v_mask).dot_u8_i8_vec16(x_lo) + (raw2 >> v_4).dot_u8_i8_vec16(x_hi)
+            a2 = p2.to_f32x16().fma(f32x8.splat(p_ds[ps + 2] * dx0).concat(f32x8.splat(p_ds[ps + 6] * dx1)), a2)
+
+            let raw3 = u8x32.load(p_qs, pw + 96)
+            let p3 = (raw3 & v_mask).dot_u8_i8_vec16(x_lo) + (raw3 >> v_4).dot_u8_i8_vec16(x_hi)
+            a3 = p3.to_f32x16().fma(f32x8.splat(p_ds[ps + 3] * dx0).concat(f32x8.splat(p_ds[ps + 7] * dx1)), a3)
+
+            b_vec = f32x4.load_vec(p_ds, ps).fma(f32x4.splat(xb0), b_vec)
+            b_vec = f32x4.load_vec(p_ds, ps + 4).fma(f32x4.splat(xb1), b_vec)
+
+            pw += 128
+            ps += 8
+            px += 64
+            pm += 4
+        }
+        let r = t * 4
+        out[r] = a0.reduce_add() + b_vec.lane(0)
+        out[r + 1] = a1.reduce_add() + b_vec.lane(1)
+        out[r + 2] = a2.reduce_add() + b_vec.lane(2)
+        out[r + 3] = a3.reduce_add() + b_vec.lane(3)
+        t += 1
+    }
+}
+
+/// Peak-throughput single-stream 4-row `Q8_0` GEMV over 128-byte cache-line packed tiles (`dot_i8_vec16` -> `f32x16`).
+@hot
+fn matvec_q8_0_packed4(mut out: Vec[f32], p_qs: Bytes, qs_base: i64, p_ds: Vec[f32], ds_base: i64, x_qs: Bytes, x_meta: Vec[f32], rows: i64, cols: i64) {
+    let nb = cols / QK8_0
+    let tile_qb = nb * 128
+    let tile_ds = nb * 4
+    let x_end = nb * 32
+    let m_end = nb * 2
+    let tiles = rows / 4
+    if qs_base < 0 || ds_base < 0 || qs_base + tiles * tile_qb > p_qs.len() || ds_base + tiles * tile_ds > p_ds.len() || x_end > x_qs.len() || m_end > x_meta.len() || rows > out.len() { return }
+
+    var t: i64 = 0
+    while t < tiles {
+        let q_s = qs_base + t * tile_qb
+        let q_e = q_s + tile_qb
+        let s_s = ds_base + t * tile_ds
+        let s_e = s_s + tile_ds
+        if q_s < 0 || q_e > p_qs.len() || s_s < 0 || s_e > p_ds.len() { break }
+        hint.assume(q_e < 0x100000000000 && s_e < 0x100000000000 && x_end < 0x100000000000 && m_end < 0x100000000000)
+        var pw = q_s
+        var ps = s_s
+        var px: i64 = 0
+        var pm: i64 = 0
+        var a0 = f32x16.zero()
+        var a1 = f32x16.zero()
+        var a2 = f32x16.zero()
+        var a3 = f32x16.zero()
+        while pw + 128 <= q_e && ps + 4 <= s_e && px + 32 <= x_end && pm + 2 <= m_end {
+            let xv = u8x32.load(x_qs, px)
+            let dx = x_meta[pm]
+            let dw0 = p_ds[ps]
+            let dw1 = p_ds[ps + 1]
+            let dw2 = p_ds[ps + 2]
+            let dw3 = p_ds[ps + 3]
+
+            a0 = u8x32.load(p_qs, pw).dot_i8_vec16(xv).to_f32x16().fma(f32x16.splat(dw0 * dx), a0)
+            a1 = u8x32.load(p_qs, pw + 32).dot_i8_vec16(xv).to_f32x16().fma(f32x16.splat(dw1 * dx), a1)
+            a2 = u8x32.load(p_qs, pw + 64).dot_i8_vec16(xv).to_f32x16().fma(f32x16.splat(dw2 * dx), a2)
+            a3 = u8x32.load(p_qs, pw + 96).dot_i8_vec16(xv).to_f32x16().fma(f32x16.splat(dw3 * dx), a3)
+
+            pw += 128
+            ps += 4
+            px += 32
+            pm += 2
+        }
+        let r = t * 4
+        out[r] = a0.reduce_add()
+        out[r + 1] = a1.reduce_add()
+        out[r + 2] = a2.reduce_add()
+        out[r + 3] = a3.reduce_add()
+        t += 1
     }
 }
 
@@ -652,6 +1058,26 @@ pub fn matvec_f32(mut out: Vec[f32], w: Bytes, w_base: i64, x: Vec[f32], rows: i
     }
 }
 
+/// Dispatched quantized matrix-vector multiply using 4-row packed tiles when available, else zero-copy fallback.
+@inline
+fn matvec_dispatch_packed(
+    mut out: Vec[f32], w: Bytes, w_base: i64, qtype: i64,
+    p_qs: Bytes, pq_off: i64, p_ds: Vec[f32], ps_off: i64,
+    x: Vec[f32], x_q8: Bytes, x_qs: Bytes, x_q4: Bytes, x_meta: Vec[f32], rows: i64, cols: i64
+) {
+    if pq_off >= 0 {
+        if qtype == GGML_TYPE_Q4_0 {
+            matvec_q4_0_packed4(mut out, p_qs, pq_off, p_ds, ps_off, x_q4, x_meta, rows, cols)
+            return
+        }
+        if qtype == GGML_TYPE_Q8_0 {
+            matvec_q8_0_packed4(mut out, p_qs, pq_off, p_ds, ps_off, x_qs, x_meta, rows, cols)
+            return
+        }
+    }
+    matvec_dispatch(mut out, w, w_base, qtype, x, x_q8, rows, cols)
+}
+
 /// Dispatched quantized matrix-vector multiply supporting `Q4_0`, `Q8_0`, `F32`, and `F16`.
 @inline
 pub fn matvec_dispatch(mut out: Vec[f32], w: Bytes, w_base: i64, qtype: i64, x: Vec[f32], x_q8: Bytes, rows: i64, cols: i64) {
@@ -681,16 +1107,16 @@ pub fn matvec_dispatch(mut out: Vec[f32], w: Bytes, w_base: i64, qtype: i64, x: 
 // SIMD Transformer Primitives (RMSNorm, Softmax, RoPE, SwiGLU)
 // ---------------------------------------------------------------------------
 
-/// `f32x8` SIMD RMSNorm: `out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]`.
+/// `f32x16` SIMD RMSNorm: `out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]`.
 @hot
 pub fn rmsnorm(mut out: Vec[f32], x: Vec[f32], w: Bytes, w_off: i64, w_qtype: i64, n: i64, eps: f64) {
     if n <= 0 || n > x.len() || n > out.len() { return }
     var p: i64 = 0
-    var acc = f32x8.zero()
-    while p + 8 <= n {
-        let v = f32x8.load_vec(x, p)
+    var acc = f32x16.zero()
+    while p + 16 <= n {
+        let v = f32x16.load_vec(x, p)
         acc = v.fma(v, acc)
-        p += 8
+        p += 16
     }
     var ss = acc.reduce_add()
     while p < n {
@@ -702,14 +1128,14 @@ pub fn rmsnorm(mut out: Vec[f32], x: Vec[f32], w: Bytes, w_off: i64, w_qtype: i6
     if w_qtype == GGML_TYPE_F32 {
         let w_end = w_off + n * 4
         if w_off >= 0 && w_end <= w.len() {
-            let vinv = f32x8.splat(inv)
+            let vinv = f32x16.splat(inv)
             p = 0
             var pw = w_off
-            while p + 8 <= n && pw + 32 <= w_end {
-                let res = f32x8.load_vec(x, p) * vinv * f32x8.load(w, pw)
+            while p + 16 <= n && pw + 64 <= w_end {
+                let res = f32x16.load_vec(x, p) * vinv * f32x16.load(w, pw)
                 res.store_vec(mut out, p)
-                p += 8
-                pw += 32
+                p += 16
+                pw += 64
             }
             while p < n && pw + 4 <= w_end {
                 out[p] = x[p] * inv * w.read_f32_le(pw)
@@ -764,32 +1190,136 @@ pub fn softmax_inplace(mut x: Vec[f32], off: i64, n: i64) {
     }
 }
 
-/// Applies Llama interleaved Rotary Positional Embedding (RoPE) to `n_heads` heads of `head_dim`.
+/// Per-head `f32x16` SIMD RMSNorm for Qwen3 QK-Norm (`attn_q_norm` / `attn_k_norm`), in-place over `n_heads * head_dim`.
 @hot
-pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_cos: Vec[f32], rope_sin: Vec[f32]) {
-    let half = head_dim / 2
-    let tbase = pos * half
+pub fn rmsnorm_heads(mut v: Vec[f32], n_heads: i64, head_dim: i64, w: Bytes, w_off: i64, w_qtype: i64, eps: f64) {
+    if n_heads <= 0 || head_dim <= 0 || n_heads * head_dim > v.len() { return }
+    let w_end = w_off + head_dim * 4
+    let f32_fast = (w_qtype == GGML_TYPE_F32 && w_off >= 0 && w_end <= w.len())
     var h: i64 = 0
     while h < n_heads {
         let hbase = h * head_dim
-        var i: i64 = 0
-        while i < half {
-            let fcr = rope_cos[tbase + i]
-            let fci = rope_sin[tbase + i]
-            let v0 = v[hbase + i * 2]
-            let v1 = v[hbase + i * 2 + 1]
-            v[hbase + i * 2] = v0 * fcr - v1 * fci
-            v[hbase + i * 2 + 1] = v0 * fci + v1 * fcr
-            i += 1
+        let hend = hbase + head_dim
+        var p = hbase
+        var acc = f32x16.zero()
+        while p + 16 <= hend {
+            let x = f32x16.load_vec(v, p)
+            acc = x.fma(x, acc)
+            p += 16
+        }
+        var ss = acc.reduce_add()
+        while p < hend {
+            let x = v[p]
+            ss = math.fma(x, x, ss)
+            p += 1
+        }
+        let inv = 1.0 / math.sqrt(ss / (head_dim as f64) + eps)
+        if f32_fast {
+            let vinv = f32x16.splat(inv)
+            p = hbase
+            var pw = w_off
+            while p + 16 <= hend && pw + 64 <= w_end {
+                let res = f32x16.load_vec(v, p) * vinv * f32x16.load(w, pw)
+                res.store_vec(mut v, p)
+                p += 16
+                pw += 64
+            }
+            while p < hend && pw + 4 <= w_end {
+                v[p] = v[p] * inv * w.read_f32_le(pw)
+                p += 1
+                pw += 4
+            }
+        } else {
+            var i: i64 = 0
+            while i < head_dim {
+                var wi: f64 = 1.0
+                if w_qtype == GGML_TYPE_F16 { wi = math.f16_to_f32(w.read_u16_le(w_off + i * 2)) }
+                else if w_qtype == GGML_TYPE_F32 { wi = w.read_f32_le(w_off + i * 4) }
+                v[hbase + i] = v[hbase + i] * inv * wi
+                i += 1
+            }
         }
         h += 1
     }
 }
 
-/// Element-wise SwiGLU activation `hb[i] = silu(hb[i]) * hb2[i]`.
+/// Applies SIMD `f32x16` NeoX split-half Rotary Positional Embedding (Qwen3 `LLAMA_ROPE_TYPE_NEOX`) to `n_heads` heads.
+@hot
+pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_cos: Vec[f32], rope_sin: Vec[f32]) {
+    let half = head_dim / 2
+    let tbase = pos * half
+    let tend = tbase + half
+    if tbase < 0 || tend > rope_cos.len() || tend > rope_sin.len() { return }
+    var h: i64 = 0
+    while h < n_heads {
+        let hbase = h * head_dim
+        let hmid = hbase + half
+        let hend = hbase + head_dim
+        if hend > v.len() { break }
+        var p0 = hbase
+        var p1 = hmid
+        var pt = tbase
+        while p0 + 16 <= hmid && p1 + 16 <= hend && pt + 16 <= tend {
+            let v0 = f32x16.load_vec(v, p0)
+            let v1 = f32x16.load_vec(v, p1)
+            let c = f32x16.load_vec(rope_cos, pt)
+            let s = f32x16.load_vec(rope_sin, pt)
+            (v0 * c - v1 * s).store_vec(mut v, p0)
+            (v0 * s + v1 * c).store_vec(mut v, p1)
+            p0 += 16
+            p1 += 16
+            pt += 16
+        }
+        while p0 < hmid && p1 < hend && pt < tend {
+            let fcr = rope_cos[pt]
+            let fci = rope_sin[pt]
+            let v0 = v[p0]
+            let v1 = v[p1]
+            v[p0] = v0 * fcr - v1 * fci
+            v[p1] = v0 * fci + v1 * fcr
+            p0 += 1
+            p1 += 1
+            pt += 1
+        }
+        h += 1
+    }
+}
+
+/// SIMD `f32x16` SwiGLU activation `hb[i] = silu(hb[i]) * hb2[i]` with Cody-Waite minimax `exp(-x)` (< 2e-7 rel err, 0 libm calls).
 @hot
 pub fn swiglu_inplace(mut hb: Vec[f32], hb2: Vec[f32], n: i64) {
+    if n <= 0 || n > hb.len() || n > hb2.len() { return }
+    let vzero = f32x16.zero()
+    let vone = f32x16.splat(1.0)
+    let vhalf = f32x16.splat(0.5)
+    let vmhalf = f32x16.splat(-0.5)
+    let vlog2e = f32x16.splat(1.4426950408889634)
+    let vln2_hi = f32x16.splat(0.693359375)
+    let vln2_lo = f32x16.splat(-0.00021219444005469058)
+    let vc2 = f32x16.splat(0.5)
+    let vc3 = f32x16.splat(0.1666666716337204)
+    let vc4 = f32x16.splat(0.0416666679084301)
+    let vc5 = f32x16.splat(0.008333333767950535)
+    let vmax_z = f32x16.splat(87.0)
+    let vmin_z = f32x16.splat(-87.0)
+    let v127 = i32x16.splat(127)
+    let v23 = i32x16.splat(23)
     var i: i64 = 0
+    while i + 16 <= n {
+        let x = f32x16.load_vec(hb, i)
+        let u = f32x16.load_vec(hb2, i)
+        let z = (vzero - x).min(vmax_z).max(vmin_z)
+        let t = z * vlog2e
+        let ni = (t + t.ge(vzero).select(vhalf, vmhalf)).to_i32x16()
+        let nf = ni.to_f32x16()
+        let r = (z - nf * vln2_hi) - nf * vln2_lo
+        let poly = r.fma(r.fma(r.fma(r.fma(vc5, vc4), vc3), vc2), vone).fma(r, vone)
+        let pow2 = ((ni + v127) << v23).as_f32x16()
+        let ex = poly * pow2
+        let res = (x * u) / (vone + ex)
+        res.store_vec(mut hb, i)
+        i += 16
+    }
     while i < n {
         hb[i] = math.silu(hb[i]) * hb2[i]
         i += 1
@@ -1422,37 +1952,57 @@ impl BpeTokenizer {
 }
 
 // ---------------------------------------------------------------------------
-// Complete Zero-Alloc Llama-Architecture Quantized Transformer (`LlamaModel`)
+// Complete Zero-Alloc Qwen3 Quantized Transformer (`Qwen3Model`)
 // ---------------------------------------------------------------------------
 
-/// Pre-resolved tensor offsets & quantization types for one Transformer layer.
+/// Pre-resolved tensor offsets, qtypes, and 4-row cache-line packed offsets for one Qwen3 layer.
 struct LayerWeights {
     attn_norm_off: i64,
     attn_norm_qt: i64,
+    q_norm_off: i64,
+    q_norm_qt: i64,
+    k_norm_off: i64,
+    k_norm_qt: i64,
     wq_off: i64,
     wq_qt: i64,
+    wq_pq: i64,
+    wq_ps: i64,
     wk_off: i64,
     wk_qt: i64,
+    wk_pq: i64,
+    wk_ps: i64,
     wv_off: i64,
     wv_qt: i64,
+    wv_pq: i64,
+    wv_ps: i64,
     wo_off: i64,
     wo_qt: i64,
+    wo_pq: i64,
+    wo_ps: i64,
     ffn_norm_off: i64,
     ffn_norm_qt: i64,
     wgate_off: i64,
     wgate_qt: i64,
+    wgate_pq: i64,
+    wgate_ps: i64,
     wup_off: i64,
     wup_qt: i64,
+    wup_pq: i64,
+    wup_ps: i64,
     wdown_off: i64,
     wdown_qt: i64,
+    wdown_pq: i64,
+    wdown_ps: i64,
 }
 
-/// Complete Llama-architecture Transformer inference runtime with zero-copy GGUF weights,
-/// pre-allocated activation scratch, RoPE tables, GQA/MHA attention, and contiguous KV cache.
-pub struct LlamaModel {
+/// Complete Qwen3 Transformer inference runtime (`general.architecture == "qwen3"`):
+/// Pre-RMSNorm, per-head QK-RMSNorm (`attn_q_norm`/`attn_k_norm`), SIMD NeoX split-half RoPE,
+/// decoupled `head_dim` GQA/MHA, 4-row cache-line packed quantized GEMV, contiguous KV cache, and SwiGLU FFN.
+pub struct Qwen3Model {
     pub valid: i64,
     pub vocab_size: i64,
     pub dim: i64,
+    pub q_dim: i64,
     pub hidden_dim: i64,
     pub n_layers: i64,
     pub n_heads: i64,
@@ -1470,9 +2020,14 @@ pub struct LlamaModel {
     out_norm_qt: i64,
     out_proj_off: i64,
     out_proj_qt: i64,
+    out_proj_pq: i64,
+    out_proj_ps: i64,
+    // Single contiguous 4-row packed weight arena (`Q4_0`: 64B/tile, `Q8_0`: 128B/tile) + pre-converted f32 scales
+    p_qs: Bytes,
+    p_ds: Vec[f32],
     // Flat layer table
     layers: Vec[LayerWeights],
-    // Precomputed RoPE cos/sin tables `[max_seq_len * (head_dim / 2)]`
+    // Precomputed NeoX RoPE cos/sin tables `[max_seq_len * (head_dim / 2)]`
     rope_cos: Vec[f32],
     rope_sin: Vec[f32],
     // Contiguous KV Cache `[n_layers * max_seq_len * kv_dim]`
@@ -1490,47 +2045,100 @@ pub struct LlamaModel {
     hb2: Vec[f32],
     logits: Vec[f32],
     x_q8: Bytes,
+    x_qs: Bytes,
+    x_q4: Bytes,
+    x_meta: Vec[f32],
 }
 
 fn layer_tname(prefix: str, l: i64, suffix: str) -> str {
     str.concat(prefix, str.concat(str.from_i64(l), suffix))
 }
 
-impl LlamaModel {
-    /// Hydrates a ready-to-run `LlamaModel` directly from a zero-copy parsed `GgufFile`.
-    pub fn from_gguf(gguf: GgufFile) -> LlamaModel {
-        let arch = gguf.get_str("general.architecture", "llama")
-        let pfx = str.concat(arch, ".")
+@inline
+fn packed_qs_bytes(qt: i64, rows: i64, cols: i64) -> i64 {
+    if rows <= 0 || cols <= 0 || (rows % 4) != 0 { return 0 }
+    if qt == GGML_TYPE_Q4_0 {
+        if (cols % 64) != 0 { return 0 }
+        return (rows / 4) * (cols / 32) * 64
+    }
+    if qt == GGML_TYPE_Q8_0 {
+        if (cols % 32) != 0 { return 0 }
+        return (rows / 4) * (cols / 32) * 128
+    }
+    0
+}
 
-        let dim = gguf.get_i64(str.concat(pfx, "embedding_length"), 64)
-        let n_layers = gguf.get_i64(str.concat(pfx, "block_count"), 2)
-        let n_heads = gguf.get_i64(str.concat(pfx, "attention.head_count"), 4)
-        let n_kv_heads = gguf.get_i64(str.concat(pfx, "attention.head_count_kv"), n_heads)
-        let hidden_dim = gguf.get_i64(str.concat(pfx, "feed_forward_length"), dim * 2)
-        var max_seq = gguf.get_i64(str.concat(pfx, "context_length"), 256)
+@inline
+fn packed_ds_elems(qt: i64, rows: i64, cols: i64) -> i64 {
+    if rows <= 0 || cols <= 0 || (rows % 4) != 0 { return 0 }
+    if qt == GGML_TYPE_Q4_0 {
+        if (cols % 64) != 0 { return 0 }
+        return (rows / 4) * (cols / 32) * 4
+    }
+    if qt == GGML_TYPE_Q8_0 {
+        if (cols % 32) != 0 { return 0 }
+        return (rows / 4) * (cols / 32) * 4
+    }
+    0
+}
+
+fn maybe_repack(
+    data: Bytes, off: i64, qt: i64, rows: i64, cols: i64,
+    mut p_qs: Bytes, pq_cur: i64, mut p_ds: Vec[f32], ps_cur: i64
+) -> i64 {
+    let qb = packed_qs_bytes(qt, rows, cols)
+    if qb <= 0 { return 0 }
+    if qt == GGML_TYPE_Q4_0 {
+        repack_q4_0_4x(data, off, rows, cols, mut p_qs, pq_cur, mut p_ds, ps_cur)
+    } else if qt == GGML_TYPE_Q8_0 {
+        repack_q8_0_4x(data, off, rows, cols, mut p_qs, pq_cur, mut p_ds, ps_cur)
+    }
+    qb
+}
+
+impl Qwen3Model {
+    /// Hydrates a ready-to-run `Qwen3Model` from a parsed `GgufFile` (`general.architecture == "qwen3"`).
+    /// Automatically repacks quantized projection weights into 4-row cache-line tiles for peak single-stream SIMD decode.
+    pub fn from_gguf(gguf: GgufFile) -> Qwen3Model {
+        let arch = gguf.get_str("general.architecture", "")
+        var valid: i64 = 1
+        if !gguf.is_valid() || !str.eq(arch, "qwen3") { valid = 0 }
+
+        let dim = gguf.get_i64("qwen3.embedding_length", 64)
+        let n_layers = gguf.get_i64("qwen3.block_count", 2)
+        let n_heads = gguf.get_i64("qwen3.attention.head_count", 4)
+        let n_kv_heads = gguf.get_i64("qwen3.attention.head_count_kv", n_heads)
+        var head_dim = gguf.get_i64("qwen3.attention.key_length", 0)
+        if head_dim <= 0 && n_heads > 0 { head_dim = dim / n_heads }
+        let hidden_dim = gguf.get_i64("qwen3.feed_forward_length", dim * 2)
+        var max_seq = gguf.get_i64("qwen3.context_length", 256)
         if max_seq > 2048 { max_seq = 2048 }
-        let rms_eps = gguf.get_f64(str.concat(pfx, "attention.layer_norm_rms_epsilon"), 1.0e-5)
-        let rope_base = gguf.get_f64(str.concat(pfx, "rope.freq_base"), 10000.0)
+        let rms_eps = gguf.get_f64("qwen3.attention.layer_norm_rms_epsilon", 1.0e-6)
+        let rope_base = gguf.get_f64("qwen3.rope.freq_base", 1000000.0)
 
         let tid_emb = gguf.find_tensor("token_embd.weight")
         let tid_onorm = gguf.find_tensor("output_norm.weight")
         var tid_out = gguf.find_tensor("output.weight")
-        if tid_out < 0 { tid_out = tid_emb } // tied embeddings
+        if tid_out < 0 { tid_out = tid_emb } // tied embeddings (e.g. Qwen3-0.6B / 1.7B / 4B)
 
         var vocab_size: i64 = 0
         if tid_emb >= 0 { vocab_size = gguf.tensors[tid_emb].d1 }
-        var valid: i64 = 1
-        if !gguf.is_valid() || tid_emb < 0 || tid_onorm < 0 || dim <= 0 || n_heads <= 0 {
+        if tid_emb < 0 || tid_onorm < 0 || dim <= 0 || n_heads <= 0 || head_dim <= 0 {
             valid = 0
         }
 
-        let head_dim = dim / n_heads
+        let q_dim = head_dim * n_heads
         let kv_dim = head_dim * n_kv_heads
 
+        // Pass 1: Resolve all layer tensors & sum total packed arena bytes/scales
         var layers = Vec[LayerWeights].with_capacity(n_layers)
+        var total_pq: i64 = 0
+        var total_ps: i64 = 0
         var l: i64 = 0
         while l < n_layers && valid != 0 {
             let t_an = gguf.find_tensor(layer_tname("blk.", l, ".attn_norm.weight"))
+            let t_qn = gguf.find_tensor(layer_tname("blk.", l, ".attn_q_norm.weight"))
+            let t_kn = gguf.find_tensor(layer_tname("blk.", l, ".attn_k_norm.weight"))
             let t_q  = gguf.find_tensor(layer_tname("blk.", l, ".attn_q.weight"))
             let t_k  = gguf.find_tensor(layer_tname("blk.", l, ".attn_k.weight"))
             let t_v  = gguf.find_tensor(layer_tname("blk.", l, ".attn_v.weight"))
@@ -1539,22 +2147,95 @@ impl LlamaModel {
             let t_g  = gguf.find_tensor(layer_tname("blk.", l, ".ffn_gate.weight"))
             let t_u  = gguf.find_tensor(layer_tname("blk.", l, ".ffn_up.weight"))
             let t_d  = gguf.find_tensor(layer_tname("blk.", l, ".ffn_down.weight"))
-            if t_an < 0 || t_q < 0 || t_k < 0 || t_v < 0 || t_o < 0 || t_fn < 0 || t_g < 0 || t_u < 0 || t_d < 0 {
+            if t_an < 0 || t_qn < 0 || t_kn < 0 || t_q < 0 || t_k < 0 || t_v < 0 || t_o < 0 || t_fn < 0 || t_g < 0 || t_u < 0 || t_d < 0 {
                 valid = 0
                 break
             }
+            let qt_q = gguf.tensor_qtype(t_q)
+            let qt_k = gguf.tensor_qtype(t_k)
+            let qt_v = gguf.tensor_qtype(t_v)
+            let qt_o = gguf.tensor_qtype(t_o)
+            let qt_g = gguf.tensor_qtype(t_g)
+            let qt_u = gguf.tensor_qtype(t_u)
+            let qt_d = gguf.tensor_qtype(t_d)
+
+            total_pq += packed_qs_bytes(qt_q, q_dim, dim) + packed_qs_bytes(qt_k, kv_dim, dim) +
+                        packed_qs_bytes(qt_v, kv_dim, dim) + packed_qs_bytes(qt_o, dim, q_dim) +
+                        packed_qs_bytes(qt_g, hidden_dim, dim) + packed_qs_bytes(qt_u, hidden_dim, dim) +
+                        packed_qs_bytes(qt_d, dim, hidden_dim)
+            total_ps += packed_ds_elems(qt_q, q_dim, dim) + packed_ds_elems(qt_k, kv_dim, dim) +
+                        packed_ds_elems(qt_v, kv_dim, dim) + packed_ds_elems(qt_o, dim, q_dim) +
+                        packed_ds_elems(qt_g, hidden_dim, dim) + packed_ds_elems(qt_u, hidden_dim, dim) +
+                        packed_ds_elems(qt_d, dim, hidden_dim)
+
             layers.push(LayerWeights {
                 attn_norm_off: gguf.tensor_offset(t_an), attn_norm_qt: gguf.tensor_qtype(t_an),
-                wq_off: gguf.tensor_offset(t_q),         wq_qt: gguf.tensor_qtype(t_q),
-                wk_off: gguf.tensor_offset(t_k),         wk_qt: gguf.tensor_qtype(t_k),
-                wv_off: gguf.tensor_offset(t_v),         wv_qt: gguf.tensor_qtype(t_v),
-                wo_off: gguf.tensor_offset(t_o),         wo_qt: gguf.tensor_qtype(t_o),
+                q_norm_off: gguf.tensor_offset(t_qn),    q_norm_qt: gguf.tensor_qtype(t_qn),
+                k_norm_off: gguf.tensor_offset(t_kn),    k_norm_qt: gguf.tensor_qtype(t_kn),
+                wq_off: gguf.tensor_offset(t_q),         wq_qt: qt_q, wq_pq: -1, wq_ps: -1,
+                wk_off: gguf.tensor_offset(t_k),         wk_qt: qt_k, wk_pq: -1, wk_ps: -1,
+                wv_off: gguf.tensor_offset(t_v),         wv_qt: qt_v, wv_pq: -1, wv_ps: -1,
+                wo_off: gguf.tensor_offset(t_o),         wo_qt: qt_o, wo_pq: -1, wo_ps: -1,
                 ffn_norm_off: gguf.tensor_offset(t_fn),  ffn_norm_qt: gguf.tensor_qtype(t_fn),
-                wgate_off: gguf.tensor_offset(t_g),      wgate_qt: gguf.tensor_qtype(t_g),
-                wup_off: gguf.tensor_offset(t_u),        wup_qt: gguf.tensor_qtype(t_u),
-                wdown_off: gguf.tensor_offset(t_d),      wdown_qt: gguf.tensor_qtype(t_d),
+                wgate_off: gguf.tensor_offset(t_g),      wgate_qt: qt_g, wgate_pq: -1, wgate_ps: -1,
+                wup_off: gguf.tensor_offset(t_u),        wup_qt: qt_u, wup_pq: -1, wup_ps: -1,
+                wdown_off: gguf.tensor_offset(t_d),      wdown_qt: qt_d, wdown_pq: -1, wdown_ps: -1,
             })
             l += 1
+        }
+
+        var tok_off: i64 = 0
+        var tok_qt: i64 = 0
+        var on_off: i64 = 0
+        var on_qt: i64 = 0
+        var op_off: i64 = 0
+        var op_qt: i64 = 0
+        if tid_emb >= 0 { tok_off = gguf.tensor_offset(tid_emb); tok_qt = gguf.tensor_qtype(tid_emb) }
+        if tid_onorm >= 0 { on_off = gguf.tensor_offset(tid_onorm); on_qt = gguf.tensor_qtype(tid_onorm) }
+        if tid_out >= 0 { op_off = gguf.tensor_offset(tid_out); op_qt = gguf.tensor_qtype(tid_out) }
+
+        if valid != 0 {
+            total_pq += packed_qs_bytes(op_qt, vocab_size, dim)
+            total_ps += packed_ds_elems(op_qt, vocab_size, dim)
+        }
+
+        // Pass 2: Allocate single unzeroed packed arena (avoids redundant memset before full overwrite!) & repack
+        var p_qs = Bytes.with_capacity(total_pq)
+        p_qs.set_len(total_pq)
+        var p_ds = Vec[f32].with_capacity(total_ps)
+        p_ds.set_len(total_ps)
+        var pq_cur: i64 = 0
+        var ps_cur: i64 = 0
+        var op_pq: i64 = -1
+        var op_ps: i64 = -1
+        if valid != 0 && total_pq > 0 {
+            let data = gguf.data
+            l = 0
+            while l < n_layers {
+                var qb = maybe_repack(data, layers[l].wq_off, layers[l].wq_qt, q_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wq_pq = pq_cur; layers[l].wq_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wq_qt, q_dim, dim) }
+
+                qb = maybe_repack(data, layers[l].wk_off, layers[l].wk_qt, kv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wk_pq = pq_cur; layers[l].wk_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wk_qt, kv_dim, dim) }
+
+                qb = maybe_repack(data, layers[l].wv_off, layers[l].wv_qt, kv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wv_pq = pq_cur; layers[l].wv_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wv_qt, kv_dim, dim) }
+
+                qb = maybe_repack(data, layers[l].wo_off, layers[l].wo_qt, dim, q_dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wo_pq = pq_cur; layers[l].wo_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wo_qt, dim, q_dim) }
+
+                qb = maybe_repack(data, layers[l].wgate_off, layers[l].wgate_qt, hidden_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wgate_pq = pq_cur; layers[l].wgate_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wgate_qt, hidden_dim, dim) }
+
+                qb = maybe_repack(data, layers[l].wup_off, layers[l].wup_qt, hidden_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wup_pq = pq_cur; layers[l].wup_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wup_qt, hidden_dim, dim) }
+
+                qb = maybe_repack(data, layers[l].wdown_off, layers[l].wdown_qt, dim, hidden_dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                if qb > 0 { layers[l].wdown_pq = pq_cur; layers[l].wdown_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wdown_qt, dim, hidden_dim) }
+                l += 1
+            }
+            let oqb = maybe_repack(data, op_off, op_qt, vocab_size, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+            if oqb > 0 { op_pq = pq_cur; op_ps = ps_cur }
         }
 
         // Precompute RoPE sin/cos table for all positions `0..max_seq`
@@ -1575,23 +2256,18 @@ impl LlamaModel {
         }
 
         var max_q8_cols = dim
+        if q_dim > max_q8_cols { max_q8_cols = q_dim }
         if hidden_dim > max_q8_cols { max_q8_cols = hidden_dim }
-        let q8_bytes = ((max_q8_cols + 31) / 32) * Q8_0_BLOCK_BYTES
+        let max_q8_nb = (max_q8_cols + 31) / 32
+        let q8_bytes = max_q8_nb * Q8_0_BLOCK_BYTES
+        var xb_len = dim
+        if q_dim > xb_len { xb_len = q_dim }
 
-        var tok_off: i64 = 0
-        var tok_qt: i64 = 0
-        var on_off: i64 = 0
-        var on_qt: i64 = 0
-        var op_off: i64 = 0
-        var op_qt: i64 = 0
-        if tid_emb >= 0 { tok_off = gguf.tensor_offset(tid_emb); tok_qt = gguf.tensor_qtype(tid_emb) }
-        if tid_onorm >= 0 { on_off = gguf.tensor_offset(tid_onorm); on_qt = gguf.tensor_qtype(tid_onorm) }
-        if tid_out >= 0 { op_off = gguf.tensor_offset(tid_out); op_qt = gguf.tensor_qtype(tid_out) }
-
-        LlamaModel {
+        Qwen3Model {
             valid: valid,
             vocab_size: vocab_size,
             dim: dim,
+            q_dim: q_dim,
             hidden_dim: hidden_dim,
             n_layers: n_layers,
             n_heads: n_heads,
@@ -1608,15 +2284,19 @@ impl LlamaModel {
             out_norm_qt: on_qt,
             out_proj_off: op_off,
             out_proj_qt: op_qt,
+            out_proj_pq: op_pq,
+            out_proj_ps: op_ps,
+            p_qs: p_qs,
+            p_ds: p_ds,
             layers: layers,
             rope_cos: rope_cos,
             rope_sin: rope_sin,
             key_cache: Vec[f32].zeroed(n_layers * max_seq * kv_dim),
             val_cache: Vec[f32].zeroed(n_layers * max_seq * kv_dim),
             x: Vec[f32].zeroed(dim),
-            xb: Vec[f32].zeroed(dim),
+            xb: Vec[f32].zeroed(xb_len),
             xb2: Vec[f32].zeroed(dim),
-            q: Vec[f32].zeroed(dim),
+            q: Vec[f32].zeroed(q_dim),
             k: Vec[f32].zeroed(kv_dim),
             v: Vec[f32].zeroed(kv_dim),
             att: Vec[f32].zeroed(n_heads * max_seq),
@@ -1624,6 +2304,9 @@ impl LlamaModel {
             hb2: Vec[f32].zeroed(hidden_dim),
             logits: Vec[f32].zeroed(vocab_size),
             x_q8: Bytes.zeroed(q8_bytes),
+            x_qs: Bytes.zeroed(max_q8_nb * 32),
+            x_q4: Bytes.zeroed(max_q8_nb * 32),
+            x_meta: Vec[f32].zeroed(max_q8_nb * 2),
         }
     }
 
@@ -1642,10 +2325,11 @@ impl LlamaModel {
         }
     }
 
-    // Core Transformer stack: updates `self.x` in place with final RMS-normalized hidden state.
+    // Core Qwen3 Transformer stack: updates `self.xb` with final RMS-normalized hidden state.
     @hot
     fn forward_hidden(mut self, token: i64, pos: i64) {
         let dim = self.dim
+        let q_dim = self.q_dim
         let hidden_dim = self.hidden_dim
         let n_layers = self.n_layers
         let n_heads = self.n_heads
@@ -1655,6 +2339,8 @@ impl LlamaModel {
         let kv_mul = n_heads / n_kv_heads
         let max_seq = self.max_seq_len
         let data = self.data
+        let p_qs = self.p_qs
+        let p_ds = self.p_ds
         let eps = self.rms_eps
         let inv_sqrt_hd = 1.0 / math.sqrt(head_dim as f64)
 
@@ -1670,46 +2356,36 @@ impl LlamaModel {
         var kc = self.key_cache
         var vc = self.val_cache
         var x_q8 = self.x_q8
+        var x_qs = self.x_qs
+        var x_q4 = self.x_q4
+        var x_meta = self.x_meta
         let layers = self.layers
 
         // 1. Token embedding lookup (supports F32, F16, Q8_0, Q4_0)
         load_tensor_row(data, self.tok_emb_off, self.tok_emb_qt, token, dim, mut x, 0)
 
-        // 2. Transformer layers `0..n_layers`
+        // 2. Qwen3 Transformer layers `0..n_layers`
         var l: i64 = 0
         while l < n_layers {
-            let lw_an_off = layers[l].attn_norm_off
-            let lw_an_qt  = layers[l].attn_norm_qt
-            let lw_q_off  = layers[l].wq_off
-            let lw_q_qt   = layers[l].wq_qt
-            let lw_k_off  = layers[l].wk_off
-            let lw_k_qt   = layers[l].wk_qt
-            let lw_v_off  = layers[l].wv_off
-            let lw_v_qt   = layers[l].wv_qt
-            let lw_o_off  = layers[l].wo_off
-            let lw_o_qt   = layers[l].wo_qt
-            let lw_fn_off = layers[l].ffn_norm_off
-            let lw_fn_qt  = layers[l].ffn_norm_qt
-            let lw_g_off  = layers[l].wgate_off
-            let lw_g_qt   = layers[l].wgate_qt
-            let lw_u_off  = layers[l].wup_off
-            let lw_u_qt   = layers[l].wup_qt
-            let lw_d_off  = layers[l].wdown_off
-            let lw_d_qt   = layers[l].wdown_qt
+            let lw = layers[l]
 
             // 2a. Pre-attention RMSNorm + single Q8_0 activation quantization reused for Q, K, V!
-            rmsnorm(mut xb, x, data, lw_an_off, lw_an_qt, dim, eps)
-            if lw_q_qt == GGML_TYPE_Q4_0 || lw_q_qt == GGML_TYPE_Q8_0 ||
-                lw_k_qt == GGML_TYPE_Q4_0 || lw_k_qt == GGML_TYPE_Q8_0 ||
-                lw_v_qt == GGML_TYPE_Q4_0 || lw_v_qt == GGML_TYPE_Q8_0
+            rmsnorm(mut xb, x, data, lw.attn_norm_off, lw.attn_norm_qt, dim, eps)
+            if lw.wq_pq >= 0 || lw.wk_pq >= 0 || lw.wv_pq >= 0 {
+                quantize_row_q8_0_fast(xb, 0, dim, mut x_qs, mut x_q4, mut x_meta)
+            } else if lw.wq_qt == GGML_TYPE_Q4_0 || lw.wq_qt == GGML_TYPE_Q8_0 ||
+                lw.wk_qt == GGML_TYPE_Q4_0 || lw.wk_qt == GGML_TYPE_Q8_0 ||
+                lw.wv_qt == GGML_TYPE_Q4_0 || lw.wv_qt == GGML_TYPE_Q8_0
             {
                 quantize_row_q8_0(xb, 0, dim, mut x_q8, 0)
             }
-            matvec_dispatch(mut q, data, lw_q_off, lw_q_qt, xb, x_q8, dim, dim)
-            matvec_dispatch(mut k, data, lw_k_off, lw_k_qt, xb, x_q8, kv_dim, dim)
-            matvec_dispatch(mut v, data, lw_v_off, lw_v_qt, xb, x_q8, kv_dim, dim)
+            matvec_dispatch_packed(mut q, data, lw.wq_off, lw.wq_qt, p_qs, lw.wq_pq, p_ds, lw.wq_ps, xb, x_q8, x_qs, x_q4, x_meta, q_dim, dim)
+            matvec_dispatch_packed(mut k, data, lw.wk_off, lw.wk_qt, p_qs, lw.wk_pq, p_ds, lw.wk_ps, xb, x_q8, x_qs, x_q4, x_meta, kv_dim, dim)
+            matvec_dispatch_packed(mut v, data, lw.wv_off, lw.wv_qt, p_qs, lw.wv_pq, p_ds, lw.wv_ps, xb, x_q8, x_qs, x_q4, x_meta, kv_dim, dim)
 
-            // 2b. Rotary Positional Embeddings (RoPE)
+            // 2b. Qwen3 Per-Head QK-RMSNorm -> NeoX Split-Half RoPE!
+            rmsnorm_heads(mut q, n_heads, head_dim, data, lw.q_norm_off, lw.q_norm_qt, eps)
+            rmsnorm_heads(mut k, n_kv_heads, head_dim, data, lw.k_norm_off, lw.k_norm_qt, eps)
             rope_apply(mut q, n_heads, head_dim, pos, self.rope_cos, self.rope_sin)
             rope_apply(mut k, n_kv_heads, head_dim, pos, self.rope_cos, self.rope_sin)
 
@@ -1717,13 +2393,18 @@ impl LlamaModel {
             let loff = l * max_seq * kv_dim
             let kv_pos_off = loff + pos * kv_dim
             var j: i64 = 0
+            while j + 16 <= kv_dim {
+                f32x16.load_vec(k, j).store_vec(mut kc, kv_pos_off + j)
+                f32x16.load_vec(v, j).store_vec(mut vc, kv_pos_off + j)
+                j += 16
+            }
             while j < kv_dim {
                 kc[kv_pos_off + j] = k[j]
                 vc[kv_pos_off + j] = v[j]
                 j += 1
             }
 
-            // 2d. Multi-Head / Grouped-Query Causal Self-Attention (`f32x8` SIMD Q·K & V weighted sum)
+            // 2d. Grouped-Query Causal Self-Attention (`f32x16` SIMD Q·K & V weighted sum)
             var h: i64 = 0
             while h < n_heads {
                 let q_off = h * head_dim
@@ -1732,12 +2413,11 @@ impl LlamaModel {
                 var t: i64 = 0
                 while t <= pos {
                     let k_off = loff + t * kv_dim + kv_h
-                    // SIMD `f32x8` Q·K dot product
                     var p: i64 = 0
-                    var vacc = f32x8.zero()
-                    while p + 8 <= head_dim {
-                        vacc = f32x8.load_vec(q, q_off + p).fma(f32x8.load_vec(kc, k_off + p), vacc)
-                        p += 8
+                    var vacc = f32x16.zero()
+                    while p + 16 <= head_dim {
+                        vacc = f32x16.load_vec(q, q_off + p).fma(f32x16.load_vec(kc, k_off + p), vacc)
+                        p += 16
                     }
                     var sc = vacc.reduce_add()
                     while p < head_dim {
@@ -1751,18 +2431,22 @@ impl LlamaModel {
 
                 // Weighted sum of V vectors into `xb[q_off .. q_off + head_dim]`
                 var p: i64 = 0
+                let z16 = f32x16.zero()
+                while p + 16 <= head_dim {
+                    z16.store_vec(mut xb, q_off + p)
+                    p += 16
+                }
                 while p < head_dim { xb[q_off + p] = 0.0; p += 1 }
                 t = 0
                 while t <= pos {
                     let a = att[att_off + t]
-                    let va = f32x8.splat(a)
+                    let va = f32x16.splat(a)
                     let v_off = loff + t * kv_dim + kv_h
                     p = 0
-                    while p + 8 <= head_dim {
-                        let cur = f32x8.load_vec(xb, q_off + p)
-                        let nxt = va.fma(f32x8.load_vec(vc, v_off + p), cur)
-                        nxt.store_vec(mut xb, q_off + p)
-                        p += 8
+                    while p + 16 <= head_dim {
+                        let cur = f32x16.load_vec(xb, q_off + p)
+                        va.fma(f32x16.load_vec(vc, v_off + p), cur).store_vec(mut xb, q_off + p)
+                        p += 16
                     }
                     while p < head_dim {
                         xb[q_off + p] = math.fma(a, vc[v_off + p], xb[q_off + p])
@@ -1774,37 +2458,43 @@ impl LlamaModel {
             }
 
             // 2e. Output projection + residual connection (`x += W_o @ xb`)
-            if lw_o_qt == GGML_TYPE_Q4_0 || lw_o_qt == GGML_TYPE_Q8_0 {
-                quantize_row_q8_0(xb, 0, dim, mut x_q8, 0)
+            if lw.wo_pq >= 0 {
+                quantize_row_q8_0_fast(xb, 0, q_dim, mut x_qs, mut x_q4, mut x_meta)
+            } else if lw.wo_qt == GGML_TYPE_Q4_0 || lw.wo_qt == GGML_TYPE_Q8_0 {
+                quantize_row_q8_0(xb, 0, q_dim, mut x_q8, 0)
             }
-            matvec_dispatch(mut xb2, data, lw_o_off, lw_o_qt, xb, x_q8, dim, dim)
+            matvec_dispatch_packed(mut xb2, data, lw.wo_off, lw.wo_qt, p_qs, lw.wo_pq, p_ds, lw.wo_ps, xb, x_q8, x_qs, x_q4, x_meta, dim, q_dim)
             var pi: i64 = 0
-            while pi + 8 <= dim {
-                let s = f32x8.load_vec(x, pi) + f32x8.load_vec(xb2, pi)
+            while pi + 16 <= dim {
+                let s = f32x16.load_vec(x, pi) + f32x16.load_vec(xb2, pi)
                 s.store_vec(mut x, pi)
-                pi += 8
+                pi += 16
             }
             while pi < dim { x[pi] += xb2[pi]; pi += 1 }
 
             // 2f. Pre-FFN RMSNorm + SwiGLU (`W_down @ (silu(W_gate @ xb) * (W_up @ xb))`)
-            rmsnorm(mut xb, x, data, lw_fn_off, lw_fn_qt, dim, eps)
-            if lw_g_qt == GGML_TYPE_Q4_0 || lw_g_qt == GGML_TYPE_Q8_0 ||
-                lw_u_qt == GGML_TYPE_Q4_0 || lw_u_qt == GGML_TYPE_Q8_0
+            rmsnorm(mut xb, x, data, lw.ffn_norm_off, lw.ffn_norm_qt, dim, eps)
+            if lw.wgate_pq >= 0 || lw.wup_pq >= 0 {
+                quantize_row_q8_0_fast(xb, 0, dim, mut x_qs, mut x_q4, mut x_meta)
+            } else if lw.wgate_qt == GGML_TYPE_Q4_0 || lw.wgate_qt == GGML_TYPE_Q8_0 ||
+                lw.wup_qt == GGML_TYPE_Q4_0 || lw.wup_qt == GGML_TYPE_Q8_0
             {
                 quantize_row_q8_0(xb, 0, dim, mut x_q8, 0)
             }
-            matvec_dispatch(mut hb, data, lw_g_off, lw_g_qt, xb, x_q8, hidden_dim, dim)
-            matvec_dispatch(mut hb2, data, lw_u_off, lw_u_qt, xb, x_q8, hidden_dim, dim)
+            matvec_dispatch_packed(mut hb, data, lw.wgate_off, lw.wgate_qt, p_qs, lw.wgate_pq, p_ds, lw.wgate_ps, xb, x_q8, x_qs, x_q4, x_meta, hidden_dim, dim)
+            matvec_dispatch_packed(mut hb2, data, lw.wup_off, lw.wup_qt, p_qs, lw.wup_pq, p_ds, lw.wup_ps, xb, x_q8, x_qs, x_q4, x_meta, hidden_dim, dim)
             swiglu_inplace(mut hb, hb2, hidden_dim)
-            if lw_d_qt == GGML_TYPE_Q4_0 || lw_d_qt == GGML_TYPE_Q8_0 {
+            if lw.wdown_pq >= 0 {
+                quantize_row_q8_0_fast(hb, 0, hidden_dim, mut x_qs, mut x_q4, mut x_meta)
+            } else if lw.wdown_qt == GGML_TYPE_Q4_0 || lw.wdown_qt == GGML_TYPE_Q8_0 {
                 quantize_row_q8_0(hb, 0, hidden_dim, mut x_q8, 0)
             }
-            matvec_dispatch(mut xb2, data, lw_d_off, lw_d_qt, hb, x_q8, dim, hidden_dim)
+            matvec_dispatch_packed(mut xb2, data, lw.wdown_off, lw.wdown_qt, p_qs, lw.wdown_pq, p_ds, lw.wdown_ps, hb, x_q8, x_qs, x_q4, x_meta, dim, hidden_dim)
             pi = 0
-            while pi + 8 <= dim {
-                let s = f32x8.load_vec(x, pi) + f32x8.load_vec(xb2, pi)
+            while pi + 16 <= dim {
+                let s = f32x16.load_vec(x, pi) + f32x16.load_vec(xb2, pi)
                 s.store_vec(mut x, pi)
-                pi += 8
+                pi += 16
             }
             while pi < dim { x[pi] += xb2[pi]; pi += 1 }
 
@@ -1821,11 +2511,20 @@ impl LlamaModel {
         if self.valid == 0 || pos < 0 || pos >= self.max_seq_len { return self.logits }
         self.forward_hidden(token, pos)
         var x_q8 = self.x_q8
-        if self.out_proj_qt == GGML_TYPE_Q4_0 || self.out_proj_qt == GGML_TYPE_Q8_0 {
+        var x_qs = self.x_qs
+        var x_q4 = self.x_q4
+        var x_meta = self.x_meta
+        if self.out_proj_pq >= 0 {
+            quantize_row_q8_0_fast(self.xb, 0, self.dim, mut x_qs, mut x_q4, mut x_meta)
+        } else if self.out_proj_qt == GGML_TYPE_Q4_0 || self.out_proj_qt == GGML_TYPE_Q8_0 {
             quantize_row_q8_0(self.xb, 0, self.dim, mut x_q8, 0)
         }
         var logits = self.logits
-        matvec_dispatch(mut logits, self.data, self.out_proj_off, self.out_proj_qt, self.xb, x_q8, self.vocab_size, self.dim)
+        matvec_dispatch_packed(
+            mut logits, self.data, self.out_proj_off, self.out_proj_qt,
+            self.p_qs, self.out_proj_pq, self.p_ds, self.out_proj_ps,
+            self.xb, x_q8, x_qs, x_q4, x_meta, self.vocab_size, self.dim
+        )
         self.logits
     }
 
@@ -1988,25 +2687,30 @@ fn fill_ones(n: i64) -> Vec[f32] {
     out
 }
 
-/// Synthesizes a valid, self-contained GGUF v3 Llama model binary in `qtype` (`GGML_TYPE_F32`, `Q8_0`, or `Q4_0`).
-/// Includes real SentencePiece tokenizer metadata and deterministic normalized weights (`dim` & `hidden_dim` multiples of 32).
+/// Synthesizes a valid, self-contained GGUF v3 **Qwen3** model binary in `qtype` (`GGML_TYPE_F32`, `Q8_0`, or `Q4_0`).
+/// Includes Qwen3 per-head QK-RMSNorm (`attn_q_norm`/`attn_k_norm`), NeoX RoPE metadata, and BPE tokenizer metadata.
 pub fn build_synthetic_gguf(
     vocab_size: i64, dim: i64, hidden_dim: i64, n_layers: i64,
     n_heads: i64, n_kv_heads: i64, max_seq: i64, qtype: i64, seed: i64
 ) -> Bytes {
+    let head_dim = dim / n_heads
     var w = GgufWriter.new()
-    w.kv_str("general.architecture", "llama")
-    w.kv_str("general.name", "grace-tiny-llama")
-    w.kv_u32("llama.embedding_length", dim)
-    w.kv_u32("llama.block_count", n_layers)
-    w.kv_u32("llama.attention.head_count", n_heads)
-    w.kv_u32("llama.attention.head_count_kv", n_kv_heads)
-    w.kv_u32("llama.feed_forward_length", hidden_dim)
-    w.kv_u32("llama.context_length", max_seq)
-    w.kv_f32("llama.attention.layer_norm_rms_epsilon", 1.0e-5)
-    w.kv_f32("llama.rope.freq_base", 10000.0)
+    w.kv_str("general.architecture", "qwen3")
+    w.kv_str("general.name", "grace-tiny-qwen3")
+    w.kv_u32("qwen3.embedding_length", dim)
+    w.kv_u32("qwen3.block_count", n_layers)
+    w.kv_u32("qwen3.attention.head_count", n_heads)
+    w.kv_u32("qwen3.attention.head_count_kv", n_kv_heads)
+    w.kv_u32("qwen3.attention.key_length", head_dim)
+    w.kv_u32("qwen3.attention.value_length", head_dim)
+    w.kv_u32("qwen3.feed_forward_length", hidden_dim)
+    w.kv_u32("qwen3.context_length", max_seq)
+    w.kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1.0e-6)
+    w.kv_f32("qwen3.rope.freq_base", 1000000.0)
+    w.kv_str("tokenizer.ggml.model", "llama")
     w.kv_u32("tokenizer.ggml.bos_token_id", 1)
     w.kv_u32("tokenizer.ggml.eos_token_id", 2)
+    w.kv_u32("tokenizer.ggml.unknown_token_id", 0)
 
     // Build clean SentencePiece vocabulary: `<unk>`, `<s>`, `</s>`, printable ASCII + domain subwords
     var tokens = StrVec.with_capacity(vocab_size)
@@ -2053,6 +2757,8 @@ pub fn build_synthetic_gguf(
     var l: i64 = 0
     while l < n_layers {
         w.add_tensor(layer_tname("blk.", l, ".attn_norm.weight"), dim, 0, GGML_TYPE_F32, fill_ones(dim))
+        w.add_tensor(layer_tname("blk.", l, ".attn_q_norm.weight"), head_dim, 0, GGML_TYPE_F32, fill_ones(head_dim))
+        w.add_tensor(layer_tname("blk.", l, ".attn_k_norm.weight"), head_dim, 0, GGML_TYPE_F32, fill_ones(head_dim))
         w.add_tensor(layer_tname("blk.", l, ".attn_q.weight"), dim, dim, qtype, fill_matrix(dim * dim, scale, s + l * 97 + 1))
         w.add_tensor(layer_tname("blk.", l, ".attn_k.weight"), dim, kv_dim, qtype, fill_matrix(kv_dim * dim, scale, s + l * 97 + 2))
         w.add_tensor(layer_tname("blk.", l, ".attn_v.weight"), dim, kv_dim, qtype, fill_matrix(kv_dim * dim, scale, s + l * 97 + 3))

@@ -202,20 +202,21 @@ fn chk_is_prim_type_name(nm: str) -> bool {
 }
 
 fn chk_is_simd_type_name(nm: str) -> bool {
-    str.eq(nm, "u8x16") || str.eq(nm, "u8x32") || str.eq(nm, "i32x4") || str.eq(nm, "i32x8") ||
-        str.eq(nm, "i64x2") || str.eq(nm, "i64x4") || str.eq(nm, "f32x4") || str.eq(nm, "f32x8") ||
+    str.eq(nm, "u8x16") || str.eq(nm, "u8x32") || str.eq(nm, "i32x4") || str.eq(nm, "i32x8") || str.eq(nm, "i32x16") ||
+        str.eq(nm, "i64x2") || str.eq(nm, "i64x4") || str.eq(nm, "f32x4") || str.eq(nm, "f32x8") || str.eq(nm, "f32x16") ||
         str.eq(nm, "f64x2") || str.eq(nm, "f64x4") || str.eq(nm, "m8x16") || str.eq(nm, "m8x32") ||
-        str.eq(nm, "m32x4") || str.eq(nm, "m32x8") || str.eq(nm, "m64x2") || str.eq(nm, "m64x4")
+        str.eq(nm, "m32x4") || str.eq(nm, "m32x8") || str.eq(nm, "m32x16") || str.eq(nm, "m64x2") || str.eq(nm, "m64x4")
 }
 
 fn chk_simd_byte_width(nm: str) -> i64 {
     if str.eq(nm, "u8x16") || str.eq(nm, "i32x4") || str.eq(nm, "i64x2") || str.eq(nm, "f32x4") || str.eq(nm, "f64x2") { return 16 }
     if str.eq(nm, "u8x32") || str.eq(nm, "i32x8") || str.eq(nm, "i64x4") || str.eq(nm, "f32x8") || str.eq(nm, "f64x4") { return 32 }
+    if str.eq(nm, "i32x16") || str.eq(nm, "f32x16") { return 64 }
     0
 }
 
 fn chk_simd_lanes(nm: str) -> i64 {
-    if str.eq(nm, "u8x16") { return 16 }
+    if str.eq(nm, "u8x16") || str.eq(nm, "i32x16") || str.eq(nm, "f32x16") { return 16 }
     if str.eq(nm, "u8x32") { return 32 }
     if str.eq(nm, "i32x4") || str.eq(nm, "f32x4") || str.eq(nm, "i64x4") || str.eq(nm, "f64x4") { return 4 }
     if str.eq(nm, "i32x8") || str.eq(nm, "f32x8") { return 8 }
@@ -499,7 +500,7 @@ fn chk_infer_expr_ty(e: i64) -> i64 {
         if r >= 0 && g_n_kind[r] == NK_PATH {
             let rn = g_n_s0.get(r)
             if chk_is_simd_type_name(rn) && (str.eq(mth, "splat") || str.eq(mth, "zero") || str.eq(mth, "load") || str.eq(mth, "load_vec") || str.eq(mth, "load_str") ||
-                str.eq(mth, "load_i8") || str.eq(mth, "load_u8") || str.eq(mth, "load_i16") || str.eq(mth, "load_u16"))
+                str.eq(mth, "load_i8") || str.eq(mth, "load_u8") || str.eq(mth, "load_i16") || str.eq(mth, "load_u16") || str.eq(mth, "pack_i32x8"))
             {
                 return TY_SIMD
             }
@@ -516,7 +517,7 @@ fn chk_infer_expr_ty(e: i64) -> i64 {
         let rt = chk_infer_expr_ty(r)
         if rt == TY_SIMD {
             if str.eq(mth, "any") || str.eq(mth, "all") || str.eq(mth, "none") { return TY_BOOL }
-            if str.eq(mth, "bitmask") || str.eq(mth, "movemask") || str.eq(mth, "count_ones") || str.eq(mth, "first_set") || str.eq(mth, "dot_i8") { return TY_INT }
+            if str.eq(mth, "bitmask") || str.eq(mth, "movemask") || str.eq(mth, "count_ones") || str.eq(mth, "first_set") || str.eq(mth, "dot_i8") || str.eq(mth, "dot_u8_i8") || str.eq(mth, "sum_i8") { return TY_INT }
             if str.eq(mth, "reduce_add") || str.eq(mth, "reduce_min") || str.eq(mth, "reduce_max") || str.eq(mth, "lane") { return TY_ANY }
             if str.eq(mth, "store") || str.eq(mth, "store_vec") { return TY_ANY }
             return TY_SIMD
@@ -980,16 +981,43 @@ fn is_length_shrinking_method(m: str) -> bool {
         str.eq(m, "resize") || str.eq(m, "drain") || str.eq(m, "set_len")
 }
 
+fn dbm_name_has(list: str, name: str) -> bool {
+    if str.len(list) == 0 || str.len(name) == 0 { return false }
+    if str.eq(list, name) { return true }
+    if str.find(list, "|") < 0 { return false }
+    let hay = str.concat("|", str.concat(list, "|"))
+    let ned = str.concat("|", str.concat(name, "|"))
+    str.find(hay, ned) >= 0
+}
+
+fn dbm_name_add(list: str, name: str) -> str {
+    if str.len(name) == 0 { return list }
+    if str.len(list) == 0 { return name }
+    if dbm_name_has(list, name) { return list }
+    str.concat(list, str.concat("|", name))
+}
+
+fn dbm_record_lt_len(lidx: i64, vname: str, span_w: i64) {
+    let cur = g_loc_lt_len.get(lidx)
+    if str.len(cur) == 0 || str.eq(cur, vname) {
+        g_loc_lt_len.set(lidx, vname)
+        if span_w > g_loc_headroom[lidx] { g_loc_headroom[lidx] = span_w }
+    } else {
+        g_loc_lt_len.set(lidx, dbm_name_add(cur, vname))
+        if span_w < g_loc_headroom[lidx] { g_loc_headroom[lidx] = span_w }
+    }
+}
+
 fn dbm_invalidate_vec_len(vname: str) {
     if str.len(vname) == 0 { return }
     var i: i64 = 0
     let n = g_loc_flags.len()
     while i < n {
-        if str.eq(g_loc_lt_len.get(i), vname) {
+        if dbm_name_has(g_loc_lt_len.get(i), vname) {
             g_loc_lt_len.set(i, "")
             g_loc_headroom[i] = 0
         }
-        if str.eq(g_loc_len_of.get(i), vname) { g_loc_len_of.set(i, "") }
+        if dbm_name_has(g_loc_len_of.get(i), vname) { g_loc_len_of.set(i, "") }
         i += 1
     }
 }
@@ -999,7 +1027,7 @@ fn dbm_invalidate_vec_len_eq(vname: str) {
     var i: i64 = 0
     let n = g_loc_flags.len()
     while i < n {
-        if str.eq(g_loc_len_of.get(i), vname) { g_loc_len_of.set(i, "") }
+        if dbm_name_has(g_loc_len_of.get(i), vname) { g_loc_len_of.set(i, "") }
         i += 1
     }
 }
@@ -1290,10 +1318,9 @@ fn apply_dbm_guard(cond: i64) {
             let vname = expr_len_of_vec(rhs)
             if str.len(vname) > 0 {
                 if op == BOP_LT {
-                    g_loc_lt_len.set(lidx, vname)
-                    if g_loc_headroom[lidx] < 1 { g_loc_headroom[lidx] = 1 }
+                    dbm_record_lt_len(lidx, vname, 1)
                 } else {
-                    g_loc_len_of.set(lidx, vname)
+                    g_loc_len_of.set(lidx, dbm_name_add(g_loc_len_of.get(lidx), vname))
                 }
             }
         }
@@ -1309,9 +1336,7 @@ fn apply_dbm_guard(cond: i64) {
                 let lidx = loc_find(g_n_s0.get(bl))
                 let vname = expr_len_of_vec(rhs)
                 if lidx >= 0 && str.len(vname) > 0 {
-                    g_loc_lt_len.set(lidx, vname)
-                    let cur_hr: i64 = g_loc_headroom[lidx]
-                    if span_w > cur_hr { g_loc_headroom[lidx] = span_w }
+                    dbm_record_lt_len(lidx, vname, span_w)
                 }
             }
         }
@@ -1381,10 +1406,9 @@ fn apply_dbm_neg_guard(cond: i64) {
         let vname = expr_len_of_vec(rhs)
         if lidx >= 0 && str.len(vname) > 0 {
             if op == BOP_GE {
-                g_loc_lt_len.set(lidx, vname)
-                if g_loc_headroom[lidx] < 1 { g_loc_headroom[lidx] = 1 }
+                dbm_record_lt_len(lidx, vname, 1)
             } else {
-                g_loc_len_of.set(lidx, vname)
+                g_loc_len_of.set(lidx, dbm_name_add(g_loc_len_of.get(lidx), vname))
             }
         }
     }
@@ -1399,9 +1423,7 @@ fn apply_dbm_neg_guard(cond: i64) {
                 let lidx = loc_find(g_n_s0.get(bl))
                 let vname = expr_len_of_vec(rhs)
                 if lidx >= 0 && str.len(vname) > 0 {
-                    g_loc_lt_len.set(lidx, vname)
-                    let cur_hr: i64 = g_loc_headroom[lidx]
-                    if span_w > cur_hr { g_loc_headroom[lidx] = span_w }
+                    dbm_record_lt_len(lidx, vname, span_w)
                 }
             }
         }
@@ -1475,7 +1497,7 @@ fn try_prove_span(id: i64, base: i64, index: i64, width: i64) {
         let idx = loc_find(g_n_s0.get(index))
         if idx >= 0 {
             let fl: i64 = g_loc_flags[idx]
-            if (fl & LF_NONNEG) != 0 && str.eq(g_loc_lt_len.get(idx), vname) && g_loc_headroom[idx] >= width {
+            if (fl & LF_NONNEG) != 0 && dbm_name_has(g_loc_lt_len.get(idx), vname) && g_loc_headroom[idx] >= width {
                 g_proved_bounds.insert(ast_span_key(id))
             }
         }
@@ -1490,7 +1512,7 @@ fn try_prove_span(id: i64, base: i64, index: i64, width: i64) {
             let idx = loc_find(g_n_s0.get(il))
             if idx >= 0 {
                 let fl: i64 = g_loc_flags[idx]
-                if (fl & LF_NONNEG) != 0 && str.eq(g_loc_lt_len.get(idx), vname) && g_loc_headroom[idx] >= need {
+                if (fl & LF_NONNEG) != 0 && dbm_name_has(g_loc_lt_len.get(idx), vname) && g_loc_headroom[idx] >= need {
                     g_proved_bounds.insert(ast_span_key(id))
                 }
             }

@@ -975,8 +975,8 @@ fn p_is_type_tok_word(w: str) -> bool {
         str.eq(w, "u64") || str.eq(w, "u32") || str.eq(w, "u16") || str.eq(w, "u8") ||
         str.eq(w, "f64") || str.eq(w, "f32") || str.eq(w, "bool") || str.eq(w, "str") ||
         str.eq(w, "char") || str.eq(w, "usize") || str.eq(w, "isize") ||
-        str.eq(w, "u8x16") || str.eq(w, "u8x32") || str.eq(w, "i32x4") || str.eq(w, "i32x8") ||
-        str.eq(w, "i64x2") || str.eq(w, "i64x4") || str.eq(w, "f32x4") || str.eq(w, "f32x8") ||
+        str.eq(w, "u8x16") || str.eq(w, "u8x32") || str.eq(w, "i32x4") || str.eq(w, "i32x8") || str.eq(w, "i32x16") ||
+        str.eq(w, "i64x2") || str.eq(w, "i64x4") || str.eq(w, "f32x4") || str.eq(w, "f32x8") || str.eq(w, "f32x16") ||
         str.eq(w, "f64x2") || str.eq(w, "f64x4")
 }
 

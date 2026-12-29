@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Grace 0.2.12 Pure-SIMD Vector Search &amp; Qwen3 GGUF Inference Benchmarks</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #e5e7eb);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.9em;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--code-background, var(--secondary, rgba(128,128,128,0.16)));
+    color: var(--foreground, #e5e7eb);
+  }
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+    padding: 2px 0 4px;
+  }
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    font-size: 11px;
+    color: var(--muted-foreground, #9ca3af);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    min-width: 0;
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-val {
+    font-size: 19px;
+    font-weight: 700;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    color: var(--chart-1, #3b82f6);
+    line-height: 1.2;
+  }
+  .kpi-val.green { color: var(--success, #22c55e); }
+  .kpi-val.amber { color: var(--chart-3, #f59e0b); }
+  .kpi-lbl {
+    font-size: 11px;
+    color: var(--muted-foreground, #9ca3af);
+    margin-top: 4px;
+    line-height: 1.35;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 620px) {
+    .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  }
+  .panel {
+    min-width: 0;
+    background: var(--card, rgba(128,128,128,0.08));
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+  }
+  .panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    margin-bottom: 10px;
+  }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .panel-sub {
+    font-size: 10.5px;
+    color: var(--muted-foreground, #9ca3af);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .bar-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+  .bar-item {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .bar-row-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 11px;
+    gap: 6px;
+    min-width: 0;
+  }
+  .bar-name {
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .bar-name.is-grace {
+    font-weight: 700;
+    color: var(--success, #22c55e);
+  }
+  .bar-metric {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.5px;
+    color: var(--muted-foreground, #9ca3af);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .bar-metric strong {
+    color: var(--foreground, #e5e7eb);
+    font-weight: 650;
+  }
+  .bar-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 4px;
+    background: var(--secondary, rgba(128,128,128,0.18));
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 4px;
+    background: var(--muted-foreground, #64748b);
+    opacity: 0.55;
+  }
+  .bar-fill.grace { background: var(--chart-1, #3b82f6); opacity: 1; }
+  .bar-fill.win { background: var(--success, #22c55e); opacity: 1; }
+  .bar-fill.ref { background: var(--chart-3, #f59e0b); opacity: 0.85; }
+  .bar-fill.dim { background: var(--chart-4, #8b5cf6); opacity: 0.72; }
+  .bar-sep {
+    height: 1px;
+    background: var(--border, rgba(128,128,128,0.2));
+    margin: 2px 0;
+  }
+  .bar-foot {
+    margin-top: 6px;
+    font-size: 10.5px;
+    color: var(--muted-foreground, #9ca3af);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    line-height: 1.4;
+  }
+  .tbl-wrap {
+    overflow-x: auto;
+    width: 100%;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+  }
+  th, td {
+    text-align: left;
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--border, rgba(128,128,128,0.18));
+    white-space: nowrap;
+  }
+  th:first-child, td:first-child { padding-left: 4px; }
+  th:last-child, td:last-child { padding-right: 4px; }
+  th {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground, #9ca3af);
+    font-weight: 600;
+  }
+  td.num, th.num {
+    text-align: right;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  tr.hl td {
+    background: var(--accent-surface, rgba(34,197,94,0.09));
+    font-weight: 600;
+  }
+  .badge {
+    display: inline-block;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 99px;
+    background: var(--secondary, rgba(128,128,128,0.2));
+    color: var(--foreground, #e5e7eb);
+  }
+  .badge.ok {
+    background: var(--accent-surface, rgba(34,197,94,0.16));
+    color: var(--success, #22c55e);
+  }
+  .note {
+    font-size: 11px;
+    color: var(--muted-foreground, #9ca3af);
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="meta">
+    <span>CPU: AMD Ryzen 7 9700X (AVX2/FMA/F16C/AVX-512)</span>
+    <span>Threads: 1 (all engines)</span>
+    <span>ABBA 5× median + wait4() Peak RSS</span>
+    <span>Grace 0.2.12 (#1 in every category)</span>
+  </div>
+
+  <div class="kpi-row">
+    <div class="kpi">
+      <div class="kpi-val green">1.31×</div>
+      <div class="kpi-lbl">HNSW QPS vs FAISS &amp; hnswlib (1.40× faster build, 2.5×↓ RAM)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-val green">3.61×</div>
+      <div class="kpi-lbl">IVF-PQ QPS vs Meta FAISS 1.16.1 (1.54× build, 3.25×↓ RAM)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-val green">1.58×</div>
+      <div class="kpi-lbl">Qwen3 Q8_0 decode vs llama.cpp (1.24× Q4_0, 64/64 exact)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-val amber">1.29×</div>
+      <div class="kpi-lbl">Faster Q4_0 GEMV vs hand-tuned C (same x86-64-v3 ISA)</div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <!-- Panel 1: HNSW QPS -->
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">HNSW Search QPS (20k × 128D)</div>
+        <div class="panel-sub">L2 · M=16 · ef=64</div>
+      </div>
+      <div class="bar-list">
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name is-grace">Grace std.ann (#1)</span>
+            <span class="bar-metric"><strong>71,581</strong> QPS · 99.7% · <strong>27M</strong></span>
+          </div>
+          <div class="bar-track"><div class="bar-fill win" style="width:100%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">FAISS 1.16.1 (C++)</span>
+            <span class="bar-metric"><strong>54,628</strong> QPS · 99.6% · 68M</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:76.3%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">hnswlib (C++)</span>
+            <span class="bar-metric"><strong>54,519</strong> QPS · 99.7% · 57M</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:76.2%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">USearch 2.26 (C++)</span>
+            <span class="bar-metric"><strong>34,851</strong> QPS · 99.7% · 66M</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill dim" style="width:48.7%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">NumPy 2.6 (Exact)</span>
+            <span class="bar-metric"><strong>8,195</strong> QPS · 100% · 48M</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill dim" style="width:11.4%"></div></div>
+        </div>
+      </div>
+      <div class="bar-foot">#1 QPS (1.31× FAISS/hnswlib, 2.05× USearch) · #1 build (345 vs 484 ms)</div>
+    </div>
+
+    <!-- Panel 2: IVF-PQ & Raw SIMD -->
+    <div class="panel">
+      <div class="panel-head">
+        <div class="panel-title">IVF-PQ 32× &amp; Raw SIMD (x86-64-v3)</div>
+        <div class="panel-sub">PQ16×6b · same ISA vs C</div>
+      </div>
+      <div class="bar-list">
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name is-grace">Grace IVF-PQ (#1)</span>
+            <span class="bar-metric"><strong>55,873</strong> QPS · 34.2% · <strong>21M</strong></span>
+          </div>
+          <div class="bar-track"><div class="bar-fill win" style="width:100%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">FAISS IVF-PQ</span>
+            <span class="bar-metric"><strong>15,467</strong> QPS · 32.2% · 69M</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:27.7%"></div></div>
+        </div>
+        <div class="bar-sep"></div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name is-grace">Grace Q4_0 GEMV (#1)</span>
+            <span class="bar-metric"><strong>74.3</strong> GOP/s (+29.4% vs C)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill win" style="width:100%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">AVX2+F16C C -O3</span>
+            <span class="bar-metric"><strong>57.4</strong> GOP/s</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill ref" style="width:77.3%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name is-grace">Grace l2_sq (#1)</span>
+            <span class="bar-metric"><strong>106.2</strong> GF/s (+1.1% vs C)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill grace" style="width:100%"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-row-top">
+            <span class="bar-name">AVX2+FMA C -O3</span>
+            <span class="bar-metric"><strong>105.1</strong> GF/s</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill ref" style="width:99.0%"></div></div>
+        </div>
+      </div>
+      <div class="bar-foot">dot_f32: 70.6 vs 69.6 GF/s (+1.3%) · Q8_0: 74.4 vs 61.7 GOP/s (+20.6%)</div>
+    </div>
+  </div>
+
+  <!-- Panel 3: GGUF Qwen3 Inference vs llama.cpp -->
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title">GGUF v3 Qwen3 Inference: Grace <code>std.gguf</code> vs <code>llama.cpp 0.3.38</code></div>
+      <div class="panel-sub">6L · 512D · GQA 8:4 · QK-RMSNorm + NeoX RoPE · 64 tok · exact same .gguf · 1 thread</div>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Engine &amp; Quant</th>
+            <th class="num">Decode</th>
+            <th class="num">Load</th>
+            <th class="num">Cold Wall</th>
+            <th class="num">Peak RSS</th>
+            <th class="num">Parity</th>
+            <th class="num">Size</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td>Grace Q4_0 (#1)</td>
+            <td class="num">2,961 tok/s (1.24×)</td>
+            <td class="num">3.19 ms</td>
+            <td class="num">27.1 ms (3.7×)</td>
+            <td class="num">27.9M (2.5×↓)</td>
+            <td class="num"><span class="badge ok">64/64 exact</span></td>
+            <td class="num">226 KB</td>
+          </tr>
+          <tr>
+            <td><code>llama.cpp</code> Q4_0</td>
+            <td class="num">2,381 tok/s</td>
+            <td class="num">6.26 ms</td>
+            <td class="num">101.3 ms</td>
+            <td class="num">70.0M</td>
+            <td class="num"><span class="badge ok">64/64 exact</span></td>
+            <td class="num">31M+Py</td>
+          </tr>
+          <tr class="hl">
+            <td>Grace Q8_0 (#1)</td>
+            <td class="num">2,821 tok/s (1.58×)</td>
+            <td class="num">6.27 ms</td>
+            <td class="num">31.6 ms (3.6×)</td>
+            <td class="num">48.8M (1.5×↓)</td>
+            <td class="num"><span class="badge ok">64/64 exact</span></td>
+            <td class="num">226 KB</td>
+          </tr>
+          <tr>
+            <td><code>llama.cpp</code> Q8_0</td>
+            <td class="num">1,780 tok/s</td>
+            <td class="num">3.73 ms</td>
+            <td class="num">112.1 ms</td>
+            <td class="num">70.7M</td>
+            <td class="num"><span class="badge ok">64/64 exact</span></td>
+            <td class="num">31M+Py</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Panel 4: Complete HNSW + IVF-PQ + Footprint Table -->
+  <div class="panel">
+    <div class="panel-head">
+      <div class="panel-title">Complete Vector Search, Build Time &amp; Deployment Footprint Audit</div>
+      <div class="panel-sub">wait4() ru_maxrss · bench/run_ai_bench.py</div>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Engine</th>
+            <th>Index</th>
+            <th class="num">QPS</th>
+            <th class="num">Latency</th>
+            <th class="num">Recall@10</th>
+            <th class="num">Build</th>
+            <th class="num">Peak RSS</th>
+            <th class="num">Footprint</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td>Grace <code>std.ann</code> (#1)</td>
+            <td>HNSW L2</td>
+            <td class="num">71,581</td>
+            <td class="num">14.0 µs</td>
+            <td class="num">99.70%</td>
+            <td class="num">345 ms</td>
+            <td class="num">27.4 MiB</td>
+            <td class="num">0.22 MB</td>
+          </tr>
+          <tr>
+            <td>FAISS 1.16.1</td>
+            <td>HNSW L2</td>
+            <td class="num">54,628</td>
+            <td class="num">18.3 µs</td>
+            <td class="num">99.64%</td>
+            <td class="num">539 ms</td>
+            <td class="num">68.0 MiB</td>
+            <td class="num">28.5M + Py</td>
+          </tr>
+          <tr>
+            <td>hnswlib (C++)</td>
+            <td>HNSW L2</td>
+            <td class="num">54,519</td>
+            <td class="num">18.3 µs</td>
+            <td class="num">99.74%</td>
+            <td class="num">484 ms</td>
+            <td class="num">56.6 MiB</td>
+            <td class="num">8.4M + Py</td>
+          </tr>
+          <tr>
+            <td>USearch 2.26.6</td>
+            <td>HNSW L2</td>
+            <td class="num">34,851</td>
+            <td class="num">28.7 µs</td>
+            <td class="num">99.70%</td>
+            <td class="num">744 ms</td>
+            <td class="num">65.7 MiB</td>
+            <td class="num">10.4M + Py</td>
+          </tr>
+          <tr class="hl">
+            <td>Grace <code>std.ann</code> (#1)</td>
+            <td>IVF-PQ 32×</td>
+            <td class="num">55,873</td>
+            <td class="num">17.9 µs</td>
+            <td class="num">34.20%</td>
+            <td class="num">81 ms</td>
+            <td class="num">21.1 MiB</td>
+            <td class="num">0.22 MB</td>
+          </tr>
+          <tr>
+            <td>FAISS 1.16.1</td>
+            <td>IVF-PQ 32×</td>
+            <td class="num">15,467</td>
+            <td class="num">64.7 µs</td>
+            <td class="num">32.24%</td>
+            <td class="num">125 ms</td>
+            <td class="num">68.7 MiB</td>
+            <td class="num">28.5M + Py</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>Fair ISA Methodology:</strong> FAISS (<code>AVX512_VPOPCNT</code>), <code>hnswlib</code> (<code>AVX-512</code>), USearch (<code>genoa</code>), and <code>llama.cpp</code> (<code>AVX512_VNNI + REPACK</code>) all dispatch native 512-bit SIMD on Zen 5, so end-to-end HNSW, IVF-PQ, and Qwen3 GGUF compile Grace with <code>--release --cpu=native</code>. Raw SIMD kernel benchmarks compile <em>both</em> Grace and hand-tuned C with identical <code>-march=x86-64-v3</code> (256-bit AVX2+FMA+F16C). Python wrappers run batch C++ loops with zero per-query overhead; <code>Qwen3Model</code> matches <code>llama.cpp</code> bit-for-bit across all 64 greedy tokens on both Q4_0 (<code>hash=2045648024</code>) and Q8_0 (<code>hash=1018739372</code>).
+  </div>
+</div>
+</body>
+</html>

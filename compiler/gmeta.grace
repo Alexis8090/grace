@@ -207,10 +207,10 @@ pub fn gmeta_ty_tag_of_type_node(ty: i64) -> i64 {
         if str.eq(nm, "f64") || str.eq(nm, "f32") { return 2 }
         if str.eq(nm, "bool") { return 3 }
         if str.eq(nm, "str") { return 4 }
-        if str.eq(nm, "u8x16") || str.eq(nm, "u8x32") || str.eq(nm, "i32x4") || str.eq(nm, "i32x8") ||
-            str.eq(nm, "i64x2") || str.eq(nm, "i64x4") || str.eq(nm, "f32x4") || str.eq(nm, "f32x8") ||
+        if str.eq(nm, "u8x16") || str.eq(nm, "u8x32") || str.eq(nm, "i32x4") || str.eq(nm, "i32x8") || str.eq(nm, "i32x16") ||
+            str.eq(nm, "i64x2") || str.eq(nm, "i64x4") || str.eq(nm, "f32x4") || str.eq(nm, "f32x8") || str.eq(nm, "f32x16") ||
             str.eq(nm, "f64x2") || str.eq(nm, "f64x4") || str.eq(nm, "m8x16") || str.eq(nm, "m8x32") ||
-            str.eq(nm, "m32x4") || str.eq(nm, "m32x8") || str.eq(nm, "m64x2") || str.eq(nm, "m64x4")
+            str.eq(nm, "m32x4") || str.eq(nm, "m32x8") || str.eq(nm, "m32x16") || str.eq(nm, "m64x2") || str.eq(nm, "m64x4")
         {
             return 7
         }

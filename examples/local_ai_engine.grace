@@ -3,7 +3,7 @@
 // A complete, embeddable local AI engine compiled to a single ~100 KB native binary
 // with ZERO Python, ZERO C++ runtime, ZERO libm, and ZERO custom C code:
 //   - `std.ann`: AVX2/NEON `f32x8` FMA HNSW & 32x-compressed IVF-PQ vector search
-//   - `std.gguf`: Zero-copy GGUF v3 parser/writer & `Q4_0`/`Q8_0` SIMD Llama Transformer
+//   - `std.gguf`: Zero-copy GGUF v3 parser/writer & `Q4_0`/`Q8_0` SIMD Qwen3 Transformer
 //   - `@packed` hardware-exact structs (`SearchHit` 8B, `HnswNodeMeta` 16B, `BlockQ4_0` 18B, `BlockQ8_0` 34B)
 //
 // Usage:
@@ -24,7 +24,7 @@ use std.hint
 use std.ann
 use std.ann.{SearchHit, HnswNodeMeta, AnnFileHeader, HnswIndex, IvfPqIndex}
 use std.gguf
-use std.gguf.{GgufHeader, BlockQ4_0, BlockQ8_0, GgufTensorInfo, GgufFile, BpeTokenizer, LlamaModel}
+use std.gguf.{GgufHeader, BlockQ4_0, BlockQ8_0, GgufTensorInfo, GgufFile, BpeTokenizer, Qwen3Model}
 
 fn next_rng(s0: i64) -> i64 {
     var z = s0 + -7046029254386353131
@@ -83,8 +83,8 @@ fn run_demo() -> i64 {
     println("  GgufTensorInfo = " + str.from_i64(sizeof(GgufTensorInfo)) + " B (align " + str.from_i64(alignof(GgufTensorInfo)) + ")  — 1 tensor entry / 64B cache line")
     println("")
 
-    // 2. Quantized GGUF v3 Llama Transformer (F32 vs Q8_0 vs Q4_0)
-    println(cli.cyan("[2/4] Zero-Copy GGUF v3 Quantized Llama Transformer (4L, dim=128, GQA 4:2)"))
+    // 2. Quantized GGUF v3 Qwen3 Transformer (F32 vs Q8_0 vs Q4_0)
+    println(cli.cyan("[2/4] Zero-Copy GGUF v3 Quantized Qwen3 Transformer (4L, dim=128, GQA 4:2, QK-Norm, NeoX RoPE)"))
     let vocab: i64 = 256
     let dim: i64 = 128
     let hidden: i64 = 256
@@ -103,9 +103,9 @@ fn run_demo() -> i64 {
     let gf_q4  = GgufFile.parse(bin_q4)
     let tok = BpeTokenizer.from_gguf(gf_q4)
 
-    var m_f32 = LlamaModel.from_gguf(gf_f32)
-    var m_q8  = LlamaModel.from_gguf(gf_q8)
-    var m_q4  = LlamaModel.from_gguf(gf_q4)
+    var m_f32 = Qwen3Model.from_gguf(gf_f32)
+    var m_q8  = Qwen3Model.from_gguf(gf_q8)
+    var m_q4  = Qwen3Model.from_gguf(gf_q4)
 
     let prompt_ids = tok.encode(" grace simd local vector search", true)
     var pos: i64 = 0
@@ -333,10 +333,10 @@ fn run_bench() -> i64 {
     let _ = hint.black_box(qsum)
     println("  IVF-PQ 10k x 128D (32x,PQ16)   : build=" + fmt2(ivf_build_ms) + " ms | " + fmt2((q_reps as f64) / ivf_q_sec) + " QPS | RAM=" + fmt2((ivf.memory_bytes() as f64) / 1024.0) + " KiB")
 
-    // 5. End-to-End 4-Layer Q4_0 Llama Transformer (dim=256, hidden=512, vocab=2048, GQA 4:2)
+    // 5. End-to-End 4-Layer Q4_0 Qwen3 Transformer (dim=256, hidden=512, vocab=2048, GQA 4:2)
     let m_bin = gguf.build_synthetic_gguf(2048, 256, 512, 4, 4, 2, 128, gguf.GGML_TYPE_Q4_0, 42)
     let gf = GgufFile.parse(m_bin)
-    var model = LlamaModel.from_gguf(gf)
+    var model = Qwen3Model.from_gguf(gf)
     let _ = model.forward(1, 0)
     t0 = time.now_ns()
     var tok_id: i64 = 1
@@ -348,7 +348,7 @@ fn run_bench() -> i64 {
         i += 1
     }
     let gen_sec = ((time.now_ns() - t0) as f64) / 1.0e9
-    println("  Llama-Q4_0 (4L,256D,2K vocab)  : " + fmt2((n_gen as f64) / gen_sec) + " tok/s (" + fmt2(gen_sec * 1000.0 / (n_gen as f64)) + " ms/tok, model=" + fmt2((m_bin.len() as f64) / 1024.0) + " KiB)")
+    println("  Qwen3-Q4_0 (4L,256D,2K vocab)  : " + fmt2((n_gen as f64) / gen_sec) + " tok/s (" + fmt2(gen_sec * 1000.0 / (n_gen as f64)) + " ms/tok, model=" + fmt2((m_bin.len() as f64) / 1024.0) + " KiB)")
     0
 }
 
@@ -365,9 +365,9 @@ fn run_gguf_file(path: str, prompt: str, max_tokens: i64, temp: f64, top_p: f64)
         return 1
     }
     let tok = BpeTokenizer.from_gguf(gf)
-    var model = LlamaModel.from_gguf(gf)
+    var model = Qwen3Model.from_gguf(gf)
     if !model.is_valid() {
-        eprintln("error: unsupported GGUF tensor layout (expected Llama architecture)")
+        eprintln("error: unsupported GGUF tensor layout (expected Qwen3 architecture)")
         return 1
     }
     let load_ms = ((time.now_ns() - t_load) as f64) / 1.0e6
@@ -408,7 +408,7 @@ fn run_gguf_file(path: str, prompt: str, max_tokens: i64, temp: f64, top_p: f64)
 pub fn main() -> i64 {
     var app = Cli.new("local-ai", "0.2.12", "Pure-Grace SIMD Vector Search (std.ann) & GGUF Inference Engine (std.gguf)")
     app.flag("bench", "b", "Run full SIMD, Q4_0/Q8_0 GEMV, 10k-vector HNSW/IVF-PQ & Transformer benchmarks")
-    app.opt("run-gguf", "m", "", "Load and run a Llama-architecture GGUF v2/v3 model file")
+    app.opt("run-gguf", "m", "", "Load and run a Qwen3-architecture GGUF v2/v3 model file")
     app.opt("export-gguf", "e", "", "Export a valid synthetic Q4_0 GGUF v3 model to disk")
     app.opt("prompt", "p", " grace simd local", "Prompt text for --run-gguf")
     app.opt("tokens", "n", "32", "Max tokens to generate for --run-gguf")

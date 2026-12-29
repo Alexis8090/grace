@@ -5448,6 +5448,14 @@ fn emit_expr(e: i64) -> str {
                         let is_s = str.eq(mth, "load_i8") || str.eq(mth, "load_i16")
                         return emit_simd_load_widen(ssk, bv, ov, eb, is_s, proved)
                     }
+                    if str.eq(mth, "pack_i32x8") && ssk == LK_U8X32 && nargs >= 4 {
+                        let v0 = emit_expr(g_n_i0[ast_child(e, 0)])
+                        let v1 = emit_expr(g_n_i0[ast_child(e, 1)])
+                        let v2 = emit_expr(g_n_i0[ast_child(e, 2)])
+                        let v3 = emit_expr(g_n_i0[ast_child(e, 3)])
+                        if g_terminated != 0 { return "zeroinitializer" }
+                        return emit_simd_pack_i32x8(v0, v1, v2, v3)
+                    }
                     if str.eq(mth, "load_str") && nargs >= 2 {
                         let sv = emit_expr(g_n_i0[ast_child(e, 0)])
                         if g_terminated != 0 { return "zeroinitializer" }
