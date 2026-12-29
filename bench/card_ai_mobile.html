@@ -217,26 +217,26 @@
           <span class="bar-out">17.9 µs · 21.1 MiB</span>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">64.7 µs · 68.7 MiB</div>
+          <div class="bar alt" style="width: 100%">64.7 µs · 68.6 MiB</div>
         </div>
       </div>
     </div>
 
-    <!-- 2. Qwen3 Q8_0 -->
+    <!-- 2. Qwen3.5 Q8_0 -->
     <div class="row">
       <div class="row-head">
         <div class="row-label">
-          <span class="row-name">qwen3 q8</span>
-          <span class="row-desc">22M · 64 tok · vs llama.cpp</span>
+          <span class="row-name">qwen3.5 q8</span>
+          <span class="row-desc">31M hybrid · 64 tok · vs llama.cpp</span>
         </div>
-        <div class="row-mult">1.6×</div>
+        <div class="row-mult">1.45×</div>
       </div>
       <div class="bars">
         <div class="bar-line">
-          <div class="bar grace" style="width: 63.0%">0.35 ms/tok · 48.8 MiB</div>
+          <div class="bar grace" style="width: 69.2%">0.63 ms/tok · 67.1 MiB</div>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">0.56 ms/tok · 70.7 MiB</div>
+          <div class="bar alt" style="width: 100%">0.91 ms/tok · 80.3 MiB</div>
         </div>
       </div>
     </div>
@@ -248,33 +248,33 @@
           <span class="row-name">hnsw build</span>
           <span class="row-desc">20k×128D · M=16 · vs hnswlib</span>
         </div>
-        <div class="row-mult">1.4×</div>
+        <div class="row-mult">1.38×</div>
       </div>
       <div class="bars">
         <div class="bar-line">
-          <div class="bar grace" style="width: 71.4%">345 ms · 27.4 MiB</div>
+          <div class="bar grace" style="width: 72.5%">354 ms · 26.7 MiB</div>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">484 ms · 56.6 MiB</div>
+          <div class="bar alt" style="width: 100%">488 ms · 56.6 MiB</div>
         </div>
       </div>
     </div>
 
-    <!-- 4. HNSW Search -->
+    <!-- 4. Qwen3.5 Q4_0 -->
     <div class="row">
       <div class="row-head">
         <div class="row-label">
-          <span class="row-name">hnsw search</span>
-          <span class="row-desc">20k×128D · 99.7% · vs FAISS 1.16</span>
+          <span class="row-name">qwen3.5 q4</span>
+          <span class="row-desc">31M hybrid · 64 tok · vs llama.cpp</span>
         </div>
-        <div class="row-mult">1.31×</div>
+        <div class="row-mult">1.32×</div>
       </div>
       <div class="bars">
         <div class="bar-line">
-          <div class="bar grace" style="width: 76.3%">14.0 µs · 27.4 MiB</div>
+          <div class="bar grace" style="width: 75.9%">0.46 ms/tok · 37.9 MiB</div>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">18.3 µs · 68.0 MiB</div>
+          <div class="bar alt" style="width: 100%">0.61 ms/tok · 80.0 MiB</div>
         </div>
       </div>
     </div>
@@ -286,33 +286,33 @@
           <span class="row-name">q4_0 gemv</span>
           <span class="row-desc">2048×1024 · x86-64-v3 · vs C -O3</span>
         </div>
-        <div class="row-mult">1.29×</div>
+        <div class="row-mult">1.30×</div>
       </div>
       <div class="bars">
         <div class="bar-line">
-          <div class="bar grace" style="width: 77.3%">56.5 µs · 74.3 GOP/s</div>
+          <div class="bar grace" style="width: 77.1%">56.2 µs · 74.6 GOP/s</div>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">73.1 µs · 57.4 GOP/s</div>
+          <div class="bar alt" style="width: 100%">72.9 µs · 57.5 GOP/s</div>
         </div>
       </div>
     </div>
 
-    <!-- 6. Qwen3 Q4_0 -->
+    <!-- 6. HNSW Search -->
     <div class="row">
       <div class="row-head">
         <div class="row-label">
-          <span class="row-name">qwen3 q4</span>
-          <span class="row-desc">22M · 64 tok · vs llama.cpp</span>
+          <span class="row-name">hnsw search</span>
+          <span class="row-desc">20k×128D · 99.7% · vs FAISS 1.16</span>
         </div>
-        <div class="row-mult">1.24×</div>
+        <div class="row-mult">1.30×</div>
       </div>
       <div class="bars">
         <div class="bar-line">
-          <div class="bar grace" style="width: 80.5%">0.34 ms/tok · 27.9 MiB</div>
+          <div class="bar grace" style="width: 77.0%">14.3 µs · 26.7 MiB</div>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">0.42 ms/tok · 70.0 MiB</div>
+          <div class="bar alt" style="width: 100%">18.6 µs · 68.0 MiB</div>
         </div>
       </div>
     </div>
@@ -328,17 +328,17 @@
       </div>
       <div class="bars">
         <div class="bar-line">
-          <div class="bar grace" style="width: 82.9%">56.4 µs · 74.4 GOP/s</div>
+          <div class="bar grace" style="width: 82.6%">56.3 µs · 74.5 GOP/s</div>
         </div>
         <div class="bar-line">
-          <div class="bar alt" style="width: 100%">68.0 µs · 61.7 GOP/s</div>
+          <div class="bar alt" style="width: 100%">68.2 µs · 61.5 GOP/s</div>
         </div>
       </div>
     </div>
   </div>
 
   <div class="footer">
-    <div class="foot-left">226 KB single binary · ABBA 5× median · Peak RSS</div>
+    <div class="foot-left">266 KB single binary · ABBA 5× median · Peak RSS</div>
     <div class="foot-right">grace-lang</div>
   </div>
 </div>

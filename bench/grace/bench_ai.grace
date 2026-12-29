@@ -16,7 +16,7 @@ use std.hint
 use std.ann
 use std.ann.{SearchHit, HnswIndex, IvfPqIndex}
 use std.gguf
-use std.gguf.{GgufFile, Qwen3Model}
+use std.gguf.{GgufFile, Qwen35Model}
 
 fn load_f32_bin(path: str, count: i64) -> Vec[f32] with fs.Read {
     let raw = fs.read_bytes(path)
@@ -182,7 +182,7 @@ fn run_gguf(model_path: str, n_gen: i64) -> i64 with fs.Read {
     let t_load0 = time.now_ns()
     let data = fs.read_bytes(model_path)
     let gf = GgufFile.parse(data)
-    var model = Qwen3Model.from_gguf(gf)
+    var model = Qwen35Model.from_gguf(gf)
     let load_ms = ((time.now_ns() - t_load0) as f64) / 1.0e6
 
     // Warmup + prompt eval (BOS=1, then 3 prompt tokens)
@@ -217,9 +217,9 @@ fn run_gguf(model_path: str, n_gen: i64) -> i64 with fs.Read {
 }
 
 fn run_export_gguf(q4_path: str, q8_path: str) -> i64 with fs.Write {
-    // 6-layer, dim=512, hidden=1536, heads=8, kv_heads=4 (GQA 2:1), vocab=4096 (~26M params)
-    let b_q4 = gguf.build_synthetic_gguf(4096, 512, 1536, 6, 8, 4, 256, gguf.GGML_TYPE_Q4_0, 2026)
-    let b_q8 = gguf.build_synthetic_gguf(4096, 512, 1536, 6, 8, 4, 256, gguf.GGML_TYPE_Q8_0, 2026)
+    // 8-layer Qwen3.5 hybrid (6 Gated DeltaNet + 2 Gated Full Attn, exact 3:1 ratio), dim=512, hidden=1536, heads=8, kv=4, vocab=4096 (~31M params)
+    let b_q4 = gguf.build_synthetic_gguf(4096, 512, 1536, 8, 8, 4, 256, gguf.GGML_TYPE_Q4_0, 2026)
+    let b_q8 = gguf.build_synthetic_gguf(4096, 512, 1536, 8, 8, 4, 256, gguf.GGML_TYPE_Q8_0, 2026)
     let _ = fs.write_bytes(q4_path, b_q4)
     let _ = fs.write_bytes(q8_path, b_q8)
     println("q4_bytes=" + str.from_i64(b_q4.len()) + " q8_bytes=" + str.from_i64(b_q8.len()))

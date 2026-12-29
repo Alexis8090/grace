@@ -10,11 +10,11 @@
     "n_vecs": 20000,
     "n_queries": 500,
     "dim": 128,
-    "q4_model_mib": 12.47,
-    "q8_model_mib": 23.47
+    "q4_model_mib": 17.1,
+    "q8_model_mib": 32.13
   },
   "footprints": {
-    "grace_standalone_kb": 226.4,
+    "grace_standalone_kb": 266.4,
     "faiss_pkg_mb": 28.46,
     "hnswlib_pkg_mb": 8.39,
     "usearch_pkg_mb": 10.44,
@@ -23,123 +23,123 @@
   },
   "hnsw": {
     "Grace std.ann": {
-      "wall_ms": 377.62,
-      "peak_rss_mib": 27.38,
-      "build_ms": 345.162,
-      "qps": 71581.44,
-      "lat_us": 13.97,
+      "wall_ms": 386.14,
+      "peak_rss_mib": 26.7,
+      "build_ms": 353.505,
+      "qps": 69873.91,
+      "lat_us": 14.311,
       "recall10": 0.997,
       "idx_kib": 12979.68
     },
     "FAISS 1.16.1": {
-      "wall_ms": 625.46,
-      "peak_rss_mib": 67.98,
-      "build_ms": 538.982,
-      "qps": 54627.71,
-      "lat_us": 18.306,
+      "wall_ms": 626.7,
+      "peak_rss_mib": 68.03,
+      "build_ms": 538.873,
+      "qps": 53797.78,
+      "lat_us": 18.588,
       "recall10": 0.9964
     },
     "hnswlib (C++)": {
-      "wall_ms": 551.38,
-      "peak_rss_mib": 56.59,
-      "build_ms": 483.672,
-      "qps": 54519.4,
-      "lat_us": 18.342,
+      "wall_ms": 556.05,
+      "peak_rss_mib": 56.64,
+      "build_ms": 487.471,
+      "qps": 54720.33,
+      "lat_us": 18.275,
       "recall10": 0.9974
     },
     "USearch 2.26": {
-      "wall_ms": 849.24,
-      "peak_rss_mib": 65.7,
-      "build_ms": 743.697,
-      "qps": 34851.09,
-      "lat_us": 28.694,
+      "wall_ms": 858.93,
+      "peak_rss_mib": 65.54,
+      "build_ms": 752.362,
+      "qps": 34693.19,
+      "lat_us": 28.824,
       "recall10": 0.997
     },
     "NumPy Exact": {
-      "wall_ms": 100.5,
-      "peak_rss_mib": 48.27,
+      "wall_ms": 100.97,
+      "peak_rss_mib": 48.25,
       "build_ms": 0.0,
-      "qps": 8194.81,
-      "lat_us": 122.028,
+      "qps": 8173.44,
+      "lat_us": 122.347,
       "recall10": 1.0
     }
   },
   "ivfpq": {
     "Grace std.ann": {
-      "wall_ms": 132.64,
+      "wall_ms": 132.27,
       "peak_rss_mib": 21.11,
-      "build_ms": 81.196,
-      "qps": 55872.55,
-      "lat_us": 17.898,
+      "build_ms": 81.062,
+      "qps": 55746.44,
+      "lat_us": 17.938,
       "recall10": 0.342,
       "recall10_rr": 0.6332,
       "idx_kib": 454.62
     },
     "FAISS 1.16.1": {
-      "wall_ms": 282.07,
-      "peak_rss_mib": 68.66,
-      "build_ms": 125.292,
-      "qps": 15466.68,
-      "lat_us": 64.655,
+      "wall_ms": 281.79,
+      "peak_rss_mib": 68.63,
+      "build_ms": 125.091,
+      "qps": 15467.08,
+      "lat_us": 64.653,
       "recall10": 0.3224
     }
   },
   "gguf_q4": {
     "Grace std.gguf": {
-      "wall_ms": 27.07,
-      "peak_rss_mib": 27.86,
-      "load_ms": 3.191,
-      "tok_s": 2960.93,
-      "ms_tok": 0.338,
-      "first_tok": 1795.0,
-      "hash": 2045648024.0
+      "wall_ms": 36.99,
+      "peak_rss_mib": 37.87,
+      "load_ms": 4.559,
+      "tok_s": 2171.95,
+      "ms_tok": 0.46,
+      "first_tok": 3785.0,
+      "hash": 1664275875.0
     },
     "llama.cpp 0.3": {
-      "wall_ms": 101.27,
-      "peak_rss_mib": 70.03,
-      "load_ms": 6.265,
-      "tok_s": 2380.58,
-      "ms_tok": 0.42,
-      "first_tok": 1795.0,
-      "hash": 2045648024.0
+      "wall_ms": 116.13,
+      "peak_rss_mib": 80.02,
+      "load_ms": 7.928,
+      "tok_s": 1650.09,
+      "ms_tok": 0.606,
+      "first_tok": 3785.0,
+      "hash": 243353403.0
     }
   },
   "gguf_q8": {
     "Grace std.gguf": {
-      "wall_ms": 31.55,
-      "peak_rss_mib": 48.82,
-      "load_ms": 6.267,
-      "tok_s": 2821.45,
-      "ms_tok": 0.354,
-      "first_tok": 1795.0,
-      "hash": 1018739372.0
+      "wall_ms": 54.16,
+      "peak_rss_mib": 67.06,
+      "load_ms": 9.607,
+      "tok_s": 1582.03,
+      "ms_tok": 0.632,
+      "first_tok": 3785.0,
+      "hash": 598085238.0
     },
     "llama.cpp 0.3": {
-      "wall_ms": 112.07,
-      "peak_rss_mib": 70.66,
-      "load_ms": 3.725,
-      "tok_s": 1780.2,
-      "ms_tok": 0.562,
-      "first_tok": 1795.0,
-      "hash": 1018739372.0
+      "wall_ms": 136.26,
+      "peak_rss_mib": 80.34,
+      "load_ms": 4.318,
+      "tok_s": 1094.7,
+      "ms_tok": 0.913,
+      "first_tok": 3785.0,
+      "hash": 1753100520.0
     }
   },
   "kernels": {
     "Grace Pure SIMD": {
-      "wall_ms": 59.65,
-      "peak_rss_mib": 12.95,
-      "dot_gflops": 70.56,
-      "l2_gflops": 106.2,
-      "q4_gops": 74.27,
-      "q8_gops": 74.37
+      "wall_ms": 59.19,
+      "peak_rss_mib": 12.89,
+      "dot_gflops": 70.55,
+      "l2_gflops": 106.15,
+      "q4_gops": 74.61,
+      "q8_gops": 74.45
     },
     "Hand-Tuned C -O3": {
-      "wall_ms": 59.22,
-      "peak_rss_mib": 5.11,
-      "dot_gflops": 69.63,
-      "l2_gflops": 105.09,
-      "q4_gops": 57.39,
-      "q8_gops": 61.67
+      "wall_ms": 59.21,
+      "peak_rss_mib": 5.05,
+      "dot_gflops": 69.66,
+      "l2_gflops": 106.12,
+      "q4_gops": 57.51,
+      "q8_gops": 61.47
     }
   }
 }

@@ -116,14 +116,16 @@ pub fn dot_f32(a: Vec[f32], a_off: i64, b: Vec[f32], b_off: i64, dim: i64) -> f6
     var i: i64 = 0
     var acc0 = f32x16.zero()
     var acc1 = f32x16.zero()
+    var acc2 = f32x16.zero()
+    var acc3 = f32x16.zero()
     while i + 64 <= dim {
         acc0 = f32x16.load_vec(a, i).fma(f32x16.load_vec(b, i), acc0)
         acc1 = f32x16.load_vec(a, i + 16).fma(f32x16.load_vec(b, i + 16), acc1)
-        acc0 = f32x16.load_vec(a, i + 32).fma(f32x16.load_vec(b, i + 32), acc0)
-        acc1 = f32x16.load_vec(a, i + 48).fma(f32x16.load_vec(b, i + 48), acc1)
+        acc2 = f32x16.load_vec(a, i + 32).fma(f32x16.load_vec(b, i + 32), acc2)
+        acc3 = f32x16.load_vec(a, i + 48).fma(f32x16.load_vec(b, i + 48), acc3)
         i += 64
     }
-    var acc = acc0 + acc1
+    var acc = (acc0 + acc1) + (acc2 + acc3)
     if hint.likely(i == dim) { return acc.reduce_add() }
     while i + 16 <= dim {
         acc = f32x16.load_vec(a, i).fma(f32x16.load_vec(b, i), acc)

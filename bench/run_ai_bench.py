@@ -39,8 +39,8 @@ LOCAL_AI_BIN = WORK / "local_ai_stripped"
 DATASET_BIN = WORK / "dataset.bin"
 QUERIES_BIN = WORK / "queries.bin"
 GT_BIN = WORK / "gt.bin"
-MODEL_Q4 = WORK / "qwen3_22m_q4_0.gguf"
-MODEL_Q8 = WORK / "qwen3_22m_q8_0.gguf"
+MODEL_Q4 = WORK / "qwen35_31m_q4_0.gguf"
+MODEL_Q8 = WORK / "qwen35_31m_q8_0.gguf"
 
 N_VECS = 20_000
 N_QUERIES = 500
@@ -359,7 +359,7 @@ def main():
     generate_dataset()
     write_py_runners()
 
-    print("Exporting shared 6L/512D/GQA 8:4 Qwen3 (~22M params, QK-Norm + NeoX RoPE) Q4_0 & Q8_0 GGUF v3 models...")
+    print("Exporting shared 8L Qwen3.5 Hybrid (6 DeltaNet + 2 Gated Full Attn, 512D, ~31M params) Q4_0 & Q8_0 GGUF v3 models...")
     gguf_sz = parse_kv(run_cmd([str(GRACE_BIN_NAT), "export_gguf", str(MODEL_Q4), str(MODEL_Q8)]))
     print(f"  Q4_0 = {gguf_sz['q4_bytes']/1024/1024:.2f} MiB | Q8_0 = {gguf_sz['q8_bytes']/1024/1024:.2f} MiB")
 
@@ -417,7 +417,7 @@ def main():
         m = results["ivfpq"][name]
         print(f"  {name:15s} | QPS={m['qps']:9.1f} | lat={m['lat_us']:6.1f} us | Recall@10={m['recall10']*100:5.2f}% | build={m['build_ms']:7.1f} ms | RSS={m['peak_rss_mib']:6.2f} MiB")
 
-    print("\n=== [3/4] Quantized GGUF v3 Qwen3 Inference (6L/512D/GQA 8:4 + QK-Norm + NeoX RoPE, 64 tok, 1 thread, ABBA 5x) ===")
+    print("\n=== [3/4] Quantized GGUF v3 Qwen3.5 Hybrid Inference (8L: 6 DeltaNet + 2 Gated Full Attn, 512D, 64 tok, 1 thread, ABBA 5x) ===")
     q4_mb = results["meta"]["q4_model_mib"]
     q8_mb = results["meta"]["q8_model_mib"]
     for label, key, mpath in [(f"Q4_0 ({q4_mb:.2f} MiB)", "gguf_q4", MODEL_Q4), (f"Q8_0 ({q8_mb:.2f} MiB)", "gguf_q8", MODEL_Q8)]:

@@ -1,12 +1,15 @@
-//! Grace Pure-Grace GGUF v3 Parser & Quantized (Q4_0 / Q8_0 / F32) Qwen3 Inference Engine (`std.gguf`).
+//! Grace Pure-Grace GGUF v3 Parser & Quantized (Q4_0 / Q8_0 / F32) Qwen3.5 Inference Engine (`std.gguf`).
 //!
 //! 100% pure Grace — zero C++ runtime, zero Python, zero external dependencies:
 //! - Exact `@packed` llama.cpp binary layouts (`GgufHeader` 24B, `BlockQ4_0` 18B, `BlockQ8_0` 34B, `GgufTensorInfo` 64B)
 //! - Full zero-copy GGUF v2/v3 parser (all 13 metadata types, aligned tensor directory) & spec-compliant `GgufWriter`
 //! - 4-row cache-line-aligned quantized GEMV (`Q4_0 × Q8_0`, `Q8_0 × Q8_0`, `F32`) with zero-hsum `i32x16 -> f32x16`
 //!   accumulation (AVX-512 `vpmaddwd zmm`, AVX2 `vpmaddwd ymm`, ARM64 NEON `sdot`) and 100% DBM-elided bounds checks
-//! - Complete zero-alloc Qwen3 Transformer (`Qwen3Model`): Pre-RMSNorm, per-head QK-RMSNorm, SIMD NeoX split-half RoPE,
-//!   decoupled head_dim GQA/MHA, contiguous KV cache, SIMD SwiGLU FFN, BPE tokenizer, and dense embeddings for `std.ann`.
+//! - Complete zero-alloc Qwen3.5 Hybrid Transformer (`Qwen35Model`, `general.architecture == "qwen35"`):
+//!   3:1 Gated DeltaNet linear-attention layers (fused single-pass register-resident SIMD recurrence, tap-major
+//!   `f32x16` causal depthwise Conv1D + SiLU, L2-norm, gated RMSNorm) interleaved with Gated Full Attention layers
+//!   (per-head QK-RMSNorm, partial NeoX/IMRoPE, sigmoid output gating, compact KV cache), SwiGLU FFN, BPE tokenizer,
+//!   and dense embeddings for `std.ann`.
 
 use std.str
 use std.math
@@ -1243,10 +1246,12 @@ pub fn rmsnorm_heads(mut v: Vec[f32], n_heads: i64, head_dim: i64, w: Bytes, w_o
     }
 }
 
-/// Applies SIMD `f32x16` NeoX split-half Rotary Positional Embedding (Qwen3 `LLAMA_ROPE_TYPE_NEOX`) to `n_heads` heads.
+/// Applies SIMD `f32x16` partial NeoX/IMRoPE split-half Rotary Positional Embedding (Qwen3.5 `LLAMA_ROPE_TYPE_IMROPE`).
+/// Rotates only the first `rope_dim` elements (`0..rope_dim`) of each `head_dim`-wide head, leaving `rope_dim..head_dim` untouched.
 @hot
-pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_cos: Vec[f32], rope_sin: Vec[f32]) {
-    let half = head_dim / 2
+pub fn rope_apply_partial(mut v: Vec[f32], n_heads: i64, head_dim: i64, rope_dim: i64, pos: i64, rope_cos: Vec[f32], rope_sin: Vec[f32]) {
+    let half = rope_dim / 2
+    if half <= 0 || rope_dim > head_dim { return }
     let tbase = pos * half
     let tend = tbase + half
     if tbase < 0 || tend > rope_cos.len() || tend > rope_sin.len() { return }
@@ -1254,12 +1259,12 @@ pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_c
     while h < n_heads {
         let hbase = h * head_dim
         let hmid = hbase + half
-        let hend = hbase + head_dim
-        if hend > v.len() { break }
+        let hrot_end = hbase + rope_dim
+        if hrot_end > v.len() { break }
         var p0 = hbase
         var p1 = hmid
         var pt = tbase
-        while p0 + 16 <= hmid && p1 + 16 <= hend && pt + 16 <= tend {
+        while p0 + 16 <= hmid && p1 + 16 <= hrot_end && pt + 16 <= tend {
             let v0 = f32x16.load_vec(v, p0)
             let v1 = f32x16.load_vec(v, p1)
             let c = f32x16.load_vec(rope_cos, pt)
@@ -1270,7 +1275,7 @@ pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_c
             p1 += 16
             pt += 16
         }
-        while p0 < hmid && p1 < hend && pt < tend {
+        while p0 < hmid && p1 < hrot_end && pt < tend {
             let fcr = rope_cos[pt]
             let fci = rope_sin[pt]
             let v0 = v[p0]
@@ -1285,10 +1290,15 @@ pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_c
     }
 }
 
-/// SIMD `f32x16` SwiGLU activation `hb[i] = silu(hb[i]) * hb2[i]` with Cody-Waite minimax `exp(-x)` (< 2e-7 rel err, 0 libm calls).
-@hot
-pub fn swiglu_inplace(mut hb: Vec[f32], hb2: Vec[f32], n: i64) {
-    if n <= 0 || n > hb.len() || n > hb2.len() { return }
+/// Applies full-head SIMD `f32x16` NeoX split-half RoPE (`rope_dim == head_dim`).
+@inline
+pub fn rope_apply(mut v: Vec[f32], n_heads: i64, head_dim: i64, pos: i64, rope_cos: Vec[f32], rope_sin: Vec[f32]) {
+    rope_apply_partial(mut v, n_heads, head_dim, head_dim, pos, rope_cos, rope_sin)
+}
+
+/// Fast `f32x16` Cody-Waite minimax `exp(-x)` helper (< 2e-7 rel err, 0 libm calls).
+@inline
+fn fast_exp_neg_f32x16(x: f32x16) -> f32x16 {
     let vzero = f32x16.zero()
     let vone = f32x16.splat(1.0)
     let vhalf = f32x16.splat(0.5)
@@ -1304,25 +1314,454 @@ pub fn swiglu_inplace(mut hb: Vec[f32], hb2: Vec[f32], n: i64) {
     let vmin_z = f32x16.splat(-87.0)
     let v127 = i32x16.splat(127)
     let v23 = i32x16.splat(23)
+    let z = (vzero - x).min(vmax_z).max(vmin_z)
+    let t = z * vlog2e
+    let ni = (t + t.ge(vzero).select(vhalf, vmhalf)).to_i32x16()
+    let nf = ni.to_f32x16()
+    let r = (z - nf * vln2_hi) - nf * vln2_lo
+    let poly = r.fma(r.fma(r.fma(r.fma(vc5, vc4), vc3), vc2), vone).fma(r, vone)
+    let pow2 = ((ni + v127) << v23).as_f32x16()
+    poly * pow2
+}
+
+/// SIMD `f32x16` SwiGLU activation `hb[i] = silu(hb[i]) * hb2[i]` with Cody-Waite minimax `exp(-x)` (0 libm calls).
+@hot
+pub fn swiglu_inplace(mut hb: Vec[f32], hb2: Vec[f32], n: i64) {
+    if n <= 0 || n > hb.len() || n > hb2.len() { return }
+    let vone = f32x16.splat(1.0)
     var i: i64 = 0
     while i + 16 <= n {
         let x = f32x16.load_vec(hb, i)
         let u = f32x16.load_vec(hb2, i)
-        let z = (vzero - x).min(vmax_z).max(vmin_z)
-        let t = z * vlog2e
-        let ni = (t + t.ge(vzero).select(vhalf, vmhalf)).to_i32x16()
-        let nf = ni.to_f32x16()
-        let r = (z - nf * vln2_hi) - nf * vln2_lo
-        let poly = r.fma(r.fma(r.fma(r.fma(vc5, vc4), vc3), vc2), vone).fma(r, vone)
-        let pow2 = ((ni + v127) << v23).as_f32x16()
-        let ex = poly * pow2
-        let res = (x * u) / (vone + ex)
-        res.store_vec(mut hb, i)
+        let ex = fast_exp_neg_f32x16(x)
+        ((x * u) / (vone + ex)).store_vec(mut hb, i)
         i += 16
     }
     while i < n {
         hb[i] = math.silu(hb[i]) * hb2[i]
         i += 1
+    }
+}
+
+/// SIMD `f32x16` sigmoid output gate `out[i] *= sigmoid(gate[i])` for Qwen3.5 Gated Full Attention.
+@hot
+fn mul_sigmoid_inplace(mut out: Vec[f32], gate: Vec[f32], n: i64) {
+    if n <= 0 || n > out.len() || n > gate.len() { return }
+    let vone = f32x16.splat(1.0)
+    var i: i64 = 0
+    while i + 16 <= n {
+        let y = f32x16.load_vec(out, i)
+        let g = f32x16.load_vec(gate, i)
+        (y / (vone + fast_exp_neg_f32x16(g))).store_vec(mut out, i)
+        i += 16
+    }
+    while i < n {
+        out[i] = out[i] * math.sigmoid(gate[i])
+        i += 1
+    }
+}
+
+/// Fused tap-major `f32x16` causal depthwise Conv1D + state shift + Cody-Waite SiLU (Qwen3.5 Gated DeltaNet).
+/// `conv_state` layout: `[(d_conv - 1) * conv_dim]` tap-major; `conv_w` layout: `[d_conv * conv_dim]` tap-major.
+@hot
+fn conv1d_silu_step(
+    mut qkv: Vec[f32], mut cs: Vec[f32], cs_base: i64,
+    cw: Vec[f32], cw_base: i64, d_conv: i64, conv_dim: i64
+) {
+    if d_conv == 4 {
+        let s0_off = cs_base
+        let s1_off = cs_base + conv_dim
+        let s2_off = cs_base + conv_dim * 2
+        let s0_end = s0_off + conv_dim
+        let s1_end = s1_off + conv_dim
+        let s2_end = s2_off + conv_dim
+        let w0_off = cw_base
+        let w1_off = cw_base + conv_dim
+        let w2_off = cw_base + conv_dim * 2
+        let w3_off = cw_base + conv_dim * 3
+        let w0_end = w0_off + conv_dim
+        let w1_end = w1_off + conv_dim
+        let w2_end = w2_off + conv_dim
+        let w3_end = w3_off + conv_dim
+        if s0_off < 0 || s1_off < 0 || s2_off < 0 || s0_end > cs.len() || s1_end > cs.len() || s2_end > cs.len() { return }
+        if w0_off < 0 || w1_off < 0 || w2_off < 0 || w3_off < 0 || w0_end > cw.len() || w1_end > cw.len() || w2_end > cw.len() || w3_end > cw.len() || conv_dim > qkv.len() { return }
+        let vone = f32x16.splat(1.0)
+        var p0 = s0_off
+        var p1 = s1_off
+        var p2 = s2_off
+        var q0 = w0_off
+        var q1 = w1_off
+        var q2 = w2_off
+        var q3 = w3_off
+        var c: i64 = 0
+        while c + 16 <= conv_dim && p0 + 16 <= s0_end && p1 + 16 <= s1_end && p2 + 16 <= s2_end && q0 + 16 <= w0_end && q1 + 16 <= w1_end && q2 + 16 <= w2_end && q3 + 16 <= w3_end {
+            let x0 = f32x16.load_vec(cs, p0)
+            let x1 = f32x16.load_vec(cs, p1)
+            let x2 = f32x16.load_vec(cs, p2)
+            let x3 = f32x16.load_vec(qkv, c)
+            let w0 = f32x16.load_vec(cw, q0)
+            let w1 = f32x16.load_vec(cw, q1)
+            let w2 = f32x16.load_vec(cw, q2)
+            let w3 = f32x16.load_vec(cw, q3)
+            let y = x3.fma(w3, x2.fma(w2, x1.fma(w1, x0 * w0)))
+            x1.store_vec(mut cs, p0)
+            x2.store_vec(mut cs, p1)
+            x3.store_vec(mut cs, p2)
+            (y / (vone + fast_exp_neg_f32x16(y))).store_vec(mut qkv, c)
+            p0 += 16
+            p1 += 16
+            p2 += 16
+            q0 += 16
+            q1 += 16
+            q2 += 16
+            q3 += 16
+            c += 16
+        }
+        while c < conv_dim && p0 < s0_end && p1 < s1_end && p2 < s2_end && q0 < w0_end && q1 < w1_end && q2 < w2_end && q3 < w3_end {
+            let x0 = cs[p0]
+            let x1 = cs[p1]
+            let x2 = cs[p2]
+            let x3 = qkv[c]
+            let y = x0 * cw[q0] + x1 * cw[q1] + x2 * cw[q2] + x3 * cw[q3]
+            cs[p0] = x1
+            cs[p1] = x2
+            cs[p2] = x3
+            qkv[c] = math.silu(y)
+            p0 += 1
+            p1 += 1
+            p2 += 1
+            q0 += 1
+            q1 += 1
+            q2 += 1
+            q3 += 1
+            c += 1
+        }
+        return
+    }
+    // General `d_conv >= 1` fallback
+    let n_prev = d_conv - 1
+    var c: i64 = 0
+    while c < conv_dim {
+        var sum: f64 = 0.0
+        var t: i64 = 0
+        while t < n_prev {
+            sum = math.fma(cs[cs_base + t * conv_dim + c], cw[cw_base + t * conv_dim + c], sum)
+            t += 1
+        }
+        let cur = qkv[c]
+        sum = math.fma(cur, cw[cw_base + n_prev * conv_dim + c], sum)
+        t = 0
+        while t + 1 < n_prev {
+            cs[cs_base + t * conv_dim + c] = cs[cs_base + (t + 1) * conv_dim + c]
+            t += 1
+        }
+        if n_prev > 0 { cs[cs_base + (n_prev - 1) * conv_dim + c] = cur }
+        qkv[c] = math.silu(sum)
+        c += 1
+    }
+}
+
+/// Per-head `f32x16` L2 normalization matching `llama.cpp` `build_gdn_l2_norm`: `x / sqrt(sum(x^2) + eps)`.
+@hot
+fn l2_norm_heads(mut buf: Vec[f32], base_off: i64, n_heads: i64, head_dim: i64, eps: f64) {
+    if base_off < 0 || base_off + n_heads * head_dim > buf.len() { return }
+    var h: i64 = 0
+    while h < n_heads {
+        let hbase = base_off + h * head_dim
+        let hend = hbase + head_dim
+        var p = hbase
+        var acc = f32x16.zero()
+        while p + 16 <= hend {
+            let v = f32x16.load_vec(buf, p)
+            acc = v.fma(v, acc)
+            p += 16
+        }
+        var ss = acc.reduce_add()
+        while p < hend {
+            let v = buf[p]
+            ss = math.fma(v, v, ss)
+            p += 1
+        }
+        let inv = 1.0 / math.sqrt(ss + eps)
+        let vinv = f32x16.splat(inv)
+        p = hbase
+        while p + 16 <= hend {
+            (f32x16.load_vec(buf, p) * vinv).store_vec(mut buf, p)
+            p += 16
+        }
+        while p < hend {
+            buf[p] = buf[p] * inv
+            p += 1
+        }
+        h += 1
+    }
+}
+
+@inline
+fn softplus_f64(x: f64) -> f64 {
+    if x > 20.0 { return x }
+    if x < -40.0 { return 0.0 }
+    math.log(1.0 + math.exp(x))
+}
+
+/// Fused single-pass register-resident SIMD Gated DeltaNet recurrence (Qwen3.5):
+/// Matches `llama.cpp` `ggml_compute_forward_gated_delta_net_one_chunk` bit-for-bit,
+/// fusing all 4 state passes (`S *= decay`, `dot(S, k)`, `S += delta*k^T`, `dot(S, q)`) into 1 pass over `S`!
+@hot
+fn gated_delta_net_step(
+    mut out: Vec[f32], mut st: Vec[f32], s_layer_base: i64,
+    qkv: Vec[f32], q_base: i64, k_base: i64, v_base: i64,
+    ssm_dt: Vec[f32], ssm_a: Vec[f32], param_base: i64,
+    beta_buf: Vec[f32], beta_off: i64, alpha_buf: Vec[f32], alpha_off: i64,
+    n_k_heads: i64, n_v_heads: i64, head_dim: i64
+) {
+    let scale = 1.0 / math.sqrt(head_dim as f64)
+    let state_per_head = head_dim * head_dim
+    let st_len = st.len()
+    let qkv_len = qkv.len()
+    let out_len = out.len()
+
+    if head_dim == 64 {
+        var hv: i64 = 0
+        while hv < n_v_heads {
+            let hk = hv % n_k_heads
+            let beta = math.sigmoid(beta_buf[beta_off + hv])
+            let decay = math.exp(softplus_f64(alpha_buf[alpha_off + hv] + ssm_dt[param_base + hv]) * ssm_a[param_base + hv])
+            let v_dec = f32x16.splat(decay)
+
+            let q_off = q_base + hk * 64
+            let k_off = k_base + hk * 64
+            let v_off = v_base + hv * 64
+            let v_end = v_off + 64
+            let o_off = hv * 64
+            let o_end = o_off + 64
+            let s_base = s_layer_base + hv * 4096
+            let s_end = s_base + 4096
+            if q_off >= 0 && q_off + 64 <= qkv.len() && k_off >= 0 && k_off + 64 <= qkv.len() &&
+               v_off >= 0 && v_end <= qkv.len() && o_off >= 0 && o_end <= out.len() &&
+               s_base >= 0 && s_end <= st.len()
+            {
+                let k0 = f32x16.load_vec(qkv, k_off)
+                let k1 = f32x16.load_vec(qkv, k_off + 16)
+                let k2 = f32x16.load_vec(qkv, k_off + 32)
+                let k3 = f32x16.load_vec(qkv, k_off + 48)
+                let q0 = f32x16.load_vec(qkv, q_off)
+                let q1 = f32x16.load_vec(qkv, q_off + 16)
+                let q2 = f32x16.load_vec(qkv, q_off + 32)
+                let q3 = f32x16.load_vec(qkv, q_off + 48)
+                var roff = s_base
+                var pv = v_off
+                var po = o_off
+                while roff + 64 <= s_end && pv < v_end && po < o_end {
+                    let r0 = f32x16.load_vec(st, roff) * v_dec
+                    let r1 = f32x16.load_vec(st, roff + 16) * v_dec
+                    let r2 = f32x16.load_vec(st, roff + 32) * v_dec
+                    let r3 = f32x16.load_vec(st, roff + 48) * v_dec
+                    let sk = ((r0 * k0 + r1 * k1) + (r2 * k2 + r3 * k3)).reduce_add()
+                    let vd = f32x16.splat((qkv[pv] - sk) * beta)
+                    let u0 = k0.fma(vd, r0)
+                    let u1 = k1.fma(vd, r1)
+                    let u2 = k2.fma(vd, r2)
+                    let u3 = k3.fma(vd, r3)
+                    u0.store_vec(mut st, roff)
+                    u1.store_vec(mut st, roff + 16)
+                    u2.store_vec(mut st, roff + 32)
+                    u3.store_vec(mut st, roff + 48)
+                    let sq = ((u0 * q0 + u1 * q1) + (u2 * q2 + u3 * q3)).reduce_add()
+                    out[po] = sq * scale
+                    roff += 64
+                    pv += 1
+                    po += 1
+                }
+            }
+            hv += 1
+        }
+        return
+    }
+
+    if head_dim == 128 {
+        var hv: i64 = 0
+        while hv < n_v_heads {
+            let hk = hv % n_k_heads
+            let beta = math.sigmoid(beta_buf[beta_off + hv])
+            let decay = math.exp(softplus_f64(alpha_buf[alpha_off + hv] + ssm_dt[param_base + hv]) * ssm_a[param_base + hv])
+            let v_dec = f32x16.splat(decay)
+
+            let q_off = q_base + hk * 128
+            let k_off = k_base + hk * 128
+            let v_off = v_base + hv * 128
+            let v_end = v_off + 128
+            let o_off = hv * 128
+            let o_end = o_off + 128
+            let s_base = s_layer_base + hv * 16384
+            let s_end = s_base + 16384
+            if q_off >= 0 && q_off + 128 <= qkv.len() && k_off >= 0 && k_off + 128 <= qkv.len() &&
+               v_off >= 0 && v_end <= qkv.len() && o_off >= 0 && o_end <= out.len() &&
+               s_base >= 0 && s_end <= st.len()
+            {
+                let k0 = f32x16.load_vec(qkv, k_off)
+                let k1 = f32x16.load_vec(qkv, k_off + 16)
+                let k2 = f32x16.load_vec(qkv, k_off + 32)
+                let k3 = f32x16.load_vec(qkv, k_off + 48)
+                let k4 = f32x16.load_vec(qkv, k_off + 64)
+                let k5 = f32x16.load_vec(qkv, k_off + 80)
+                let k6 = f32x16.load_vec(qkv, k_off + 96)
+                let k7 = f32x16.load_vec(qkv, k_off + 112)
+                let q0 = f32x16.load_vec(qkv, q_off)
+                let q1 = f32x16.load_vec(qkv, q_off + 16)
+                let q2 = f32x16.load_vec(qkv, q_off + 32)
+                let q3 = f32x16.load_vec(qkv, q_off + 48)
+                let q4 = f32x16.load_vec(qkv, q_off + 64)
+                let q5 = f32x16.load_vec(qkv, q_off + 80)
+                let q6 = f32x16.load_vec(qkv, q_off + 96)
+                let q7 = f32x16.load_vec(qkv, q_off + 112)
+                var roff = s_base
+                var pv = v_off
+                var po = o_off
+                while roff + 128 <= s_end && pv < v_end && po < o_end {
+                    let r0 = f32x16.load_vec(st, roff) * v_dec
+                    let r1 = f32x16.load_vec(st, roff + 16) * v_dec
+                    let r2 = f32x16.load_vec(st, roff + 32) * v_dec
+                    let r3 = f32x16.load_vec(st, roff + 48) * v_dec
+                    let r4 = f32x16.load_vec(st, roff + 64) * v_dec
+                    let r5 = f32x16.load_vec(st, roff + 80) * v_dec
+                    let r6 = f32x16.load_vec(st, roff + 96) * v_dec
+                    let r7 = f32x16.load_vec(st, roff + 112) * v_dec
+                    let sk0 = r4.fma(k4, r0 * k0) + r5.fma(k5, r1 * k1)
+                    let sk1 = r6.fma(k6, r2 * k2) + r7.fma(k7, r3 * k3)
+                    let sk = (sk0 + sk1).reduce_add()
+                    let vd = f32x16.splat((qkv[pv] - sk) * beta)
+                    let u0 = k0.fma(vd, r0)
+                    let u1 = k1.fma(vd, r1)
+                    let u2 = k2.fma(vd, r2)
+                    let u3 = k3.fma(vd, r3)
+                    let u4 = k4.fma(vd, r4)
+                    let u5 = k5.fma(vd, r5)
+                    let u6 = k6.fma(vd, r6)
+                    let u7 = k7.fma(vd, r7)
+                    u0.store_vec(mut st, roff)
+                    u1.store_vec(mut st, roff + 16)
+                    u2.store_vec(mut st, roff + 32)
+                    u3.store_vec(mut st, roff + 48)
+                    u4.store_vec(mut st, roff + 64)
+                    u5.store_vec(mut st, roff + 80)
+                    u6.store_vec(mut st, roff + 96)
+                    u7.store_vec(mut st, roff + 112)
+                    let sq0 = u4.fma(q4, u0 * q0) + u5.fma(q5, u1 * q1)
+                    let sq1 = u6.fma(q6, u2 * q2) + u7.fma(q7, u3 * q3)
+                    out[po] = (sq0 + sq1).reduce_add() * scale
+                    roff += 128
+                    pv += 1
+                    po += 1
+                }
+            }
+            hv += 1
+        }
+        return
+    }
+
+    // General `head_dim` fallback (e.g. tiny unit tests with `head_dim == 16`)
+    var hv: i64 = 0
+    while hv < n_v_heads {
+        let hk = hv % n_k_heads
+        let beta = math.sigmoid(beta_buf[beta_off + hv])
+        let decay = math.exp(softplus_f64(alpha_buf[alpha_off + hv] + ssm_dt[param_base + hv]) * ssm_a[param_base + hv])
+        let q_off = q_base + hk * head_dim
+        let k_off = k_base + hk * head_dim
+        let v_off = v_base + hv * head_dim
+        let o_off = hv * head_dim
+        let s_base = s_layer_base + hv * state_per_head
+        var j: i64 = 0
+        while j < head_dim {
+            let roff = s_base + j * head_dim
+            var sk: f64 = 0.0
+            var i: i64 = 0
+            while i < head_dim {
+                let sv = st[roff + i] * decay
+                st[roff + i] = sv
+                sk = math.fma(sv, qkv[k_off + i], sk)
+                i += 1
+            }
+            let dj = (qkv[v_off + j] - sk) * beta
+            var sq: f64 = 0.0
+            i = 0
+            while i < head_dim {
+                let uv = math.fma(dj, qkv[k_off + i], st[roff + i])
+                st[roff + i] = uv
+                sq = math.fma(uv, qkv[q_off + i], sq)
+                i += 1
+            }
+            out[o_off + j] = sq * scale
+            j += 1
+        }
+        hv += 1
+    }
+}
+
+/// Fused per-head `f32x16` Gated RMSNorm for Qwen3.5 Gated DeltaNet (`rmsnorm(out, ssm_norm, eps) * silu(z)`).
+@hot
+fn rmsnorm_gated_heads(
+    mut out: Vec[f32], z: Vec[f32], z_base: i64,
+    n_heads: i64, head_dim: i64, w: Bytes, w_off: i64, w_qtype: i64, eps: f64
+) {
+    let total = n_heads * head_dim
+    if n_heads <= 0 || head_dim <= 0 || total > out.len() || z_base < 0 || z_base + total > z.len() { return }
+    let w_end = w_off + head_dim * 4
+    let f32_fast = (w_qtype == GGML_TYPE_F32 && w_off >= 0 && w_end <= w.len())
+    let vone = f32x16.splat(1.0)
+    var h: i64 = 0
+    while h < n_heads {
+        let hbase = h * head_dim
+        let hend = hbase + head_dim
+        let zoff = z_base + hbase
+        var p = hbase
+        var acc = f32x16.zero()
+        while p + 16 <= hend {
+            let x = f32x16.load_vec(out, p)
+            acc = x.fma(x, acc)
+            p += 16
+        }
+        var ss = acc.reduce_add()
+        while p < hend {
+            let x = out[p]
+            ss = math.fma(x, x, ss)
+            p += 1
+        }
+        let inv = 1.0 / math.sqrt(ss / (head_dim as f64) + eps)
+        if f32_fast {
+            let vinv = f32x16.splat(inv)
+            let zend = zoff + head_dim
+            if hbase >= 0 && hend <= out.len() && zoff >= 0 && zend <= z.len() {
+                var po = hbase
+                var pz = zoff
+                var pw = w_off
+                while po + 16 <= hend && pz + 16 <= zend && pw + 64 <= w_end {
+                    let norm_v = f32x16.load_vec(out, po) * vinv * f32x16.load(w, pw)
+                    let zv = f32x16.load_vec(z, pz)
+                    let silu_z = zv / (vone + fast_exp_neg_f32x16(zv))
+                    (norm_v * silu_z).store_vec(mut out, po)
+                    po += 16
+                    pz += 16
+                    pw += 64
+                }
+                while po < hend && pz < zend && pw + 4 <= w_end {
+                    out[po] = out[po] * inv * w.read_f32_le(pw) * math.silu(z[pz])
+                    po += 1
+                    pz += 1
+                    pw += 4
+                }
+            }
+        } else {
+            var i: i64 = 0
+            while i < head_dim {
+                var wi: f64 = 1.0
+                if w_qtype == GGML_TYPE_F16 { wi = math.f16_to_f32(w.read_u16_le(w_off + i * 2)) }
+                else if w_qtype == GGML_TYPE_F32 { wi = w.read_f32_le(w_off + i * 4) }
+                out[hbase + i] = out[hbase + i] * inv * wi * math.silu(z[zoff + i])
+                i += 1
+            }
+        }
+        h += 1
     }
 }
 
@@ -1619,6 +2058,25 @@ impl GgufFile {
         out
     }
 
+    /// Reads a GGUF integer/bool array metadata key (`BOOL`, `INT32`, or `UINT32`).
+    pub fn get_i64_array(self, key: str) -> Vec[i64] {
+        if !self.kv_arr_off.contains(key) { return Vec[i64].new() }
+        let et = self.kv_arr_type.get_or(key, -1)
+        let cnt = self.kv_arr_len.get_or(key, 0)
+        var p = self.kv_arr_off.get_or(key, 0)
+        var out = Vec[i64].with_capacity(cnt)
+        let data = self.data
+        var i: i64 = 0
+        if et == GGUF_TYPE_BOOL || et == GGUF_TYPE_UINT8 {
+            while i < cnt { out.push(data[p]); p += 1; i += 1 }
+        } else if et == GGUF_TYPE_INT32 {
+            while i < cnt { out.push(data.read_i32_le(p)); p += 4; i += 1 }
+        } else if et == GGUF_TYPE_UINT32 {
+            while i < cnt { out.push(data.read_u32_le(p)); p += 4; i += 1 }
+        }
+        out
+    }
+
     /// Looks up tensor index by exact name, returning `-1` if absent.
     pub fn find_tensor(self, name: str) -> i64 {
         self.tensor_map.get_or(name, -1)
@@ -1732,6 +2190,21 @@ impl GgufWriter {
         var i: i64 = 0
         while i < cnt {
             bytes_append_f32_le(mut b, vals[i])
+            i += 1
+        }
+        self.kv_count += 1
+    }
+
+    pub fn kv_i32_array(mut self, key: str, vals: Vec[i64]) {
+        var b = self.kv_buf
+        bytes_append_gguf_str(mut b, key)
+        b.push_u32_le(GGUF_TYPE_ARRAY)
+        b.push_u32_le(GGUF_TYPE_INT32)
+        let cnt = vals.len()
+        b.push_u64_le(cnt)
+        var i: i64 = 0
+        while i < cnt {
+            b.push_u32_le(vals[i] & 0xFFFFFFFF)
             i += 1
         }
         self.kv_count += 1
@@ -1952,66 +2425,70 @@ impl BpeTokenizer {
 }
 
 // ---------------------------------------------------------------------------
-// Complete Zero-Alloc Qwen3 Quantized Transformer (`Qwen3Model`)
+// Complete Zero-Alloc Qwen3.5 Hybrid Gated DeltaNet + Full Attention Model (`Qwen35Model`)
 // ---------------------------------------------------------------------------
 
-/// Pre-resolved tensor offsets, qtypes, and 4-row cache-line packed offsets for one Qwen3 layer.
+/// Pre-resolved tensor offsets, qtypes, and 4-row cache-line packed offsets for one Qwen3.5 layer
+/// (either a Gated DeltaNet linear-attention layer or a Gated Full-Attention layer).
 struct LayerWeights {
+    is_recr: i64,
+    kv_idx: i64,
+    recr_idx: i64,
+    // Shared norms + FFN
     attn_norm_off: i64,
     attn_norm_qt: i64,
-    q_norm_off: i64,
-    q_norm_qt: i64,
-    k_norm_off: i64,
-    k_norm_qt: i64,
-    wq_off: i64,
-    wq_qt: i64,
-    wq_pq: i64,
-    wq_ps: i64,
-    wk_off: i64,
-    wk_qt: i64,
-    wk_pq: i64,
-    wk_ps: i64,
-    wv_off: i64,
-    wv_qt: i64,
-    wv_pq: i64,
-    wv_ps: i64,
-    wo_off: i64,
-    wo_qt: i64,
-    wo_pq: i64,
-    wo_ps: i64,
-    ffn_norm_off: i64,
-    ffn_norm_qt: i64,
-    wgate_off: i64,
-    wgate_qt: i64,
-    wgate_pq: i64,
-    wgate_ps: i64,
-    wup_off: i64,
-    wup_qt: i64,
-    wup_pq: i64,
-    wup_ps: i64,
-    wdown_off: i64,
-    wdown_qt: i64,
-    wdown_pq: i64,
-    wdown_ps: i64,
+    post_norm_off: i64,
+    post_norm_qt: i64,
+    wgate_off: i64, wgate_qt: i64, wgate_pq: i64, wgate_ps: i64,
+    wup_off: i64,   wup_qt: i64,   wup_pq: i64,   wup_ps: i64,
+    wdown_off: i64, wdown_qt: i64, wdown_pq: i64, wdown_ps: i64,
+    // Full-Attention layer weights (`is_recr == 0`)
+    q_norm_off: i64, q_norm_qt: i64,
+    k_norm_off: i64, k_norm_qt: i64,
+    wq_off: i64, wq_qt: i64, wq_pq: i64, wq_ps: i64,
+    wk_off: i64, wk_qt: i64, wk_pq: i64, wk_ps: i64,
+    wv_off: i64, wv_qt: i64, wv_pq: i64, wv_ps: i64,
+    wo_off: i64, wo_qt: i64, wo_pq: i64, wo_ps: i64,
+    // Gated DeltaNet linear-attention layer weights (`is_recr == 1`)
+    wqkvz_off: i64, wqkvz_qt: i64, wqkvz_pq: i64, wqkvz_ps: i64,
+    wqkv_off: i64,  wqkv_qt: i64,  wqkv_pq: i64,  wqkv_ps: i64,
+    wz_off: i64,    wz_qt: i64,    wz_pq: i64,    wz_ps: i64,
+    wba_off: i64,   wba_qt: i64,   wba_pq: i64,   wba_ps: i64,
+    wbeta_off: i64, wbeta_qt: i64, wbeta_pq: i64, wbeta_ps: i64,
+    walpha_off: i64, walpha_qt: i64, walpha_pq: i64, walpha_ps: i64,
+    ssm_norm_off: i64, ssm_norm_qt: i64,
+    ssm_out_off: i64, ssm_out_qt: i64, ssm_out_pq: i64, ssm_out_ps: i64,
 }
 
-/// Complete Qwen3 Transformer inference runtime (`general.architecture == "qwen3"`):
-/// Pre-RMSNorm, per-head QK-RMSNorm (`attn_q_norm`/`attn_k_norm`), SIMD NeoX split-half RoPE,
-/// decoupled `head_dim` GQA/MHA, 4-row cache-line packed quantized GEMV, contiguous KV cache, and SwiGLU FFN.
-pub struct Qwen3Model {
+/// Complete Qwen3.5 Hybrid Inference Runtime (`general.architecture == "qwen35"`):
+/// Interleaves 3:1 Gated DeltaNet recurrent linear-attention layers (fixed-size state matrix,
+/// tap-major SIMD Conv1D + SiLU, L2-norm, gated RMSNorm) with Gated Full-Attention layers
+/// (per-head QK-RMSNorm, partial NeoX/IMRoPE, sigmoid output gate, compact KV cache) and SwiGLU FFN.
+pub struct Qwen35Model {
     pub valid: i64,
     pub vocab_size: i64,
     pub dim: i64,
     pub q_dim: i64,
     pub hidden_dim: i64,
     pub n_layers: i64,
+    pub n_attn_layers: i64,
+    pub n_recr_layers: i64,
     pub n_heads: i64,
     pub n_kv_heads: i64,
     pub head_dim: i64,
+    pub rope_dim: i64,
     pub kv_dim: i64,
     pub max_seq_len: i64,
     pub rms_eps: f64,
     pub rope_freq_base: f64,
+    // Gated DeltaNet dimensions
+    pub ssm_d_conv: i64,
+    pub ssm_d_state: i64,
+    pub ssm_n_group: i64,
+    pub ssm_dt_rank: i64,
+    pub ssm_key_dim: i64,
+    pub ssm_val_dim: i64,
+    pub ssm_conv_dim: i64,
     pub data: Bytes,
     // Global tensor offsets & qtypes
     tok_emb_off: i64,
@@ -2027,20 +2504,34 @@ pub struct Qwen3Model {
     p_ds: Vec[f32],
     // Flat layer table
     layers: Vec[LayerWeights],
-    // Precomputed NeoX RoPE cos/sin tables `[max_seq_len * (head_dim / 2)]`
+    // Pre-extracted tap-major Conv1D kernels `[n_recr * d_conv * conv_dim]` + `ssm_dt` & `ssm_a`
+    conv_w: Vec[f32],
+    ssm_dt: Vec[f32],
+    ssm_a: Vec[f32],
+    // Precomputed partial NeoX/IMRoPE cos/sin tables `[max_seq_len * (rope_dim / 2)]`
     rope_cos: Vec[f32],
     rope_sin: Vec[f32],
-    // Contiguous KV Cache `[n_layers * max_seq_len * kv_dim]`
+    // Compact KV Cache ONLY for full-attention layers `[n_attn_layers * max_seq_len * kv_dim]`
     key_cache: Vec[f32],
     val_cache: Vec[f32],
+    // Fixed-size Gated DeltaNet recurrent states (O(1) memory regardless of context length!)
+    conv_state: Vec[f32],
+    ssm_state: Vec[f32],
     // Zero-alloc reusable forward-pass scratch buffers
     x: Vec[f32],
     xb: Vec[f32],
     xb2: Vec[f32],
+    q_full: Vec[f32],
     q: Vec[f32],
+    q_gate: Vec[f32],
     k: Vec[f32],
     v: Vec[f32],
     att: Vec[f32],
+    qkvz: Vec[f32],
+    z_sep: Vec[f32],
+    ba_buf: Vec[f32],
+    alpha_sep: Vec[f32],
+    ssm_out_buf: Vec[f32],
     hb: Vec[f32],
     hb2: Vec[f32],
     logits: Vec[f32],
@@ -2096,30 +2587,56 @@ fn maybe_repack(
     qb
 }
 
-impl Qwen3Model {
-    /// Hydrates a ready-to-run `Qwen3Model` from a parsed `GgufFile` (`general.architecture == "qwen3"`).
-    /// Automatically repacks quantized projection weights into 4-row cache-line tiles for peak single-stream SIMD decode.
-    pub fn from_gguf(gguf: GgufFile) -> Qwen3Model {
+@inline
+fn read_tensor_scalar(data: Bytes, off: i64, qt: i64, idx: i64) -> f64 {
+    if qt == GGML_TYPE_F32 { return data.read_f32_le(off + idx * 4) }
+    if qt == GGML_TYPE_F16 { return math.f16_to_f32(data.read_u16_le(off + idx * 2)) }
+    0.0
+}
+
+impl Qwen35Model {
+    /// Hydrates a ready-to-run `Qwen35Model` from a parsed `GgufFile` (`general.architecture == "qwen35"`).
+    /// Supports both merged (`attn_qkv_gate`/`ssm_beta_alpha`) and separate GGUF weight conventions,
+    /// repacks quantized matrices into 4-row cache-line tiles, and transposes Conv1D kernels tap-major for SIMD.
+    pub fn from_gguf(gguf: GgufFile) -> Qwen35Model {
         let arch = gguf.get_str("general.architecture", "")
         var valid: i64 = 1
-        if !gguf.is_valid() || !str.eq(arch, "qwen3") { valid = 0 }
+        if !gguf.is_valid() || !str.eq(arch, "qwen35") { valid = 0 }
 
-        let dim = gguf.get_i64("qwen3.embedding_length", 64)
-        let n_layers = gguf.get_i64("qwen3.block_count", 2)
-        let n_heads = gguf.get_i64("qwen3.attention.head_count", 4)
-        let n_kv_heads = gguf.get_i64("qwen3.attention.head_count_kv", n_heads)
-        var head_dim = gguf.get_i64("qwen3.attention.key_length", 0)
+        let dim = gguf.get_i64("qwen35.embedding_length", 64)
+        let n_layers = gguf.get_i64("qwen35.block_count", 2)
+        let n_heads = gguf.get_i64("qwen35.attention.head_count", 4)
+        let n_kv_heads = gguf.get_i64("qwen35.attention.head_count_kv", n_heads)
+        var head_dim = gguf.get_i64("qwen35.attention.key_length", 0)
         if head_dim <= 0 && n_heads > 0 { head_dim = dim / n_heads }
-        let hidden_dim = gguf.get_i64("qwen3.feed_forward_length", dim * 2)
-        var max_seq = gguf.get_i64("qwen3.context_length", 256)
+        var rope_dim = gguf.get_i64("qwen35.rope.dimension_count", head_dim)
+        if rope_dim <= 0 || rope_dim > head_dim { rope_dim = head_dim }
+        let hidden_dim = gguf.get_i64("qwen35.feed_forward_length", dim * 2)
+        var max_seq = gguf.get_i64("qwen35.context_length", 256)
         if max_seq > 2048 { max_seq = 2048 }
-        let rms_eps = gguf.get_f64("qwen3.attention.layer_norm_rms_epsilon", 1.0e-6)
-        let rope_base = gguf.get_f64("qwen3.rope.freq_base", 1000000.0)
+        let rms_eps = gguf.get_f64("qwen35.attention.layer_norm_rms_epsilon", 1.0e-6)
+        let rope_base = gguf.get_f64("qwen35.rope.freq_base", 10000000.0)
+        var full_interval = gguf.get_i64("qwen35.full_attention_interval", 4)
+        if full_interval <= 0 { full_interval = 4 }
+
+        // Gated DeltaNet hyperparameters
+        var ssm_d_conv = gguf.get_i64("qwen35.ssm.conv_kernel", 4)
+        var ssm_d_state = gguf.get_i64("qwen35.ssm.state_size", head_dim)
+        var ssm_n_group = gguf.get_i64("qwen35.ssm.group_count", n_kv_heads)
+        var ssm_dt_rank = gguf.get_i64("qwen35.ssm.time_step_rank", n_heads)
+        var ssm_d_inner = gguf.get_i64("qwen35.ssm.inner_size", ssm_d_state * ssm_dt_rank)
+        if ssm_d_conv <= 0 || ssm_d_state <= 0 || ssm_n_group <= 0 || ssm_dt_rank <= 0 { valid = 0 }
+        let ssm_key_dim = ssm_d_state * ssm_n_group
+        let ssm_val_dim = ssm_d_state * ssm_dt_rank
+        let ssm_conv_dim = ssm_key_dim * 2 + ssm_val_dim
+        if ssm_d_inner != ssm_val_dim { valid = 0 }
+
+        let recr_arr = gguf.get_i64_array("qwen35.attention.recurrent_layers")
 
         let tid_emb = gguf.find_tensor("token_embd.weight")
         let tid_onorm = gguf.find_tensor("output_norm.weight")
         var tid_out = gguf.find_tensor("output.weight")
-        if tid_out < 0 { tid_out = tid_emb } // tied embeddings (e.g. Qwen3-0.6B / 1.7B / 4B)
+        if tid_out < 0 { tid_out = tid_emb }
 
         var vocab_size: i64 = 0
         if tid_emb >= 0 { vocab_size = gguf.tensors[tid_emb].d1 }
@@ -2130,57 +2647,179 @@ impl Qwen3Model {
         let q_dim = head_dim * n_heads
         let kv_dim = head_dim * n_kv_heads
 
-        // Pass 1: Resolve all layer tensors & sum total packed arena bytes/scales
+        // Pass 1: Resolve layer tensors, classify recurrent vs full-attn, and tally packed arena sizes
         var layers = Vec[LayerWeights].with_capacity(n_layers)
+        var conv_tids = Vec[i64].with_capacity(n_layers)
+        var dt_tids = Vec[i64].with_capacity(n_layers)
+        var a_tids = Vec[i64].with_capacity(n_layers)
+        var n_attn_layers: i64 = 0
+        var n_recr_layers: i64 = 0
         var total_pq: i64 = 0
         var total_ps: i64 = 0
         var l: i64 = 0
         while l < n_layers && valid != 0 {
+            var is_recr: i64 = 0
+            if recr_arr.len() > l {
+                if recr_arr[l] != 0 { is_recr = 1 }
+            } else if ((l + 1) % full_interval) != 0 {
+                is_recr = 1
+            }
+
             let t_an = gguf.find_tensor(layer_tname("blk.", l, ".attn_norm.weight"))
-            let t_qn = gguf.find_tensor(layer_tname("blk.", l, ".attn_q_norm.weight"))
-            let t_kn = gguf.find_tensor(layer_tname("blk.", l, ".attn_k_norm.weight"))
-            let t_q  = gguf.find_tensor(layer_tname("blk.", l, ".attn_q.weight"))
-            let t_k  = gguf.find_tensor(layer_tname("blk.", l, ".attn_k.weight"))
-            let t_v  = gguf.find_tensor(layer_tname("blk.", l, ".attn_v.weight"))
-            let t_o  = gguf.find_tensor(layer_tname("blk.", l, ".attn_output.weight"))
-            let t_fn = gguf.find_tensor(layer_tname("blk.", l, ".ffn_norm.weight"))
+            let t_pn = gguf.find_tensor(layer_tname("blk.", l, ".post_attention_norm.weight"))
             let t_g  = gguf.find_tensor(layer_tname("blk.", l, ".ffn_gate.weight"))
             let t_u  = gguf.find_tensor(layer_tname("blk.", l, ".ffn_up.weight"))
             let t_d  = gguf.find_tensor(layer_tname("blk.", l, ".ffn_down.weight"))
-            if t_an < 0 || t_qn < 0 || t_kn < 0 || t_q < 0 || t_k < 0 || t_v < 0 || t_o < 0 || t_fn < 0 || t_g < 0 || t_u < 0 || t_d < 0 {
+            if t_an < 0 || t_pn < 0 || t_g < 0 || t_u < 0 || t_d < 0 {
                 valid = 0
                 break
             }
-            let qt_q = gguf.tensor_qtype(t_q)
-            let qt_k = gguf.tensor_qtype(t_k)
-            let qt_v = gguf.tensor_qtype(t_v)
-            let qt_o = gguf.tensor_qtype(t_o)
             let qt_g = gguf.tensor_qtype(t_g)
             let qt_u = gguf.tensor_qtype(t_u)
             let qt_d = gguf.tensor_qtype(t_d)
+            total_pq += packed_qs_bytes(qt_g, hidden_dim, dim) + packed_qs_bytes(qt_u, hidden_dim, dim) + packed_qs_bytes(qt_d, dim, hidden_dim)
+            total_ps += packed_ds_elems(qt_g, hidden_dim, dim) + packed_ds_elems(qt_u, hidden_dim, dim) + packed_ds_elems(qt_d, dim, hidden_dim)
 
-            total_pq += packed_qs_bytes(qt_q, q_dim, dim) + packed_qs_bytes(qt_k, kv_dim, dim) +
-                        packed_qs_bytes(qt_v, kv_dim, dim) + packed_qs_bytes(qt_o, dim, q_dim) +
-                        packed_qs_bytes(qt_g, hidden_dim, dim) + packed_qs_bytes(qt_u, hidden_dim, dim) +
-                        packed_qs_bytes(qt_d, dim, hidden_dim)
-            total_ps += packed_ds_elems(qt_q, q_dim, dim) + packed_ds_elems(qt_k, kv_dim, dim) +
-                        packed_ds_elems(qt_v, kv_dim, dim) + packed_ds_elems(qt_o, dim, q_dim) +
-                        packed_ds_elems(qt_g, hidden_dim, dim) + packed_ds_elems(qt_u, hidden_dim, dim) +
-                        packed_ds_elems(qt_d, dim, hidden_dim)
+            if is_recr == 0 {
+                // Full Gated Attention layer
+                let t_qn = gguf.find_tensor(layer_tname("blk.", l, ".attn_q_norm.weight"))
+                let t_kn = gguf.find_tensor(layer_tname("blk.", l, ".attn_k_norm.weight"))
+                let t_q  = gguf.find_tensor(layer_tname("blk.", l, ".attn_q.weight"))
+                let t_k  = gguf.find_tensor(layer_tname("blk.", l, ".attn_k.weight"))
+                let t_v  = gguf.find_tensor(layer_tname("blk.", l, ".attn_v.weight"))
+                let t_o  = gguf.find_tensor(layer_tname("blk.", l, ".attn_output.weight"))
+                if t_qn < 0 || t_kn < 0 || t_q < 0 || t_k < 0 || t_v < 0 || t_o < 0 {
+                    valid = 0
+                    break
+                }
+                let qt_q = gguf.tensor_qtype(t_q)
+                let qt_k = gguf.tensor_qtype(t_k)
+                let qt_v = gguf.tensor_qtype(t_v)
+                let qt_o = gguf.tensor_qtype(t_o)
+                total_pq += packed_qs_bytes(qt_q, q_dim * 2, dim) + packed_qs_bytes(qt_k, kv_dim, dim) +
+                            packed_qs_bytes(qt_v, kv_dim, dim) + packed_qs_bytes(qt_o, dim, q_dim)
+                total_ps += packed_ds_elems(qt_q, q_dim * 2, dim) + packed_ds_elems(qt_k, kv_dim, dim) +
+                            packed_ds_elems(qt_v, kv_dim, dim) + packed_ds_elems(qt_o, dim, q_dim)
 
-            layers.push(LayerWeights {
-                attn_norm_off: gguf.tensor_offset(t_an), attn_norm_qt: gguf.tensor_qtype(t_an),
-                q_norm_off: gguf.tensor_offset(t_qn),    q_norm_qt: gguf.tensor_qtype(t_qn),
-                k_norm_off: gguf.tensor_offset(t_kn),    k_norm_qt: gguf.tensor_qtype(t_kn),
-                wq_off: gguf.tensor_offset(t_q),         wq_qt: qt_q, wq_pq: -1, wq_ps: -1,
-                wk_off: gguf.tensor_offset(t_k),         wk_qt: qt_k, wk_pq: -1, wk_ps: -1,
-                wv_off: gguf.tensor_offset(t_v),         wv_qt: qt_v, wv_pq: -1, wv_ps: -1,
-                wo_off: gguf.tensor_offset(t_o),         wo_qt: qt_o, wo_pq: -1, wo_ps: -1,
-                ffn_norm_off: gguf.tensor_offset(t_fn),  ffn_norm_qt: gguf.tensor_qtype(t_fn),
-                wgate_off: gguf.tensor_offset(t_g),      wgate_qt: qt_g, wgate_pq: -1, wgate_ps: -1,
-                wup_off: gguf.tensor_offset(t_u),        wup_qt: qt_u, wup_pq: -1, wup_ps: -1,
-                wdown_off: gguf.tensor_offset(t_d),      wdown_qt: qt_d, wdown_pq: -1, wdown_ps: -1,
-            })
+                layers.push(LayerWeights {
+                    is_recr: 0, kv_idx: n_attn_layers, recr_idx: -1,
+                    attn_norm_off: gguf.tensor_offset(t_an), attn_norm_qt: gguf.tensor_qtype(t_an),
+                    post_norm_off: gguf.tensor_offset(t_pn), post_norm_qt: gguf.tensor_qtype(t_pn),
+                    wgate_off: gguf.tensor_offset(t_g), wgate_qt: qt_g, wgate_pq: -1, wgate_ps: -1,
+                    wup_off: gguf.tensor_offset(t_u),   wup_qt: qt_u,   wup_pq: -1,   wup_ps: -1,
+                    wdown_off: gguf.tensor_offset(t_d), wdown_qt: qt_d, wdown_pq: -1, wdown_ps: -1,
+                    q_norm_off: gguf.tensor_offset(t_qn), q_norm_qt: gguf.tensor_qtype(t_qn),
+                    k_norm_off: gguf.tensor_offset(t_kn), k_norm_qt: gguf.tensor_qtype(t_kn),
+                    wq_off: gguf.tensor_offset(t_q), wq_qt: qt_q, wq_pq: -1, wq_ps: -1,
+                    wk_off: gguf.tensor_offset(t_k), wk_qt: qt_k, wk_pq: -1, wk_ps: -1,
+                    wv_off: gguf.tensor_offset(t_v), wv_qt: qt_v, wv_pq: -1, wv_ps: -1,
+                    wo_off: gguf.tensor_offset(t_o), wo_qt: qt_o, wo_pq: -1, wo_ps: -1,
+                    wqkvz_off: -1, wqkvz_qt: 0, wqkvz_pq: -1, wqkvz_ps: -1,
+                    wqkv_off: -1,  wqkv_qt: 0,  wqkv_pq: -1,  wqkv_ps: -1,
+                    wz_off: -1,    wz_qt: 0,    wz_pq: -1,    wz_ps: -1,
+                    wba_off: -1,   wba_qt: 0,   wba_pq: -1,   wba_ps: -1,
+                    wbeta_off: -1, wbeta_qt: 0, wbeta_pq: -1, wbeta_ps: -1,
+                    walpha_off: -1, walpha_qt: 0, walpha_pq: -1, walpha_ps: -1,
+                    ssm_norm_off: -1, ssm_norm_qt: 0,
+                    ssm_out_off: -1, ssm_out_qt: 0, ssm_out_pq: -1, ssm_out_ps: -1,
+                })
+                n_attn_layers += 1
+            } else {
+                // Gated DeltaNet Linear-Attention layer
+                let t_qkvz = gguf.find_tensor(layer_tname("blk.", l, ".attn_qkv_gate.weight"))
+                var t_qkv: i64 = -1
+                var t_z: i64 = -1
+                if t_qkvz < 0 {
+                    t_qkv = gguf.find_tensor(layer_tname("blk.", l, ".attn_qkv.weight"))
+                    t_z   = gguf.find_tensor(layer_tname("blk.", l, ".attn_gate.weight"))
+                    if t_qkv < 0 || t_z < 0 { valid = 0; break }
+                }
+                let t_ba = gguf.find_tensor(layer_tname("blk.", l, ".ssm_beta_alpha.weight"))
+                var t_beta: i64 = -1
+                var t_alpha: i64 = -1
+                if t_ba < 0 {
+                    t_beta  = gguf.find_tensor(layer_tname("blk.", l, ".ssm_beta.weight"))
+                    t_alpha = gguf.find_tensor(layer_tname("blk.", l, ".ssm_alpha.weight"))
+                    if t_beta < 0 || t_alpha < 0 { valid = 0; break }
+                }
+                let t_conv = gguf.find_tensor(layer_tname("blk.", l, ".ssm_conv1d.weight"))
+                let t_dt   = gguf.find_tensor(layer_tname("blk.", l, ".ssm_dt.bias"))
+                let t_a    = gguf.find_tensor(layer_tname("blk.", l, ".ssm_a"))
+                let t_sn   = gguf.find_tensor(layer_tname("blk.", l, ".ssm_norm.weight"))
+                let t_so   = gguf.find_tensor(layer_tname("blk.", l, ".ssm_out.weight"))
+                if t_conv < 0 || t_dt < 0 || t_a < 0 || t_sn < 0 || t_so < 0 {
+                    valid = 0
+                    break
+                }
+                conv_tids.push(t_conv)
+                dt_tids.push(t_dt)
+                a_tids.push(t_a)
+
+                var qkvz_off: i64 = -1
+                var qkvz_qt: i64 = 0
+                var qkv_off: i64 = -1
+                var qkv_qt: i64 = 0
+                var z_off: i64 = -1
+                var z_qt: i64 = 0
+                if t_qkvz >= 0 {
+                    qkvz_off = gguf.tensor_offset(t_qkvz)
+                    qkvz_qt = gguf.tensor_qtype(t_qkvz)
+                    total_pq += packed_qs_bytes(qkvz_qt, ssm_conv_dim + ssm_val_dim, dim)
+                    total_ps += packed_ds_elems(qkvz_qt, ssm_conv_dim + ssm_val_dim, dim)
+                } else {
+                    qkv_off = gguf.tensor_offset(t_qkv)
+                    qkv_qt = gguf.tensor_qtype(t_qkv)
+                    z_off = gguf.tensor_offset(t_z)
+                    z_qt = gguf.tensor_qtype(t_z)
+                    total_pq += packed_qs_bytes(qkv_qt, ssm_conv_dim, dim) + packed_qs_bytes(z_qt, ssm_val_dim, dim)
+                    total_ps += packed_ds_elems(qkv_qt, ssm_conv_dim, dim) + packed_ds_elems(z_qt, ssm_val_dim, dim)
+                }
+                var ba_off: i64 = -1
+                var ba_qt: i64 = 0
+                var beta_off: i64 = -1
+                var beta_qt: i64 = 0
+                var alpha_off: i64 = -1
+                var alpha_qt: i64 = 0
+                if t_ba >= 0 {
+                    ba_off = gguf.tensor_offset(t_ba)
+                    ba_qt = gguf.tensor_qtype(t_ba)
+                    total_pq += packed_qs_bytes(ba_qt, ssm_dt_rank * 2, dim)
+                    total_ps += packed_ds_elems(ba_qt, ssm_dt_rank * 2, dim)
+                } else {
+                    beta_off = gguf.tensor_offset(t_beta)
+                    beta_qt = gguf.tensor_qtype(t_beta)
+                    alpha_off = gguf.tensor_offset(t_alpha)
+                    alpha_qt = gguf.tensor_qtype(t_alpha)
+                    total_pq += packed_qs_bytes(beta_qt, ssm_dt_rank, dim) + packed_qs_bytes(alpha_qt, ssm_dt_rank, dim)
+                    total_ps += packed_ds_elems(beta_qt, ssm_dt_rank, dim) + packed_ds_elems(alpha_qt, ssm_dt_rank, dim)
+                }
+                let qt_so = gguf.tensor_qtype(t_so)
+                total_pq += packed_qs_bytes(qt_so, dim, ssm_val_dim)
+                total_ps += packed_ds_elems(qt_so, dim, ssm_val_dim)
+
+                layers.push(LayerWeights {
+                    is_recr: 1, kv_idx: -1, recr_idx: n_recr_layers,
+                    attn_norm_off: gguf.tensor_offset(t_an), attn_norm_qt: gguf.tensor_qtype(t_an),
+                    post_norm_off: gguf.tensor_offset(t_pn), post_norm_qt: gguf.tensor_qtype(t_pn),
+                    wgate_off: gguf.tensor_offset(t_g), wgate_qt: qt_g, wgate_pq: -1, wgate_ps: -1,
+                    wup_off: gguf.tensor_offset(t_u),   wup_qt: qt_u,   wup_pq: -1,   wup_ps: -1,
+                    wdown_off: gguf.tensor_offset(t_d), wdown_qt: qt_d, wdown_pq: -1, wdown_ps: -1,
+                    q_norm_off: -1, q_norm_qt: 0, k_norm_off: -1, k_norm_qt: 0,
+                    wq_off: -1, wq_qt: 0, wq_pq: -1, wq_ps: -1,
+                    wk_off: -1, wk_qt: 0, wk_pq: -1, wk_ps: -1,
+                    wv_off: -1, wv_qt: 0, wv_pq: -1, wv_ps: -1,
+                    wo_off: -1, wo_qt: 0, wo_pq: -1, wo_ps: -1,
+                    wqkvz_off: qkvz_off, wqkvz_qt: qkvz_qt, wqkvz_pq: -1, wqkvz_ps: -1,
+                    wqkv_off: qkv_off,   wqkv_qt: qkv_qt,   wqkv_pq: -1,  wqkv_ps: -1,
+                    wz_off: z_off,       wz_qt: z_qt,       wz_pq: -1,    wz_ps: -1,
+                    wba_off: ba_off,     wba_qt: ba_qt,     wba_pq: -1,   wba_ps: -1,
+                    wbeta_off: beta_off, wbeta_qt: beta_qt, wbeta_pq: -1, wbeta_ps: -1,
+                    walpha_off: alpha_off, walpha_qt: alpha_qt, walpha_pq: -1, walpha_ps: -1,
+                    ssm_norm_off: gguf.tensor_offset(t_sn), ssm_norm_qt: gguf.tensor_qtype(t_sn),
+                    ssm_out_off: gguf.tensor_offset(t_so), ssm_out_qt: qt_so, ssm_out_pq: -1, ssm_out_ps: -1,
+                })
+                n_recr_layers += 1
+            }
             l += 1
         }
 
@@ -2199,7 +2838,7 @@ impl Qwen3Model {
             total_ps += packed_ds_elems(op_qt, vocab_size, dim)
         }
 
-        // Pass 2: Allocate single unzeroed packed arena (avoids redundant memset before full overwrite!) & repack
+        // Pass 2: Allocate single unzeroed packed arena & repack all quantized matrices
         var p_qs = Bytes.with_capacity(total_pq)
         p_qs.set_len(total_pq)
         var p_ds = Vec[f32].with_capacity(total_ps)
@@ -2212,17 +2851,42 @@ impl Qwen3Model {
             let data = gguf.data
             l = 0
             while l < n_layers {
-                var qb = maybe_repack(data, layers[l].wq_off, layers[l].wq_qt, q_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
-                if qb > 0 { layers[l].wq_pq = pq_cur; layers[l].wq_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wq_qt, q_dim, dim) }
+                var qb: i64 = 0
+                if layers[l].is_recr == 0 {
+                    qb = maybe_repack(data, layers[l].wq_off, layers[l].wq_qt, q_dim * 2, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                    if qb > 0 { layers[l].wq_pq = pq_cur; layers[l].wq_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wq_qt, q_dim * 2, dim) }
 
-                qb = maybe_repack(data, layers[l].wk_off, layers[l].wk_qt, kv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
-                if qb > 0 { layers[l].wk_pq = pq_cur; layers[l].wk_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wk_qt, kv_dim, dim) }
+                    qb = maybe_repack(data, layers[l].wk_off, layers[l].wk_qt, kv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                    if qb > 0 { layers[l].wk_pq = pq_cur; layers[l].wk_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wk_qt, kv_dim, dim) }
 
-                qb = maybe_repack(data, layers[l].wv_off, layers[l].wv_qt, kv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
-                if qb > 0 { layers[l].wv_pq = pq_cur; layers[l].wv_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wv_qt, kv_dim, dim) }
+                    qb = maybe_repack(data, layers[l].wv_off, layers[l].wv_qt, kv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                    if qb > 0 { layers[l].wv_pq = pq_cur; layers[l].wv_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wv_qt, kv_dim, dim) }
 
-                qb = maybe_repack(data, layers[l].wo_off, layers[l].wo_qt, dim, q_dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
-                if qb > 0 { layers[l].wo_pq = pq_cur; layers[l].wo_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wo_qt, dim, q_dim) }
+                    qb = maybe_repack(data, layers[l].wo_off, layers[l].wo_qt, dim, q_dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                    if qb > 0 { layers[l].wo_pq = pq_cur; layers[l].wo_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wo_qt, dim, q_dim) }
+                } else {
+                    if layers[l].wqkvz_off >= 0 {
+                        let qkvz_rows = ssm_conv_dim + ssm_val_dim
+                        qb = maybe_repack(data, layers[l].wqkvz_off, layers[l].wqkvz_qt, qkvz_rows, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                        if qb > 0 { layers[l].wqkvz_pq = pq_cur; layers[l].wqkvz_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wqkvz_qt, qkvz_rows, dim) }
+                    } else {
+                        qb = maybe_repack(data, layers[l].wqkv_off, layers[l].wqkv_qt, ssm_conv_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                        if qb > 0 { layers[l].wqkv_pq = pq_cur; layers[l].wqkv_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wqkv_qt, ssm_conv_dim, dim) }
+                        qb = maybe_repack(data, layers[l].wz_off, layers[l].wz_qt, ssm_val_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                        if qb > 0 { layers[l].wz_pq = pq_cur; layers[l].wz_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wz_qt, ssm_val_dim, dim) }
+                    }
+                    if layers[l].wba_off >= 0 {
+                        qb = maybe_repack(data, layers[l].wba_off, layers[l].wba_qt, ssm_dt_rank * 2, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                        if qb > 0 { layers[l].wba_pq = pq_cur; layers[l].wba_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wba_qt, ssm_dt_rank * 2, dim) }
+                    } else {
+                        qb = maybe_repack(data, layers[l].wbeta_off, layers[l].wbeta_qt, ssm_dt_rank, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                        if qb > 0 { layers[l].wbeta_pq = pq_cur; layers[l].wbeta_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wbeta_qt, ssm_dt_rank, dim) }
+                        qb = maybe_repack(data, layers[l].walpha_off, layers[l].walpha_qt, ssm_dt_rank, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                        if qb > 0 { layers[l].walpha_pq = pq_cur; layers[l].walpha_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].walpha_qt, ssm_dt_rank, dim) }
+                    }
+                    qb = maybe_repack(data, layers[l].ssm_out_off, layers[l].ssm_out_qt, dim, ssm_val_dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
+                    if qb > 0 { layers[l].ssm_out_pq = pq_cur; layers[l].ssm_out_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].ssm_out_qt, dim, ssm_val_dim) }
+                }
 
                 qb = maybe_repack(data, layers[l].wgate_off, layers[l].wgate_qt, hidden_dim, dim, mut p_qs, pq_cur, mut p_ds, ps_cur)
                 if qb > 0 { layers[l].wgate_pq = pq_cur; layers[l].wgate_ps = ps_cur; pq_cur += qb; ps_cur += packed_ds_elems(layers[l].wgate_qt, hidden_dim, dim) }
@@ -2238,18 +2902,81 @@ impl Qwen3Model {
             if oqb > 0 { op_pq = pq_cur; op_ps = ps_cur }
         }
 
-        // Precompute RoPE sin/cos table for all positions `0..max_seq`
-        let half = head_dim / 2
+        // Pass 3: Pre-transpose `ssm_conv1d.weight` to tap-major `[n_recr * d_conv * conv_dim]` and extract `ssm_dt`/`ssm_a`
+        var conv_w = Vec[f32].zeroed(n_recr_layers * ssm_d_conv * ssm_conv_dim)
+        var ssm_dt = Vec[f32].zeroed(n_recr_layers * ssm_dt_rank)
+        var ssm_a  = Vec[f32].zeroed(n_recr_layers * ssm_dt_rank)
+        if valid != 0 {
+            let data = gguf.data
+            var rl: i64 = 0
+            while rl < n_recr_layers {
+                let c_tid = conv_tids[rl]
+                let c_off = gguf.tensor_offset(c_tid)
+                let c_qt  = gguf.tensor_qtype(c_tid)
+                let cw_base = rl * ssm_d_conv * ssm_conv_dim
+                var ch: i64 = 0
+                while ch < ssm_conv_dim {
+                    var t: i64 = 0
+                    while t < ssm_d_conv {
+                        conv_w[cw_base + t * ssm_conv_dim + ch] = read_tensor_scalar(data, c_off, c_qt, ch * ssm_d_conv + t)
+                        t += 1
+                    }
+                    ch += 1
+                }
+                let dt_tid = dt_tids[rl]
+                let dt_off = gguf.tensor_offset(dt_tid)
+                let dt_qt  = gguf.tensor_qtype(dt_tid)
+                let a_tid  = a_tids[rl]
+                let a_off  = gguf.tensor_offset(a_tid)
+                let a_qt   = gguf.tensor_qtype(a_tid)
+                var hv: i64 = 0
+                while hv < ssm_dt_rank {
+                    ssm_dt[rl * ssm_dt_rank + hv] = read_tensor_scalar(data, dt_off, dt_qt, hv)
+                    ssm_a[rl * ssm_dt_rank + hv]  = read_tensor_scalar(data, a_off, a_qt, hv)
+                    hv += 1
+                }
+                rl += 1
+            }
+        }
+
+        // Precompute partial NeoX/IMRoPE sin/cos table for all positions `0..max_seq`
+        // Honors `qwen35.rope.dimension_sections` (`GGML_ROPE_TYPE_IMROPE` text-token rules).
+        let rsec = gguf.get_i64_array("qwen35.rope.dimension_sections")
+        var s0: i64 = 0
+        var s1: i64 = 0
+        var s2: i64 = 0
+        var sect_dims: i64 = 0
+        if rsec.len() >= 3 {
+            s0 = rsec[0]
+            s1 = rsec[1]
+            s2 = rsec[2]
+            sect_dims = s0 + s1 + s2
+            if rsec.len() >= 4 { sect_dims += rsec[3] }
+        }
+        let half = rope_dim / 2
         var rope_cos = Vec[f32].zeroed(max_seq * half)
         var rope_sin = Vec[f32].zeroed(max_seq * half)
         var i: i64 = 0
         while i < half {
-            let freq = 1.0 / math.powf(rope_base, ((i * 2) as f64) / (head_dim as f64))
+            var active_rot: i64 = 1
+            if sect_dims > 0 {
+                let sector = i % sect_dims
+                let rem3 = sector % 3
+                if !((rem3 == 0 && sector < 3 * s0) || (rem3 == 1 && sector < 3 * s1) || (rem3 == 2 && sector < 3 * s2)) {
+                    active_rot = 0
+                }
+            }
+            let freq = 1.0 / math.powf(rope_base, ((i * 2) as f64) / (rope_dim as f64))
             var pos: i64 = 0
             while pos < max_seq {
-                let ang = (pos as f64) * freq
-                rope_cos[pos * half + i] = math.cos(ang)
-                rope_sin[pos * half + i] = math.sin(ang)
+                if active_rot != 0 {
+                    let ang = (pos as f64) * freq
+                    rope_cos[pos * half + i] = math.cos(ang)
+                    rope_sin[pos * half + i] = math.sin(ang)
+                } else {
+                    rope_cos[pos * half + i] = 1.0
+                    rope_sin[pos * half + i] = 0.0
+                }
                 pos += 1
             }
             i += 1
@@ -2257,26 +2984,44 @@ impl Qwen3Model {
 
         var max_q8_cols = dim
         if q_dim > max_q8_cols { max_q8_cols = q_dim }
+        if ssm_val_dim > max_q8_cols { max_q8_cols = ssm_val_dim }
         if hidden_dim > max_q8_cols { max_q8_cols = hidden_dim }
         let max_q8_nb = (max_q8_cols + 31) / 32
         let q8_bytes = max_q8_nb * Q8_0_BLOCK_BYTES
         var xb_len = dim
         if q_dim > xb_len { xb_len = q_dim }
 
-        Qwen3Model {
+        var conv_state_elems = n_recr_layers * (ssm_d_conv - 1) * ssm_conv_dim
+        if conv_state_elems < 1 { conv_state_elems = 1 }
+        var ssm_state_elems = n_recr_layers * ssm_dt_rank * ssm_d_state * ssm_d_state
+        if ssm_state_elems < 1 { ssm_state_elems = 1 }
+        var kv_cache_elems = n_attn_layers * max_seq * kv_dim
+        if kv_cache_elems < 1 { kv_cache_elems = 1 }
+
+        Qwen35Model {
             valid: valid,
             vocab_size: vocab_size,
             dim: dim,
             q_dim: q_dim,
             hidden_dim: hidden_dim,
             n_layers: n_layers,
+            n_attn_layers: n_attn_layers,
+            n_recr_layers: n_recr_layers,
             n_heads: n_heads,
             n_kv_heads: n_kv_heads,
             head_dim: head_dim,
+            rope_dim: rope_dim,
             kv_dim: kv_dim,
             max_seq_len: max_seq,
             rms_eps: rms_eps,
             rope_freq_base: rope_base,
+            ssm_d_conv: ssm_d_conv,
+            ssm_d_state: ssm_d_state,
+            ssm_n_group: ssm_n_group,
+            ssm_dt_rank: ssm_dt_rank,
+            ssm_key_dim: ssm_key_dim,
+            ssm_val_dim: ssm_val_dim,
+            ssm_conv_dim: ssm_conv_dim,
             data: gguf.data,
             tok_emb_off: tok_off,
             tok_emb_qt: tok_qt,
@@ -2289,17 +3034,29 @@ impl Qwen3Model {
             p_qs: p_qs,
             p_ds: p_ds,
             layers: layers,
+            conv_w: conv_w,
+            ssm_dt: ssm_dt,
+            ssm_a: ssm_a,
             rope_cos: rope_cos,
             rope_sin: rope_sin,
-            key_cache: Vec[f32].zeroed(n_layers * max_seq * kv_dim),
-            val_cache: Vec[f32].zeroed(n_layers * max_seq * kv_dim),
+            key_cache: Vec[f32].zeroed(kv_cache_elems),
+            val_cache: Vec[f32].zeroed(kv_cache_elems),
+            conv_state: Vec[f32].zeroed(conv_state_elems),
+            ssm_state: Vec[f32].zeroed(ssm_state_elems),
             x: Vec[f32].zeroed(dim),
             xb: Vec[f32].zeroed(xb_len),
             xb2: Vec[f32].zeroed(dim),
+            q_full: Vec[f32].zeroed(q_dim * 2),
             q: Vec[f32].zeroed(q_dim),
+            q_gate: Vec[f32].zeroed(q_dim),
             k: Vec[f32].zeroed(kv_dim),
             v: Vec[f32].zeroed(kv_dim),
             att: Vec[f32].zeroed(n_heads * max_seq),
+            qkvz: Vec[f32].zeroed(ssm_conv_dim + ssm_val_dim),
+            z_sep: Vec[f32].zeroed(ssm_val_dim),
+            ba_buf: Vec[f32].zeroed(ssm_dt_rank * 2),
+            alpha_sep: Vec[f32].zeroed(ssm_dt_rank),
+            ssm_out_buf: Vec[f32].zeroed(ssm_val_dim),
             hb: Vec[f32].zeroed(hidden_dim),
             hb2: Vec[f32].zeroed(hidden_dim),
             logits: Vec[f32].zeroed(vocab_size),
@@ -2312,20 +3069,28 @@ impl Qwen3Model {
 
     pub fn is_valid(self) -> bool { self.valid != 0 }
 
-    /// Clears the KV cache for a fresh prompt/generation session.
+    /// Clears both the full-attention KV cache and the Gated DeltaNet recurrent states.
     pub fn reset_kv(mut self) {
         var kc = self.key_cache
         var vc = self.val_cache
         var i: i64 = 0
-        let n = kc.len()
-        while i < n {
+        let nk = kc.len()
+        while i < nk {
             kc[i] = 0.0
             vc[i] = 0.0
             i += 1
         }
+        var cs = self.conv_state
+        let nc = cs.len()
+        i = 0
+        while i < nc { cs[i] = 0.0; i += 1 }
+        var ss = self.ssm_state
+        let ns = ss.len()
+        i = 0
+        while i < ns { ss[i] = 0.0; i += 1 }
     }
 
-    // Core Qwen3 Transformer stack: updates `self.xb` with final RMS-normalized hidden state.
+    // Core Qwen3.5 hybrid stack: updates `self.xb` with final RMS-normalized hidden state.
     @hot
     fn forward_hidden(mut self, token: i64, pos: i64) {
         let dim = self.dim
@@ -2335,9 +3100,17 @@ impl Qwen3Model {
         let n_heads = self.n_heads
         let n_kv_heads = self.n_kv_heads
         let head_dim = self.head_dim
+        let rope_dim = self.rope_dim
         let kv_dim = self.kv_dim
         let kv_mul = n_heads / n_kv_heads
         let max_seq = self.max_seq_len
+        let ssm_d_conv = self.ssm_d_conv
+        let ssm_d_state = self.ssm_d_state
+        let ssm_n_group = self.ssm_n_group
+        let ssm_dt_rank = self.ssm_dt_rank
+        let ssm_key_dim = self.ssm_key_dim
+        let ssm_val_dim = self.ssm_val_dim
+        let ssm_conv_dim = self.ssm_conv_dim
         let data = self.data
         let p_qs = self.p_qs
         let p_ds = self.p_ds
@@ -2347,123 +3120,231 @@ impl Qwen3Model {
         var x = self.x
         var xb = self.xb
         var xb2 = self.xb2
+        var q_full = self.q_full
         var q = self.q
+        var q_gate = self.q_gate
         var k = self.k
         var v = self.v
         var att = self.att
+        var qkvz = self.qkvz
+        var z_sep = self.z_sep
+        var ba_buf = self.ba_buf
+        var alpha_sep = self.alpha_sep
+        var ssm_out_buf = self.ssm_out_buf
         var hb = self.hb
         var hb2 = self.hb2
         var kc = self.key_cache
         var vc = self.val_cache
+        var conv_state = self.conv_state
+        var ssm_state = self.ssm_state
         var x_q8 = self.x_q8
         var x_qs = self.x_qs
         var x_q4 = self.x_q4
         var x_meta = self.x_meta
         let layers = self.layers
+        let conv_w = self.conv_w
+        let ssm_dt = self.ssm_dt
+        let ssm_a = self.ssm_a
 
         // 1. Token embedding lookup (supports F32, F16, Q8_0, Q4_0)
         load_tensor_row(data, self.tok_emb_off, self.tok_emb_qt, token, dim, mut x, 0)
 
-        // 2. Qwen3 Transformer layers `0..n_layers`
+        // 2. Qwen3.5 Hybrid layers `0..n_layers` (3:1 Gated DeltaNet + Gated Full Attention)
         var l: i64 = 0
         while l < n_layers {
             let lw = layers[l]
 
-            // 2a. Pre-attention RMSNorm + single Q8_0 activation quantization reused for Q, K, V!
+            // 2a. Pre-attention RMSNorm
             rmsnorm(mut xb, x, data, lw.attn_norm_off, lw.attn_norm_qt, dim, eps)
-            if lw.wq_pq >= 0 || lw.wk_pq >= 0 || lw.wv_pq >= 0 {
-                quantize_row_q8_0_fast(xb, 0, dim, mut x_qs, mut x_q4, mut x_meta)
-            } else if lw.wq_qt == GGML_TYPE_Q4_0 || lw.wq_qt == GGML_TYPE_Q8_0 ||
-                lw.wk_qt == GGML_TYPE_Q4_0 || lw.wk_qt == GGML_TYPE_Q8_0 ||
-                lw.wv_qt == GGML_TYPE_Q4_0 || lw.wv_qt == GGML_TYPE_Q8_0
-            {
-                quantize_row_q8_0(xb, 0, dim, mut x_q8, 0)
-            }
-            matvec_dispatch_packed(mut q, data, lw.wq_off, lw.wq_qt, p_qs, lw.wq_pq, p_ds, lw.wq_ps, xb, x_q8, x_qs, x_q4, x_meta, q_dim, dim)
-            matvec_dispatch_packed(mut k, data, lw.wk_off, lw.wk_qt, p_qs, lw.wk_pq, p_ds, lw.wk_ps, xb, x_q8, x_qs, x_q4, x_meta, kv_dim, dim)
-            matvec_dispatch_packed(mut v, data, lw.wv_off, lw.wv_qt, p_qs, lw.wv_pq, p_ds, lw.wv_ps, xb, x_q8, x_qs, x_q4, x_meta, kv_dim, dim)
 
-            // 2b. Qwen3 Per-Head QK-RMSNorm -> NeoX Split-Half RoPE!
-            rmsnorm_heads(mut q, n_heads, head_dim, data, lw.q_norm_off, lw.q_norm_qt, eps)
-            rmsnorm_heads(mut k, n_kv_heads, head_dim, data, lw.k_norm_off, lw.k_norm_qt, eps)
-            rope_apply(mut q, n_heads, head_dim, pos, self.rope_cos, self.rope_sin)
-            rope_apply(mut k, n_kv_heads, head_dim, pos, self.rope_cos, self.rope_sin)
+            if lw.is_recr != 0 {
+                // --- Branch A: Gated DeltaNet Linear Attention ---
+                let rl = lw.recr_idx
+                if lw.wqkvz_pq >= 0 || lw.wqkv_pq >= 0 || lw.wz_pq >= 0 || lw.wba_pq >= 0 || lw.wbeta_pq >= 0 || lw.walpha_pq >= 0 {
+                    quantize_row_q8_0_fast(xb, 0, dim, mut x_qs, mut x_q4, mut x_meta)
+                } else {
+                    quantize_row_q8_0(xb, 0, dim, mut x_q8, 0)
+                }
 
-            // 2c. Append K, V to contiguous layer KV cache
-            let loff = l * max_seq * kv_dim
-            let kv_pos_off = loff + pos * kv_dim
-            var j: i64 = 0
-            while j + 16 <= kv_dim {
-                f32x16.load_vec(k, j).store_vec(mut kc, kv_pos_off + j)
-                f32x16.load_vec(v, j).store_vec(mut vc, kv_pos_off + j)
-                j += 16
-            }
-            while j < kv_dim {
-                kc[kv_pos_off + j] = k[j]
-                vc[kv_pos_off + j] = v[j]
-                j += 1
-            }
+                // QKV + Z projections (merged or separate)
+                var use_merged_z: i64 = 0
+                if lw.wqkvz_off >= 0 {
+                    use_merged_z = 1
+                    matvec_dispatch_packed(mut qkvz, data, lw.wqkvz_off, lw.wqkvz_qt, p_qs, lw.wqkvz_pq, p_ds, lw.wqkvz_ps, xb, x_q8, x_qs, x_q4, x_meta, ssm_conv_dim + ssm_val_dim, dim)
+                } else {
+                    matvec_dispatch_packed(mut qkvz, data, lw.wqkv_off, lw.wqkv_qt, p_qs, lw.wqkv_pq, p_ds, lw.wqkv_ps, xb, x_q8, x_qs, x_q4, x_meta, ssm_conv_dim, dim)
+                    matvec_dispatch_packed(mut z_sep, data, lw.wz_off, lw.wz_qt, p_qs, lw.wz_pq, p_ds, lw.wz_ps, xb, x_q8, x_qs, x_q4, x_meta, ssm_val_dim, dim)
+                }
 
-            // 2d. Grouped-Query Causal Self-Attention (`f32x16` SIMD Q·K & V weighted sum)
-            var h: i64 = 0
-            while h < n_heads {
-                let q_off = h * head_dim
-                let att_off = h * max_seq
-                let kv_h = (h / kv_mul) * head_dim
-                var t: i64 = 0
-                while t <= pos {
-                    let k_off = loff + t * kv_dim + kv_h
+                // Beta + Alpha gate projections (merged or separate)
+                var use_merged_ba: i64 = 0
+                if lw.wba_off >= 0 {
+                    use_merged_ba = 1
+                    matvec_dispatch_packed(mut ba_buf, data, lw.wba_off, lw.wba_qt, p_qs, lw.wba_pq, p_ds, lw.wba_ps, xb, x_q8, x_qs, x_q4, x_meta, ssm_dt_rank * 2, dim)
+                } else {
+                    matvec_dispatch_packed(mut ba_buf, data, lw.wbeta_off, lw.wbeta_qt, p_qs, lw.wbeta_pq, p_ds, lw.wbeta_ps, xb, x_q8, x_qs, x_q4, x_meta, ssm_dt_rank, dim)
+                    matvec_dispatch_packed(mut alpha_sep, data, lw.walpha_off, lw.walpha_qt, p_qs, lw.walpha_pq, p_ds, lw.walpha_ps, xb, x_q8, x_qs, x_q4, x_meta, ssm_dt_rank, dim)
+                }
+
+                // Fused causal depthwise Conv1D + state shift + SiLU over `qkvz[0..ssm_conv_dim]`
+                conv1d_silu_step(mut qkvz, mut conv_state, rl * (ssm_d_conv - 1) * ssm_conv_dim, conv_w, rl * ssm_d_conv * ssm_conv_dim, ssm_d_conv, ssm_conv_dim)
+
+                // Per-head L2 normalization on Q and K (`build_gdn_l2_norm`)
+                l2_norm_heads(mut qkvz, 0, ssm_n_group, ssm_d_state, eps)
+                l2_norm_heads(mut qkvz, ssm_key_dim, ssm_n_group, ssm_d_state, eps)
+
+                // Fused single-pass register-resident SIMD Gated DeltaNet state update & output
+                let s_layer_base = rl * ssm_dt_rank * ssm_d_state * ssm_d_state
+                if use_merged_ba != 0 {
+                    gated_delta_net_step(
+                        mut ssm_out_buf, mut ssm_state, s_layer_base,
+                        qkvz, 0, ssm_key_dim, ssm_key_dim * 2,
+                        ssm_dt, ssm_a, rl * ssm_dt_rank,
+                        ba_buf, 0, ba_buf, ssm_dt_rank,
+                        ssm_n_group, ssm_dt_rank, ssm_d_state
+                    )
+                } else {
+                    gated_delta_net_step(
+                        mut ssm_out_buf, mut ssm_state, s_layer_base,
+                        qkvz, 0, ssm_key_dim, ssm_key_dim * 2,
+                        ssm_dt, ssm_a, rl * ssm_dt_rank,
+                        ba_buf, 0, alpha_sep, 0,
+                        ssm_n_group, ssm_dt_rank, ssm_d_state
+                    )
+                }
+
+                // Fused per-head Gated RMSNorm: `rmsnorm(ssm_out_buf, ssm_norm, eps) * silu(z)`
+                if use_merged_z != 0 {
+                    rmsnorm_gated_heads(mut ssm_out_buf, qkvz, ssm_conv_dim, ssm_dt_rank, ssm_d_state, data, lw.ssm_norm_off, lw.ssm_norm_qt, eps)
+                } else {
+                    rmsnorm_gated_heads(mut ssm_out_buf, z_sep, 0, ssm_dt_rank, ssm_d_state, data, lw.ssm_norm_off, lw.ssm_norm_qt, eps)
+                }
+
+                // Linear-attention output projection (`xb2 = ssm_out @ ssm_out_buf`)
+                if lw.ssm_out_pq >= 0 {
+                    quantize_row_q8_0_fast(ssm_out_buf, 0, ssm_val_dim, mut x_qs, mut x_q4, mut x_meta)
+                } else if lw.ssm_out_qt == GGML_TYPE_Q4_0 || lw.ssm_out_qt == GGML_TYPE_Q8_0 {
+                    quantize_row_q8_0(ssm_out_buf, 0, ssm_val_dim, mut x_q8, 0)
+                }
+                matvec_dispatch_packed(mut xb2, data, lw.ssm_out_off, lw.ssm_out_qt, p_qs, lw.ssm_out_pq, p_ds, lw.ssm_out_ps, ssm_out_buf, x_q8, x_qs, x_q4, x_meta, dim, ssm_val_dim)
+            } else {
+                // --- Branch B: Gated Full Attention (QK-RMSNorm + Partial IMRoPE + Sigmoid Output Gate) ---
+                if lw.wq_pq >= 0 || lw.wk_pq >= 0 || lw.wv_pq >= 0 {
+                    quantize_row_q8_0_fast(xb, 0, dim, mut x_qs, mut x_q4, mut x_meta)
+                } else if lw.wq_qt == GGML_TYPE_Q4_0 || lw.wq_qt == GGML_TYPE_Q8_0 ||
+                    lw.wk_qt == GGML_TYPE_Q4_0 || lw.wk_qt == GGML_TYPE_Q8_0 ||
+                    lw.wv_qt == GGML_TYPE_Q4_0 || lw.wv_qt == GGML_TYPE_Q8_0
+                {
+                    quantize_row_q8_0(xb, 0, dim, mut x_q8, 0)
+                }
+                matvec_dispatch_packed(mut q_full, data, lw.wq_off, lw.wq_qt, p_qs, lw.wq_pq, p_ds, lw.wq_ps, xb, x_q8, x_qs, x_q4, x_meta, q_dim * 2, dim)
+                matvec_dispatch_packed(mut k, data, lw.wk_off, lw.wk_qt, p_qs, lw.wk_pq, p_ds, lw.wk_ps, xb, x_q8, x_qs, x_q4, x_meta, kv_dim, dim)
+                matvec_dispatch_packed(mut v, data, lw.wv_off, lw.wv_qt, p_qs, lw.wv_pq, p_ds, lw.wv_ps, xb, x_q8, x_qs, x_q4, x_meta, kv_dim, dim)
+
+                // Deinterleave `q_full` (`[Q_h (head_dim), Gate_h (head_dim)]` per head) into `q` and `q_gate`
+                var h: i64 = 0
+                while h < n_heads {
+                    let src_q = h * head_dim * 2
+                    let src_g = src_q + head_dim
+                    let dst_h = h * head_dim
                     var p: i64 = 0
-                    var vacc = f32x16.zero()
                     while p + 16 <= head_dim {
-                        vacc = f32x16.load_vec(q, q_off + p).fma(f32x16.load_vec(kc, k_off + p), vacc)
-                        p += 16
-                    }
-                    var sc = vacc.reduce_add()
-                    while p < head_dim {
-                        sc = math.fma(q[q_off + p], kc[k_off + p], sc)
-                        p += 1
-                    }
-                    att[att_off + t] = sc * inv_sqrt_hd
-                    t += 1
-                }
-                softmax_inplace(mut att, att_off, pos + 1)
-
-                // Weighted sum of V vectors into `xb[q_off .. q_off + head_dim]`
-                var p: i64 = 0
-                let z16 = f32x16.zero()
-                while p + 16 <= head_dim {
-                    z16.store_vec(mut xb, q_off + p)
-                    p += 16
-                }
-                while p < head_dim { xb[q_off + p] = 0.0; p += 1 }
-                t = 0
-                while t <= pos {
-                    let a = att[att_off + t]
-                    let va = f32x16.splat(a)
-                    let v_off = loff + t * kv_dim + kv_h
-                    p = 0
-                    while p + 16 <= head_dim {
-                        let cur = f32x16.load_vec(xb, q_off + p)
-                        va.fma(f32x16.load_vec(vc, v_off + p), cur).store_vec(mut xb, q_off + p)
+                        f32x16.load_vec(q_full, src_q + p).store_vec(mut q, dst_h + p)
+                        f32x16.load_vec(q_full, src_g + p).store_vec(mut q_gate, dst_h + p)
                         p += 16
                     }
                     while p < head_dim {
-                        xb[q_off + p] = math.fma(a, vc[v_off + p], xb[q_off + p])
+                        q[dst_h + p] = q_full[src_q + p]
+                        q_gate[dst_h + p] = q_full[src_g + p]
                         p += 1
                     }
-                    t += 1
+                    h += 1
                 }
-                h += 1
+
+                // Per-head QK-RMSNorm -> Partial NeoX/IMRoPE!
+                rmsnorm_heads(mut q, n_heads, head_dim, data, lw.q_norm_off, lw.q_norm_qt, eps)
+                rmsnorm_heads(mut k, n_kv_heads, head_dim, data, lw.k_norm_off, lw.k_norm_qt, eps)
+                rope_apply_partial(mut q, n_heads, head_dim, rope_dim, pos, self.rope_cos, self.rope_sin)
+                rope_apply_partial(mut k, n_kv_heads, head_dim, rope_dim, pos, self.rope_cos, self.rope_sin)
+
+                // Append K, V to compact full-attention layer KV cache
+                let loff = lw.kv_idx * max_seq * kv_dim
+                let kv_pos_off = loff + pos * kv_dim
+                var j: i64 = 0
+                while j + 16 <= kv_dim {
+                    f32x16.load_vec(k, j).store_vec(mut kc, kv_pos_off + j)
+                    f32x16.load_vec(v, j).store_vec(mut vc, kv_pos_off + j)
+                    j += 16
+                }
+                while j < kv_dim {
+                    kc[kv_pos_off + j] = k[j]
+                    vc[kv_pos_off + j] = v[j]
+                    j += 1
+                }
+
+                // Grouped-Query Causal Self-Attention (`f32x16` SIMD Q·K & V weighted sum)
+                h = 0
+                while h < n_heads {
+                    let q_off = h * head_dim
+                    let att_off = h * max_seq
+                    let kv_h = (h / kv_mul) * head_dim
+                    var t: i64 = 0
+                    while t <= pos {
+                        let k_off = loff + t * kv_dim + kv_h
+                        var p: i64 = 0
+                        var vacc = f32x16.zero()
+                        while p + 16 <= head_dim {
+                            vacc = f32x16.load_vec(q, q_off + p).fma(f32x16.load_vec(kc, k_off + p), vacc)
+                            p += 16
+                        }
+                        var sc = vacc.reduce_add()
+                        while p < head_dim {
+                            sc = math.fma(q[q_off + p], kc[k_off + p], sc)
+                            p += 1
+                        }
+                        att[att_off + t] = sc * inv_sqrt_hd
+                        t += 1
+                    }
+                    softmax_inplace(mut att, att_off, pos + 1)
+
+                    var p: i64 = 0
+                    let z16 = f32x16.zero()
+                    while p + 16 <= head_dim {
+                        z16.store_vec(mut xb, q_off + p)
+                        p += 16
+                    }
+                    while p < head_dim { xb[q_off + p] = 0.0; p += 1 }
+                    t = 0
+                    while t <= pos {
+                        let a = att[att_off + t]
+                        let va = f32x16.splat(a)
+                        let v_off = loff + t * kv_dim + kv_h
+                        p = 0
+                        while p + 16 <= head_dim {
+                            let cur = f32x16.load_vec(xb, q_off + p)
+                            va.fma(f32x16.load_vec(vc, v_off + p), cur).store_vec(mut xb, q_off + p)
+                            p += 16
+                        }
+                        while p < head_dim {
+                            xb[q_off + p] = math.fma(a, vc[v_off + p], xb[q_off + p])
+                            p += 1
+                        }
+                        t += 1
+                    }
+                    h += 1
+                }
+
+                // Per-head sigmoid output gate (`xb *= sigmoid(q_gate)`) -> Output projection (`W_o @ xb`)
+                mul_sigmoid_inplace(mut xb, q_gate, q_dim)
+                if lw.wo_pq >= 0 {
+                    quantize_row_q8_0_fast(xb, 0, q_dim, mut x_qs, mut x_q4, mut x_meta)
+                } else if lw.wo_qt == GGML_TYPE_Q4_0 || lw.wo_qt == GGML_TYPE_Q8_0 {
+                    quantize_row_q8_0(xb, 0, q_dim, mut x_q8, 0)
+                }
+                matvec_dispatch_packed(mut xb2, data, lw.wo_off, lw.wo_qt, p_qs, lw.wo_pq, p_ds, lw.wo_ps, xb, x_q8, x_qs, x_q4, x_meta, dim, q_dim)
             }
 
-            // 2e. Output projection + residual connection (`x += W_o @ xb`)
-            if lw.wo_pq >= 0 {
-                quantize_row_q8_0_fast(xb, 0, q_dim, mut x_qs, mut x_q4, mut x_meta)
-            } else if lw.wo_qt == GGML_TYPE_Q4_0 || lw.wo_qt == GGML_TYPE_Q8_0 {
-                quantize_row_q8_0(xb, 0, q_dim, mut x_q8, 0)
-            }
-            matvec_dispatch_packed(mut xb2, data, lw.wo_off, lw.wo_qt, p_qs, lw.wo_pq, p_ds, lw.wo_ps, xb, x_q8, x_qs, x_q4, x_meta, dim, q_dim)
+            // 2b. Attention residual add (`x += xb2`)
             var pi: i64 = 0
             while pi + 16 <= dim {
                 let s = f32x16.load_vec(x, pi) + f32x16.load_vec(xb2, pi)
@@ -2472,8 +3353,8 @@ impl Qwen3Model {
             }
             while pi < dim { x[pi] += xb2[pi]; pi += 1 }
 
-            // 2f. Pre-FFN RMSNorm + SwiGLU (`W_down @ (silu(W_gate @ xb) * (W_up @ xb))`)
-            rmsnorm(mut xb, x, data, lw.ffn_norm_off, lw.ffn_norm_qt, dim, eps)
+            // 2c. Post-attention RMSNorm + SwiGLU FFN (`W_down @ (silu(W_gate @ xb) * (W_up @ xb))`)
+            rmsnorm(mut xb, x, data, lw.post_norm_off, lw.post_norm_qt, dim, eps)
             if lw.wgate_pq >= 0 || lw.wup_pq >= 0 {
                 quantize_row_q8_0_fast(xb, 0, dim, mut x_qs, mut x_q4, mut x_meta)
             } else if lw.wgate_qt == GGML_TYPE_Q4_0 || lw.wgate_qt == GGML_TYPE_Q8_0 ||
@@ -2594,7 +3475,6 @@ impl Qwen3Model {
         while i < n { probs[i] = logits[i] * inv_t; i += 1 }
         softmax_inplace(mut probs, 0, n)
 
-        // Collect candidates above a tiny cutoff to sort quickly
         var c_ids = Vec[u32].with_capacity(64)
         var c_pr = Vec[f32].with_capacity(64)
         let cutoff = (1.0 - top_p) / (n as f64)
@@ -2607,7 +3487,6 @@ impl Qwen3Model {
             i += 1
         }
         if c_ids.len() == 0 { return self.sample_greedy() }
-        // Sort candidates descending by probability
         let nc = c_ids.len()
         i = 1
         while i < nc {
@@ -2623,7 +3502,6 @@ impl Qwen3Model {
             c_pr[j + 1] = kp
             i += 1
         }
-        // Truncate to nucleus `cum >= top_p`
         var cum: f64 = 0.0
         var last = nc - 1
         i = 0
@@ -2650,7 +3528,7 @@ impl Qwen3Model {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic GGUF v3 Model Synthesizer (for Zero-Download Demos & Tests)
+// Deterministic GGUF v3 Qwen3.5 Model Synthesizer (for Zero-Download Demos & Tests)
 // ---------------------------------------------------------------------------
 
 @inline
@@ -2687,26 +3565,69 @@ fn fill_ones(n: i64) -> Vec[f32] {
     out
 }
 
-/// Synthesizes a valid, self-contained GGUF v3 **Qwen3** model binary in `qtype` (`GGML_TYPE_F32`, `Q8_0`, or `Q4_0`).
-/// Includes Qwen3 per-head QK-RMSNorm (`attn_q_norm`/`attn_k_norm`), NeoX RoPE metadata, and BPE tokenizer metadata.
+fn fill_neg_decay(n: i64, seed0: i64) -> Vec[f32] {
+    var out = Vec[f32].zeroed(n)
+    var s = seed0
+    var i: i64 = 0
+    while i < n {
+        s = synth_next(s)
+        // Realistic negative `-exp(A_log)` in [-1.5, -0.25] for stable Gated DeltaNet decay
+        out[i] = -0.25 - math.fabs(synth_rng_f32(s, 1.25))
+        i += 1
+    }
+    out
+}
+
+/// Synthesizes a valid, self-contained GGUF v3 **Qwen3.5** hybrid model binary in `qtype` (`GGML_TYPE_F32`, `Q8_0`, or `Q4_0`).
+/// Emits genuine 3:1 Gated DeltaNet linear-attention layers + Gated Full-Attention layers (QK-RMSNorm, partial IMRoPE,
+/// sigmoid output gating) matching `llama.cpp`'s `qwen35` specification bit-for-bit.
 pub fn build_synthetic_gguf(
     vocab_size: i64, dim: i64, hidden_dim: i64, n_layers: i64,
     n_heads: i64, n_kv_heads: i64, max_seq: i64, qtype: i64, seed: i64
 ) -> Bytes {
     let head_dim = dim / n_heads
+    var rope_dim = head_dim / 2
+    if rope_dim < 8 { rope_dim = head_dim }
+    var full_interval: i64 = 4
+    if n_layers < 4 { full_interval = 2 }
+
+    let ssm_d_conv: i64 = 4
+    let ssm_d_state = head_dim
+    let ssm_n_group = n_kv_heads
+    let ssm_dt_rank = n_heads
+    let ssm_d_inner = ssm_d_state * ssm_dt_rank
+    let ssm_key_dim = ssm_d_state * ssm_n_group
+    let ssm_val_dim = ssm_d_inner
+    let ssm_conv_dim = ssm_key_dim * 2 + ssm_val_dim
+
+    let half = rope_dim / 2
+    var rope_sections = Vec[i64].with_capacity(4)
+    rope_sections.push((half + 2) / 3)
+    rope_sections.push((half + 1) / 3)
+    rope_sections.push(half / 3)
+    rope_sections.push(0)
+
     var w = GgufWriter.new()
-    w.kv_str("general.architecture", "qwen3")
-    w.kv_str("general.name", "grace-tiny-qwen3")
-    w.kv_u32("qwen3.embedding_length", dim)
-    w.kv_u32("qwen3.block_count", n_layers)
-    w.kv_u32("qwen3.attention.head_count", n_heads)
-    w.kv_u32("qwen3.attention.head_count_kv", n_kv_heads)
-    w.kv_u32("qwen3.attention.key_length", head_dim)
-    w.kv_u32("qwen3.attention.value_length", head_dim)
-    w.kv_u32("qwen3.feed_forward_length", hidden_dim)
-    w.kv_u32("qwen3.context_length", max_seq)
-    w.kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1.0e-6)
-    w.kv_f32("qwen3.rope.freq_base", 1000000.0)
+    w.kv_str("general.architecture", "qwen35")
+    w.kv_str("general.name", "grace-tiny-qwen35")
+    w.kv_u32("qwen35.embedding_length", dim)
+    w.kv_u32("qwen35.block_count", n_layers)
+    w.kv_u32("qwen35.attention.head_count", n_heads)
+    w.kv_u32("qwen35.attention.head_count_kv", n_kv_heads)
+    w.kv_u32("qwen35.attention.key_length", head_dim)
+    w.kv_u32("qwen35.attention.value_length", head_dim)
+    w.kv_u32("qwen35.feed_forward_length", hidden_dim)
+    w.kv_u32("qwen35.context_length", max_seq)
+    w.kv_f32("qwen35.attention.layer_norm_rms_epsilon", 1.0e-6)
+    w.kv_f32("qwen35.rope.freq_base", 10000000.0)
+    w.kv_u32("qwen35.rope.dimension_count", rope_dim)
+    w.kv_i32_array("qwen35.rope.dimension_sections", rope_sections)
+    w.kv_u32("qwen35.full_attention_interval", full_interval)
+    w.kv_u32("qwen35.ssm.conv_kernel", ssm_d_conv)
+    w.kv_u32("qwen35.ssm.inner_size", ssm_d_inner)
+    w.kv_u32("qwen35.ssm.state_size", ssm_d_state)
+    w.kv_u32("qwen35.ssm.time_step_rank", ssm_dt_rank)
+    w.kv_u32("qwen35.ssm.group_count", ssm_n_group)
     w.kv_str("tokenizer.ggml.model", "llama")
     w.kv_u32("tokenizer.ggml.bos_token_id", 1)
     w.kv_u32("tokenizer.ggml.eos_token_id", 2)
@@ -2725,7 +3646,6 @@ pub fn build_synthetic_gguf(
         scores.push(-10.0)
         ch += 1
     }
-    // Add common English/systems subword merges with higher BPE scores
     var words = StrVec.with_capacity(32)
     words.push("\xe2\x96\x81the"); words.push("\xe2\x96\x81grace"); words.push("\xe2\x96\x81simd")
     words.push("\xe2\x96\x81vector"); words.push("\xe2\x96\x81search"); words.push("\xe2\x96\x81local")
@@ -2749,24 +3669,38 @@ pub fn build_synthetic_gguf(
     w.kv_f32_array("tokenizer.ggml.scores", scores)
 
     let scale = 0.5 / math.sqrt(dim as f64)
-    let kv_dim = (dim / n_heads) * n_kv_heads
+    let kv_dim = head_dim * n_kv_heads
+    let q_dim = head_dim * n_heads
     var s = seed + 17
 
     w.add_tensor("token_embd.weight", dim, vocab_size, qtype, fill_matrix(vocab_size * dim, 0.35, s))
     s += 101
     var l: i64 = 0
     while l < n_layers {
+        let is_recr = ((l + 1) % full_interval) != 0
         w.add_tensor(layer_tname("blk.", l, ".attn_norm.weight"), dim, 0, GGML_TYPE_F32, fill_ones(dim))
-        w.add_tensor(layer_tname("blk.", l, ".attn_q_norm.weight"), head_dim, 0, GGML_TYPE_F32, fill_ones(head_dim))
-        w.add_tensor(layer_tname("blk.", l, ".attn_k_norm.weight"), head_dim, 0, GGML_TYPE_F32, fill_ones(head_dim))
-        w.add_tensor(layer_tname("blk.", l, ".attn_q.weight"), dim, dim, qtype, fill_matrix(dim * dim, scale, s + l * 97 + 1))
-        w.add_tensor(layer_tname("blk.", l, ".attn_k.weight"), dim, kv_dim, qtype, fill_matrix(kv_dim * dim, scale, s + l * 97 + 2))
-        w.add_tensor(layer_tname("blk.", l, ".attn_v.weight"), dim, kv_dim, qtype, fill_matrix(kv_dim * dim, scale, s + l * 97 + 3))
-        w.add_tensor(layer_tname("blk.", l, ".attn_output.weight"), dim, dim, qtype, fill_matrix(dim * dim, scale, s + l * 97 + 4))
-        w.add_tensor(layer_tname("blk.", l, ".ffn_norm.weight"), dim, 0, GGML_TYPE_F32, fill_ones(dim))
-        w.add_tensor(layer_tname("blk.", l, ".ffn_gate.weight"), dim, hidden_dim, qtype, fill_matrix(hidden_dim * dim, scale, s + l * 97 + 5))
-        w.add_tensor(layer_tname("blk.", l, ".ffn_up.weight"), dim, hidden_dim, qtype, fill_matrix(hidden_dim * dim, scale, s + l * 97 + 6))
-        w.add_tensor(layer_tname("blk.", l, ".ffn_down.weight"), hidden_dim, dim, qtype, fill_matrix(dim * hidden_dim, scale, s + l * 97 + 7))
+        if is_recr {
+            // Gated DeltaNet linear-attention layer (merged qkv_gate + beta_alpha matching llama.cpp converter!)
+            w.add_tensor(layer_tname("blk.", l, ".attn_qkv_gate.weight"), dim, ssm_conv_dim + ssm_val_dim, qtype, fill_matrix((ssm_conv_dim + ssm_val_dim) * dim, scale, s + l * 131 + 1))
+            w.add_tensor(layer_tname("blk.", l, ".ssm_conv1d.weight"), ssm_d_conv, ssm_conv_dim, GGML_TYPE_F32, fill_matrix(ssm_d_conv * ssm_conv_dim, 0.35, s + l * 131 + 2))
+            w.add_tensor(layer_tname("blk.", l, ".ssm_dt.bias"), ssm_dt_rank, 0, GGML_TYPE_F32, fill_matrix(ssm_dt_rank, 0.25, s + l * 131 + 3))
+            w.add_tensor(layer_tname("blk.", l, ".ssm_a"), ssm_dt_rank, 0, GGML_TYPE_F32, fill_neg_decay(ssm_dt_rank, s + l * 131 + 4))
+            w.add_tensor(layer_tname("blk.", l, ".ssm_beta_alpha.weight"), dim, ssm_dt_rank * 2, qtype, fill_matrix(ssm_dt_rank * 2 * dim, scale, s + l * 131 + 5))
+            w.add_tensor(layer_tname("blk.", l, ".ssm_norm.weight"), ssm_d_state, 0, GGML_TYPE_F32, fill_ones(ssm_d_state))
+            w.add_tensor(layer_tname("blk.", l, ".ssm_out.weight"), ssm_val_dim, dim, qtype, fill_matrix(dim * ssm_val_dim, scale, s + l * 131 + 6))
+        } else {
+            // Gated Full-Attention layer (QK-RMSNorm + interleaved [Q|Gate] attn_q + partial IMRoPE)
+            w.add_tensor(layer_tname("blk.", l, ".attn_q_norm.weight"), head_dim, 0, GGML_TYPE_F32, fill_ones(head_dim))
+            w.add_tensor(layer_tname("blk.", l, ".attn_k_norm.weight"), head_dim, 0, GGML_TYPE_F32, fill_ones(head_dim))
+            w.add_tensor(layer_tname("blk.", l, ".attn_q.weight"), dim, q_dim * 2, qtype, fill_matrix(q_dim * 2 * dim, scale, s + l * 131 + 1))
+            w.add_tensor(layer_tname("blk.", l, ".attn_k.weight"), dim, kv_dim, qtype, fill_matrix(kv_dim * dim, scale, s + l * 131 + 2))
+            w.add_tensor(layer_tname("blk.", l, ".attn_v.weight"), dim, kv_dim, qtype, fill_matrix(kv_dim * dim, scale, s + l * 131 + 3))
+            w.add_tensor(layer_tname("blk.", l, ".attn_output.weight"), q_dim, dim, qtype, fill_matrix(dim * q_dim, scale, s + l * 131 + 4))
+        }
+        w.add_tensor(layer_tname("blk.", l, ".post_attention_norm.weight"), dim, 0, GGML_TYPE_F32, fill_ones(dim))
+        w.add_tensor(layer_tname("blk.", l, ".ffn_gate.weight"), dim, hidden_dim, qtype, fill_matrix(hidden_dim * dim, scale, s + l * 131 + 7))
+        w.add_tensor(layer_tname("blk.", l, ".ffn_up.weight"), dim, hidden_dim, qtype, fill_matrix(hidden_dim * dim, scale, s + l * 131 + 8))
+        w.add_tensor(layer_tname("blk.", l, ".ffn_down.weight"), hidden_dim, dim, qtype, fill_matrix(dim * hidden_dim, scale, s + l * 131 + 9))
         l += 1
     }
     w.add_tensor("output_norm.weight", dim, 0, GGML_TYPE_F32, fill_ones(dim))

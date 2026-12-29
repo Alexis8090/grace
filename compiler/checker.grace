@@ -415,6 +415,11 @@ fn chk_infer_expr_tname(e: i64) -> str {
         }
         return ""
     }
+    if k == NK_BINARY {
+        let lt = chk_infer_expr_tname(g_n_i1[e])
+        if chk_is_simd_type_name(lt) { return lt }
+        return chk_infer_expr_tname(g_n_i2[e])
+    }
     if k == NK_METHOD_CALL {
         let r: i64 = g_n_i0[e]
         let mth = g_n_s0.get(e)
@@ -439,6 +444,26 @@ fn chk_infer_expr_tname(e: i64) -> str {
         let rt_rec = chk_infer_expr_tname(r)
         if str.eq(mth, "window") && str.eq(rt_rec, "App") { return "Window" }
         if str.eq(rt_rec, "Style") || str.eq(rt_rec, "Color") { return rt_rec }
+        if chk_is_simd_type_name(rt_rec) {
+            if str.eq(mth, "to_f32x8") { return "f32x8" }
+            if str.eq(mth, "to_f32x16") { return "f32x16" }
+            if str.eq(mth, "to_i32x8") { return "i32x8" }
+            if str.eq(mth, "to_i32x16") { return "i32x16" }
+            if str.eq(mth, "as_f32x8") { return "f32x8" }
+            if str.eq(mth, "as_f32x16") { return "f32x16" }
+            if str.eq(mth, "concat") {
+                if str.eq(rt_rec, "u8x16") { return "u8x32" }
+                if str.eq(rt_rec, "f32x8") { return "f32x16" }
+            }
+            if !str.eq(mth, "store") && !str.eq(mth, "store_vec") && !str.eq(mth, "reduce_add") &&
+               !str.eq(mth, "reduce_min") && !str.eq(mth, "reduce_max") && !str.eq(mth, "lane") &&
+               !str.eq(mth, "dot_i8") && !str.eq(mth, "dot_u8_i8") && !str.eq(mth, "sum_i8") &&
+               !str.eq(mth, "dot_i8_vec") && !str.eq(mth, "dot_u8_i8_vec") &&
+               !str.eq(mth, "dot_i8_vec16") && !str.eq(mth, "dot_u8_i8_vec16")
+            {
+                return rt_rec
+            }
+        }
         return ""
     }
     ""
@@ -1112,6 +1137,9 @@ fn dbm_prescan_loop_mutations(node: i64, limit: i64) {
                 g_loc_lt_len.set(idx, "")
                 g_loc_headroom[idx] = 0
                 g_loc_len_of.set(idx, "")
+            } else if g_n_kind[target] == NK_INDEX {
+                // Element write `arr[i] = v` never alters `arr.len()`
+                dbm_invalidate_borrowed_targets(idx)
             } else {
                 dbm_invalidate_var_slot(idx)
                 dbm_invalidate_borrowed_targets(idx)
@@ -1132,12 +1160,13 @@ fn dbm_prescan_loop_mutations(node: i64, limit: i64) {
             }
         }
         dbm_prescan_loop_mutations(recv, limit)
+        let is_simd_inplace_store = (str.eq(mname, "store") || str.eq(mname, "store_vec")) && chk_is_simd_type_name(chk_infer_expr_tname(recv))
         let n = ast_clen(node)
         var i: i64 = 0
         while i < n {
             let arg = ast_child(node, i)
             let av: i64 = g_n_i0[arg]
-            if g_n_i1[arg] == PM_MUT {
+            if g_n_i1[arg] == PM_MUT && !is_simd_inplace_store {
                 let arn = root_place_name(av)
                 let aidx = loc_find(arn)
                 if aidx >= 0 && aidx < limit {
@@ -1512,8 +1541,10 @@ fn is_expr_nonzero(e: i64) -> bool {
 // Check if span `[index .. index + width)` on `base` is DBM-proved in bounds!
 fn try_prove_span(id: i64, base: i64, index: i64, width: i64) {
     if base < 0 || index < 0 || width <= 0 { return }
-    if g_n_kind[base] != NK_PATH { return }
-    let vname = g_n_s0.get(base)
+    var b: i64 = base
+    if g_n_kind[b] == NK_UNARY && g_n_i0[b] == UOP_MUT { b = g_n_i1[b] }
+    if b < 0 || g_n_kind[b] != NK_PATH { return }
+    let vname = g_n_s0.get(b)
     if g_n_kind[index] == NK_PATH {
         let idx = loc_find(g_n_s0.get(index))
         if idx >= 0 {
@@ -2319,7 +2350,9 @@ fn check_expr(e: i64, discarded: bool) {
             } else if amode == PM_MUT {
                 check_place_mutable(aval, g_n_start[aval], g_n_end[aval])
                 check_active_borrows(aval, false, g_n_start[aval], g_n_end[aval])
-                dbm_invalidate_var(root_place_name(aval))
+                if !(recv_ty == TY_SIMD && (str.eq(mname, "store") || str.eq(mname, "store_vec"))) {
+                    dbm_invalidate_var(root_place_name(aval))
+                }
             }
             i += 1
         }
