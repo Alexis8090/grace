@@ -580,6 +580,15 @@ pub fn grace_bytes_push(b: i64, byte: i64) {
     __mem.store_i64(b, 8, len + 1)
 }
 
+pub fn grace_bytes_pop(b: i64) -> i64 {
+    if b == 0 { return 0 }
+    let len = __mem.load_i64(b, 8)
+    if len <= 0 { return 0 }
+    let nlen = len - 1
+    __mem.store_i64(b, 8, nlen)
+    __mem.load_u8(__mem.load_i64(b, 0), nlen)
+}
+
 pub fn grace_bytes_push_str(b: i64, s: i64) {
     if b == 0 || s == 0 { return }
     let n = rt_cstr_len(s)

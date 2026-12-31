@@ -425,6 +425,35 @@ fn mono_trait_key_str(trait_node: i64) -> str {
     mod_mangle(mid, nm)
 }
 
+fn mono_resolve_decl_for_ty(ty: i64, cur_mod: i64) -> i64 {
+    if ty < 0 { return -1 }
+    let full_sym: i64 = g_n_sym0[ty]
+    let last_sym: i64 = g_n_sym1[ty]
+    let tmod: i64 = g_n_mod[ty]
+    if tmod >= 0 {
+        let nid = mono_resolve_decl_in(tmod, full_sym, last_sym)
+        if nid >= 0 { return nid }
+    }
+    if tmod != cur_mod {
+        return mono_resolve_decl_in(cur_mod, full_sym, last_sym)
+    }
+    -1
+}
+
+fn mono_resolve_trait_for_ty(ty: i64, cur_mod: i64) -> i64 {
+    if ty < 0 { return -1 }
+    let full_sym: i64 = g_n_sym0[ty]
+    let tmod: i64 = g_n_mod[ty]
+    if tmod >= 0 {
+        let tn = mono_resolve_trait_in(tmod, full_sym)
+        if tn >= 0 { return tn }
+    }
+    if tmod != cur_mod {
+        return mono_resolve_trait_in(cur_mod, full_sym)
+    }
+    -1
+}
+
 fn mono_is_struct_ty(ty: i64, cur_mod: i64) -> i64 {
     if ty < 0 { return -1 }
     var t = ty
@@ -432,15 +461,15 @@ fn mono_is_struct_ty(ty: i64, cur_mod: i64) -> i64 {
     if t < 0 || g_n_kind[t] != NK_TY_PATH || ast_clen(t) > 0 { return -1 }
     let last_sym: i64 = g_n_sym1[t]
     if (sym_flags(last_sym) & (SYMF_PRIM_ANY | SYMF_SIMD | SYMF_BUILTIN_NS)) != 0 { return -1 }
-    let by_s = g_m_struct_by_sym.get_or(last_sym, -1)
-    if by_s >= 0 { return by_s }
-    let nid = mono_resolve_decl_in(cur_mod, g_n_sym0[t], last_sym)
+    let nid = mono_resolve_decl_for_ty(t, cur_mod)
     if nid >= 0 && g_n_kind[nid] == NK_STRUCT && !g_m_is_gen_tmpl.contains(nid) {
         if ast_clen(nid) == 0 && (sym_flags(g_n_sym0[nid]) & (SYMF_BUILTIN_NS | SYMF_MOD_OWNED_RT)) != 0 {
             return -1
         }
         return nid
     }
+    let by_s = g_m_struct_by_sym.get_or(last_sym, -1)
+    if by_s >= 0 { return by_s }
     -1
 }
 
@@ -450,12 +479,12 @@ fn mono_is_enum_ty(ty: i64, cur_mod: i64) -> i64 {
     if g_n_kind[t] == NK_TY_REF { t = g_n_i1[t] }
     if t < 0 || g_n_kind[t] != NK_TY_PATH || ast_clen(t) > 0 { return -1 }
     let last_sym: i64 = g_n_sym1[t]
-    let by_e = g_m_enum_by_sym.get_or(last_sym, -1)
-    if by_e >= 0 { return by_e }
-    let nid = mono_resolve_decl_in(cur_mod, g_n_sym0[t], last_sym)
+    let nid = mono_resolve_decl_for_ty(t, cur_mod)
     if nid >= 0 && g_n_kind[nid] == NK_ENUM && !g_m_is_gen_tmpl.contains(nid) {
         return nid
     }
+    let by_e = g_m_enum_by_sym.get_or(last_sym, -1)
+    if by_e >= 0 { return by_e }
     -1
 }
 
@@ -516,13 +545,13 @@ fn mono_mangle_ty(ty: i64, cur_mod: i64) -> str {
         let full_sym: i64 = g_n_sym0[ty]
         var base = sym_str(last_sym)
         if ast_is_dyn_ty(ty) {
-            let tn = mono_resolve_trait_in(cur_mod, full_sym)
+            let tn = mono_resolve_trait_for_ty(ty, cur_mod)
             if tn >= 0 {
                 return str.concat("__dyn_", mono_trait_key_str(tn))
             }
             return str.concat("__dyn_", base)
         }
-        let nid = mono_resolve_decl_in(cur_mod, full_sym, last_sym)
+        let nid = mono_resolve_decl_for_ty(ty, cur_mod)
         if nid >= 0 && g_n_mod[nid] > 0 && g_mod_pfx_empty[g_n_mod[nid]] == 0 {
             let b = sym_str(g_n_sym0[nid])
             if !str.starts_with(b, "__mono_") && !str.starts_with(b, "__dyn_") {
@@ -1399,7 +1428,7 @@ fn mono_subst_ty_inner(ty: i64, cur_mod: i64, snames: Vec, stys: Vec) -> i64 {
 
         // 2. `dyn Trait` -> concrete `__dyn_<Trait>` struct type
         if ast_is_dyn_ty(ty) {
-            let tn = mono_resolve_trait_in(cur_mod, full_sym)
+            let tn = mono_resolve_trait_for_ty(ty, cur_mod)
             if tn >= 0 {
                 let dsym = mono_ensure_dyn_struct(tn)
                 return mono_make_ty_path(dsym, st, en)
@@ -1425,7 +1454,7 @@ fn mono_subst_ty_inner(ty: i64, cur_mod: i64, snames: Vec, stys: Vec) -> i64 {
         }
 
         // 4. Generic type instantiation (`Box[T]`, `Pair[A, B]`, `Maybe[T]`, generic alias)
-        let decl = mono_resolve_decl_in(cur_mod, full_sym, last_sym)
+        let decl = mono_resolve_decl_for_ty(ty, cur_mod)
         if decl >= 0 {
             let dk: i64 = g_n_kind[decl]
             let dmid: i64 = g_n_mod[decl]
@@ -1531,9 +1560,9 @@ fn mono_ty_is_must(ty: i64, cur_mod: i64, depth: i64) -> bool {
         if last_sym == SYM_VEC && ast_clen(ty) >= 1 {
             return mono_ty_is_must(ast_child(ty, 0), cur_mod, depth + 1)
         }
-        var nid = g_m_struct_by_sym.get_or(last_sym, -1)
+        var nid = mono_resolve_decl_for_ty(ty, cur_mod)
+        if nid < 0 { nid = g_m_struct_by_sym.get_or(last_sym, -1) }
         if nid < 0 { nid = g_m_enum_by_sym.get_or(last_sym, -1) }
-        if nid < 0 { nid = mono_resolve_decl_in(cur_mod, full_sym, last_sym) }
         if nid >= 0 && (g_n_kind[nid] == NK_STRUCT || g_n_kind[nid] == NK_ENUM) {
             return (g_n_i0[nid] & STRUCT_MUST) != 0
         }
@@ -2176,9 +2205,13 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
         let msym: i64 = g_n_sym1[e]
         if msym > 0 {
             let full = sym_concat_dot(msym, ssym)
-            return ast_new_sym(NK_TY_PATH, g_n_start[e], g_n_end[e], 0, 0, 0, 0, full, ssym)
+            let tid = ast_new_sym(NK_TY_PATH, g_n_start[e], g_n_end[e], 0, 0, 0, 0, full, ssym)
+            g_n_mod[tid] = cur_mod
+            return tid
         }
-        return mono_make_ty_path(ssym, g_n_start[e], g_n_end[e])
+        let tid = mono_make_ty_path(ssym, g_n_start[e], g_n_end[e])
+        g_n_mod[tid] = cur_mod
+        return tid
     }
 
     if k == NK_TUPLE {

@@ -725,6 +725,7 @@ fn ml_init_syms() {
     ml_reg_mfl("slice_hash", MF_BYTES_I64_MTH)
     ml_reg_mfl("slice_parse_i64", MF_BYTES_I64_MTH)
     ml_reg_mfl("find_byte", MF_BYTES_I64_MTH)
+    ml_reg_mfl("pop", MF_BYTES_I64_MTH)
 
     let lim = sym_count()
     while g_ml_fast_type_lk.len() < lim { g_ml_fast_type_lk.push(0) }
