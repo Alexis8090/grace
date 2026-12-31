@@ -1152,6 +1152,8 @@ test "package.grace manifest, local path deps, git third-party deps, and grace.l
     var g1 = StrVec.new(); g1.push("git"); g1.push("init"); g1.push("-q"); assert(sys.exec_capture(g1) == 0)
     var g2 = StrVec.new(); g2.push("git"); g2.push("config"); g2.push("user.email"); g2.push("t@g.dev"); assert(sys.exec_capture(g2) == 0)
     var g3 = StrVec.new(); g3.push("git"); g3.push("config"); g3.push("user.name"); g3.push("Grace"); assert(sys.exec_capture(g3) == 0)
+    var g3a = StrVec.new(); g3a.push("git"); g3a.push("config"); g3a.push("commit.gpgsign"); g3a.push("false"); assert(sys.exec_capture(g3a) == 0)
+    var g3b = StrVec.new(); g3b.push("git"); g3b.push("config"); g3b.push("tag.gpgsign"); g3b.push("false"); assert(sys.exec_capture(g3b) == 0)
     var g4 = StrVec.new(); g4.push("git"); g4.push("add"); g4.push("."); assert(sys.exec_capture(g4) == 0)
     var g5 = StrVec.new(); g5.push("git"); g5.push("commit"); g5.push("-q"); g5.push("-m"); g5.push("v1"); assert(sys.exec_capture(g5) == 0)
     var g6 = StrVec.new(); g6.push("git"); g6.push("tag"); g6.push("v1.0.0"); assert(sys.exec_capture(g6) == 0)

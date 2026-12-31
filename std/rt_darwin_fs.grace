@@ -6,7 +6,7 @@ use std.str
 use std.rt_core
 use std.rt_arch.{ARCH_ARM64}
 use std.rt_darwin_abi.{DARWIN_IS_IOS}
-use std.rt_alloc.{g_rt_argc, g_rt_argv, g_rt_envp, grace_rt_set_args, grace_alloc, grace_free}
+use std.rt_alloc.{g_rt_argc, g_rt_argv, g_rt_envp, grace_rt_set_args, grace_alloc, grace_free, grace_trap}
 use std.rt_os.{os_write_all, os_exit, os_monotonic_ns, os_sleep_ns}
 use std.rt_common.{RT_I64_MAX}
 use std.rt_posix_paths.*
@@ -740,15 +740,22 @@ fn valid_env_key(name: str) -> bool {
 
 pub fn grace_sys_env(name: str) -> str {
     if !valid_env_key(name) { return dup_str("") }
+    if rt_core.grace_cap_env_check(__mem.ptr_of(name)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("environment variable key blocked by env.allow_keys"))
+    }
     lock_spawn()
     defer { unlock_spawn() }
     copy_cstr(getenv(__mem.ptr_of(name)))
 }
 
 pub fn grace_sys_has_env(name: str) -> i64 {
+    if !valid_env_key(name) { return 0 }
+    if rt_core.grace_cap_env_check(__mem.ptr_of(name)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("environment variable key blocked by env.allow_keys"))
+    }
     lock_spawn()
     defer { unlock_spawn() }
-    if valid_env_key(name) && getenv(__mem.ptr_of(name)) != 0 { return 1 }
+    if getenv(__mem.ptr_of(name)) != 0 { return 1 }
     0
 }
 
@@ -1056,6 +1063,9 @@ const REDIRECT_NULL: i64 = -2
 fn spawn_process(argv: StrVec, env: Bytes, dir: str, input: i64, output: i64, err: i64) -> i64 {
     if argv.len() == 0 { return -1 }
     let program = argv.get(0)
+    if rt_core.grace_cap_proc_check(__mem.ptr_of(program)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("process binary blocked by proc.allow_bins"))
+    }
     let exe = if str.contains(program, "/") { program } else { grace_sys_find_in_path(program) }
     if str.len(exe) == 0 { return -127 }
     let args = pack_cstr_array(argv)

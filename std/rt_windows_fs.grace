@@ -851,6 +851,10 @@ fn env_key(name: str) -> i64 {
 }
 
 pub fn grace_sys_env(name: str) -> str {
+    if str.len(name) == 0 || str.contains(name, "=") { return dup_str("") }
+    if rt_core.grace_cap_env_check(__mem.ptr_of(name)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("environment variable key blocked by env.allow_keys"))
+    }
     let key = env_key(name)
     if key == 0 { return dup_str("") }
     var cap = win_u32(GetEnvironmentVariableW(key, 0, 0))
@@ -868,6 +872,10 @@ pub fn grace_sys_env(name: str) -> str {
 }
 
 pub fn grace_sys_has_env(name: str) -> i64 {
+    if str.len(name) == 0 || str.contains(name, "=") { return 0 }
+    if rt_core.grace_cap_env_check(__mem.ptr_of(name)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("environment variable key blocked by env.allow_keys"))
+    }
     let key = env_key(name)
     if key == 0 { return 0 }
     // A zero-size query returns the required size including the terminator,
@@ -1266,6 +1274,9 @@ fn spawn_process(argv: StrVec, input: i64, output: i64, errors: i64) -> i64 {
     if argv.len() == 0 { return -1 }
     let program = argv.get(0)
     if str.len(program) == 0 || str.contains(program, "\"") { return -1 }
+    if rt_core.grace_cap_proc_check(__mem.ptr_of(program)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("process binary blocked by proc.allow_bins"))
+    }
     let line = command_line(argv)
     let cmd = win_utf8_to_utf16(__mem.ptr_of(line))
     if cmd == 0 { return -1 }
