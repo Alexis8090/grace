@@ -383,3 +383,54 @@ JSValue c_invoke_take7(Take7Fn fn, JSValue v, int64_t after) {
 
     let _ = fs.remove_all(tmp)
 }
+
+fn wrap_ldiv(n: i64, d: i64) -> LDivT {
+    ldiv(n, d)
+}
+
+fn wrap_div(n: i32, d: i32) -> DivT {
+    div(n, d)
+}
+
+fn wrap_cfunc_ind(f: extern "C" fn(i64, JSValue, i32, i64) -> JSValue, u: i64, tag: i64) -> JSValue {
+    f(10, JSValue { u: u, tag: tag }, 2, 5)
+}
+
+fn clobber_stack(depth: i64) -> i64 {
+    if depth <= 0 { return 1 }
+    var a = depth * 3 + 7
+    var b = depth * 5 + 11
+    a + b + clobber_stack(depth - 1)
+}
+
+test "C ABI struct return escapes cleanly from Grace wrappers and survives loops/discards" {
+    let r1 = wrap_ldiv(10000000007, 100)
+    let r2 = wrap_div(123, 10)
+    let r3 = wrap_cfunc_ind(my_js_cfunc, 1000, 7)
+    // Clobber stack frames deeply to catch any dangling stack allocation.
+    let c = clobber_stack(32)
+    assert c > 0
+    assert r1.quot == 100000000 && r1.rem == 7
+    assert r2.quot == 12 && r2.rem == 3
+    assert r3.u == 1015 && r3.tag == 9
+
+    // Discarded 9..16B struct return must preserve pair-ret slot across the call.
+    let _ = ldiv(55, 6)
+    let h = Handler { call: my_js_cfunc }
+    let _ = (h.call)(1, JSValue { u: 2, tag: 3 }, 4, 5)
+
+    // Loop pushing returned C-ABI structs must yield distinct non-aliasing slots.
+    var items = Vec[LDivT].new()
+    var i: i64 = 1
+    while i <= 8 {
+        items.push(wrap_ldiv(i * 100 + i, 10))
+        i += 1
+    }
+    assert clobber_stack(16) > 0
+    i = 1
+    while i <= 8 {
+        let it = items[i - 1]
+        assert it.quot == i * 10 && it.rem == i
+        i += 1
+    }
+}

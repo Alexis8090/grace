@@ -2302,7 +2302,9 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
                     if blv < 0 { blv = intern_lv_slow(mut res, m, vb) }
                     res.vreg_uses[vb] = res.vreg_uses[vb] + 1
                     if (op_mask & 2) != 0 {
-                        let use_end = if (flags & 16) != 0 && (op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT) { p + 2 } else { p }
+                        let is_pair_ret_slot = (flags & 16) != 0 && (op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT)
+                        let use_end = if is_pair_ret_slot { p + 2 } else { p }
+                        if is_pair_ret_slot { res.iv_cross_call[blv] = 1 }
                         if p < res.iv_start[blv] { res.iv_start[blv] = p }
                         if use_end > res.iv_end[blv] { res.iv_end[blv] = use_end }
                         res.iv_weight[blv] = res.iv_weight[blv] + lw

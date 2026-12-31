@@ -9338,7 +9338,7 @@ fn ml_emit_direct_fn_call_sym(mut ml: MlCtx, mut m: MirMod, ms: i64, vals: Vec[i
         var rslot: i64 = -1
         if cabi_rsz >= 9 {
             call_rty = MT_VOID
-            rslot = ml_alloc_slot(mut ml, mut m, 16, 8)
+            rslot = ml_emit_alloc_struct(mut ml, mut m, 16)
         } else if cabi_rsz >= 1 {
             call_rty = MT_I64
             dst = mir_new_vreg(mut m, MT_I64)
@@ -9365,7 +9365,7 @@ fn ml_emit_direct_fn_call_sym(mut ml: MlCtx, mut m: MirMod, ms: i64, vals: Vec[i
             return rslot
         }
         if cabi_rsz >= 1 {
-            rslot = ml_alloc_slot(mut ml, mut m, 8, 8)
+            rslot = ml_emit_alloc_struct(mut ml, mut m, 8)
             let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_VOID, MW_I64, -1, rslot, dst, -1, 0)
             return rslot
         }
@@ -9519,7 +9519,7 @@ fn ml_emit_cfn_call_ex(mut ml: MlCtx, mut m: MirMod, fn_v: i64, vals: Vec[i64], 
     var rslot: i64 = -1
     if cabi_rsz >= 9 {
         call_rty = MT_VOID
-        rslot = ml_alloc_slot(mut ml, mut m, 16, 8)
+        rslot = ml_emit_alloc_struct(mut ml, mut m, 16)
     } else if cabi_rsz >= 1 {
         call_rty = MT_I64
         dst = mir_new_vreg(mut m, MT_I64)
@@ -9540,7 +9540,7 @@ fn ml_emit_cfn_call_ex(mut ml: MlCtx, mut m: MirMod, fn_v: i64, vals: Vec[i64], 
         return rslot
     }
     if cabi_rsz >= 1 {
-        rslot = ml_alloc_slot(mut ml, mut m, 8, 8)
+        rslot = ml_emit_alloc_struct(mut ml, mut m, 8)
         let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_VOID, MW_I64, -1, rslot, dst, -1, 0)
         return rslot
     }
@@ -12705,7 +12705,7 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
         while pi < pcnt {
             let psz = g_ml_cabi_pinfo_pool[cabi_poff + pi]
             if psz > 0 {
-                let slot = ml_alloc_slot(mut ml, mut m, if psz <= 8 { 8 } else { 16 }, 8)
+                let slot = ml_emit_alloc_struct(mut ml, mut m, if psz <= 8 { 8 } else { 16 })
                 let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_VOID, MW_I64, -1, slot, cabi_w0[pi], -1, 0)
                 if psz > 8 {
                     let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_VOID, MW_I64, -1, slot, cabi_w1[pi], -1, 8)
