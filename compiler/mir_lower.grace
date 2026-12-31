@@ -1790,6 +1790,14 @@ fn ml_lk_to_mty(lk: i64) -> i64 {
     MT_I64
 }
 
+fn ml_is_std_handle_decl(nid: i64, sym: i64) -> bool {
+    if nid < 0 || g_n_kind[nid] != NK_STRUCT { return false }
+    if ml_lk_from_sym(sym) == LK_SCALAR { return false }
+    let dmod = g_n_mod[nid]
+    if dmod < 0 { return true }
+    str.starts_with(g_mod_key.get(dmod), "std.")
+}
+
 fn ml_type_node_to_mty(mut ml: MlCtx, ty: i64) -> i64 {
     if ty < 0 { return MT_VOID }
     let k: i64 = g_n_kind[ty]
@@ -1802,11 +1810,17 @@ fn ml_type_node_to_mty(mut ml: MlCtx, ty: i64) -> i64 {
         if lsym == MS_F64 { return MT_F64 }
         if lsym == MS_F32 { return MT_F32 }
         if lsym == MS_BOOL { return MT_BOOL }
-        let lk = ml_lk_from_sym(lsym)
-        if lk != LK_SCALAR { return ml_lk_to_mty(lk) }
-        if (ml_sym_flags(ml, lsym) & SYMF_PRIM_ANY) != 0 { return MT_I64 }
+        if (ml_sym_flags(ml, lsym) & SYMF_PRIM_ANY) != 0 {
+            let plk = ml_lk_from_sym(lsym)
+            if plk != LK_SCALAR { return ml_lk_to_mty(plk) }
+            return MT_I64
+        }
         let st = ml_resolve_type_struct_in(mut ml, ty, ml.cur_mod)
         if st > 0 { return MT_PTR }
+        let en = ml_resolve_type_enum_in(mut ml, ty, ml.cur_mod)
+        if en > 0 { return MT_I64 }
+        let lk = ml_lk_from_sym(lsym)
+        if lk != LK_SCALAR { return ml_lk_to_mty(lk) }
     }
     MT_I64
 }
@@ -3331,7 +3345,6 @@ fn ml_velem_from_name_in_sym(mut ml: MlCtx, full_sym: i64, last_sym: i64, mid: i
     if last_sym == MS_F32 { return FT_F32 }
     if last_sym == MS_F64 { return FT_F64 }
     if last_sym == MS_BOOL { return FT_BOOL }
-    if ml_lk_from_sym(last_sym) != LK_SCALAR { return 0 }
     if full_sym != last_sym {
         let dot = ml_sym_find_dot(ml, full_sym)
         if dot > 0 {
@@ -3339,6 +3352,7 @@ fn ml_velem_from_name_in_sym(mut ml: MlCtx, full_sym: i64, last_sym: i64, mid: i
             if tmod >= 0 {
                 let nid = ml_resolve_member_sym(mut ml, tmod, last_sym)
                 if nid >= 0 && g_n_kind[nid] == NK_STRUCT {
+                    if ml_is_std_handle_decl(nid, last_sym) { return 0 }
                     return 0 - ml_mod_mangle_sym(mut ml, tmod, last_sym)
                 }
             }
@@ -3347,9 +3361,10 @@ fn ml_velem_from_name_in_sym(mut ml: MlCtx, full_sym: i64, last_sym: i64, mid: i
     }
     let nid = ml_resolve_local_sym(mut ml, mid, last_sym)
     if nid >= 0 && g_n_kind[nid] == NK_STRUCT {
+        if ml_is_std_handle_decl(nid, ml.res_sym) { return 0 }
         return 0 - ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
     }
-    if g_ml_struct_flen.contains(last_sym) {
+    if ml_lk_from_sym(last_sym) == LK_SCALAR && g_ml_struct_flen.contains(last_sym) {
         return 0 - last_sym
     }
     0
@@ -3415,12 +3430,23 @@ pub fn ml_infer_type_node_kind(mut ml: MlCtx, ty: i64) -> i64 {
             return LK_VEC
         }
         let lk = ml_lk_from_sym(lsym)
-        if lk != LK_SCALAR { return lk }
-        if (ml_sym_flags(ml, lsym) & (SYMF_PRIM_ANY | SYMF_SIMD)) != 0 { return LK_SCALAR }
+        if (ml_sym_flags(ml, lsym) & (SYMF_PRIM_ANY | SYMF_SIMD)) != 0 {
+            return if lk != LK_SCALAR { lk } else { LK_SCALAR }
+        }
+        if lk != LK_SCALAR {
+            let ty_mod: i64 = g_n_mod[ty]
+            let first_mod = if ty_mod >= 0 { ty_mod } else { ml.cur_mod }
+            if ml_resolve_type_tag_in(mut ml, ty, first_mod) != 0 {
+                return LK_SCALAR
+            }
+            return lk
+        }
         if g_n_sym0[ty] == lsym {
             let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, lsym)
             if nid >= 0 && g_n_kind[nid] == NK_STRUCT {
-                return ml_lk_from_sym(ml.res_sym)
+                if ml_is_std_handle_decl(nid, ml.res_sym) {
+                    return ml_lk_from_sym(ml.res_sym)
+                }
             }
         }
     }
@@ -3505,7 +3531,6 @@ fn ml_resolve_type_struct_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
     if k == NK_TY_PATH {
         let full_sym: i64 = g_n_sym0[ty]
         let last_sym: i64 = g_n_sym1[ty]
-        if ml_lk_from_sym(last_sym) != LK_SCALAR { return 0 }
         if (ml_sym_flags(ml, last_sym) & SYMF_PRIM_ANY) != 0 { return 0 }
         let ty_mod: i64 = g_n_mod[ty]
         let first_mod = if ty_mod >= 0 { ty_mod } else { mid }
@@ -3518,6 +3543,7 @@ fn ml_resolve_type_struct_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
                 if tmod >= 0 {
                     let nid = ml_resolve_member_sym(mut ml, tmod, last_sym)
                     if nid >= 0 && g_n_kind[nid] == NK_STRUCT {
+                        if ml_is_std_handle_decl(nid, last_sym) { return 0 }
                         return ml_mod_mangle_sym(mut ml, tmod, last_sym)
                     }
                 }
@@ -3528,11 +3554,11 @@ fn ml_resolve_type_struct_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
                 nid = ml_resolve_local_sym(mut ml, mid, last_sym)
             }
             if nid >= 0 && g_n_kind[nid] == NK_STRUCT {
-                if ml_lk_from_sym(ml.res_sym) != LK_SCALAR { return 0 }
+                if ml_is_std_handle_decl(nid, ml.res_sym) { return 0 }
                 return ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
             }
         }
-        if g_ml_struct_decl.contains(last_sym) { return last_sym }
+        if ml_lk_from_sym(last_sym) == LK_SCALAR && g_ml_struct_decl.contains(last_sym) { return last_sym }
     }
     0
 }
@@ -3545,7 +3571,6 @@ fn ml_resolve_type_enum_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
     if k == NK_TY_PATH {
         let full_sym: i64 = g_n_sym0[ty]
         let last_sym: i64 = g_n_sym1[ty]
-        if ml_lk_from_sym(last_sym) != LK_SCALAR { return 0 }
         if (ml_sym_flags(ml, last_sym) & SYMF_PRIM_ANY) != 0 { return 0 }
         let ty_mod: i64 = g_n_mod[ty]
         let first_mod = if ty_mod >= 0 { ty_mod } else { mid }
@@ -3571,7 +3596,7 @@ fn ml_resolve_type_enum_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
                 return ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
             }
         }
-        if g_ml_enum_decl.contains(last_sym) { return last_sym }
+        if ml_lk_from_sym(last_sym) == LK_SCALAR && g_ml_enum_decl.contains(last_sym) { return last_sym }
     }
     0
 }
@@ -5462,7 +5487,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                         if ml_enum_drop_sym_id(st) > 0 { ml.infer_owned = 1 }
                         return LK_SCALAR
                     }
-                    if g_n_kind[snid] == NK_STRUCT && ml_lk_from_sym(ml.res_sym) != LK_SCALAR {
+                    if ml_is_std_handle_decl(snid, ml.res_sym) {
                         let rtk = rt_static_ctor_kind(ml_sym_str(ml, ml.res_sym), ml_sym_str(ml, msym))
                         if rtk != LK_SCALAR {
                             if ml_drop_sym_id(rtk) > 0 { ml.infer_owned = 1 }
@@ -5494,7 +5519,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                             if ml_enum_drop_sym_id(st) > 0 { ml.infer_owned = 1 }
                             return LK_SCALAR
                         }
-                        if g_n_kind[tnid] == NK_STRUCT && ml_lk_from_sym(tsym) != LK_SCALAR {
+                        if ml_is_std_handle_decl(tnid, tsym) {
                             let rtk = rt_static_ctor_kind(ml_sym_str(ml, tsym), ml_sym_str(ml, msym))
                             if rtk != LK_SCALAR {
                                 if ml_drop_sym_id(rtk) > 0 { ml.infer_owned = 1 }
@@ -13749,7 +13774,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
                     let snid = cv - 1
                     if snid >= 0 && g_n_kind[snid] == NK_STRUCT {
                         let sname = g_n_sym0[snid]
-                        if ml_lk_from_sym(sname) == LK_SCALAR {
+                        if !ml_is_std_handle_decl(snid, sname) {
                             ve = 0 - ml_mod_mangle_sym(mut ml, g_n_mod[snid], sname)
                         }
                     }
