@@ -434,3 +434,32 @@ test "arm64 MSUB, shifted-reg ALU, BIC/ORN/EON, scaled-index load, SMULH, and bi
 
     run_elf(m, fid, 77)
 }
+
+test "arm64 variadic C ABI uses registers on Linux AAPCS64 and stack slots on Darwin" {
+    var m = mir_new()
+    let ext = mir_add_ext_sym(mut m, "snprintf")
+    let fid = mir_add_fn(mut m, "main", 0, MT_I64, 0)
+    let bb = mir_add_bb(mut m, fid)
+
+    var args = Vec[i64].new()
+    args.push(ci64(mut m, bb, 1))
+    args.push(ci64(mut m, bb, 2))
+    args.push(ci64(mut m, bb, 3))
+    args.push(ci64(mut m, bb, 7)) // first variadic arg (idx=3)
+    let rv = mir_new_vreg(mut m, MT_I64)
+    let call_iid = mir_emit_call(mut m, bb, MOP_CALL_EXT, MT_I64, rv, -1, ext, args)
+    m.in_sub[call_iid] = 4 // var_start = 3 (3 fixed args)
+    ret_v(mut m, bb, rv)
+
+    // Linux AAPCS64 (`darwin = false`): arg 3 (`7`) goes into x3 (`MOVZ x3, #7` = 0xD28000E3), no `STR xN, [sp, #0]`
+    var a_linux = arm64_new()
+    assert(arm64_codegen(mut a_linux, m, false), a_linux.error)
+    assert has_word_masked(a_linux, 0, a_linux.code.len(), 0xFFFFFFFF, 0xD28000E3)
+    assert count_word_masked(a_linux, 0, a_linux.code.len(), 0xFFFFFFE0, 0xF90003E0) == 0
+
+    // Apple ARM64 (`darwin = true`): arg 3 (`7`) is stored onto `[sp, #0]` (`STR xN, [sp, #0]` = 0xF90003E0)
+    var a_darwin = arm64_new()
+    assert(arm64_codegen(mut a_darwin, m, true), a_darwin.error)
+    assert has_word_masked(a_darwin, 0, a_darwin.code.len(), 0xFFFFFFE0, 0xF90003E0)
+    assert count_word_masked(a_darwin, 0, a_darwin.code.len(), 0xFFFFFFFF, 0xD28000E3) == 0
+}

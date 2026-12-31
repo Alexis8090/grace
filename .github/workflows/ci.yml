@@ -51,6 +51,11 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
+      - name: Set up QEMU for cross-architecture Docker execution
+        if: runner.os == 'Linux'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
       - name: Bootstrap compiler
         run: sh bootstrap/build.sh
       - name: Execute cross-target binaries

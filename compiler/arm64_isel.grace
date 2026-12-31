@@ -74,15 +74,16 @@ fn arg_start(darwin: bool, var_start: i64) -> A64Args {
     A64Args { ngp: 0, nfp: 0, stack: 0, darwin: darwin, var_start: var_start }
 }
 
-fn call_var_start(m: MirMod, iid: i64) -> i64 {
-    if m.in_op[iid] == MOP_CALL_EXT && m.in_sub[iid] > 0 { m.in_sub[iid] - 1 } else { -1 }
+fn call_var_start(m: MirMod, iid: i64, darwin: bool) -> i64 {
+    if darwin && m.in_op[iid] == MOP_CALL_EXT && m.in_sub[iid] > 0 { m.in_sub[iid] - 1 } else { -1 }
 }
 
 // A negative return value encodes a stack argument at offset -1-result.
 fn arg_next(mut state: A64Args, ty: i64, idx: i64) -> i64 {
     // Apple ARM64 variadic ABI: fixed args use x0..x7 / v0..v7 as usual,
     // every variadic arg is passed on the stack in an 8-byte-aligned slot.
-    if state.var_start >= 0 && idx >= state.var_start {
+    // Standard AAPCS64 (Linux/Windows) passes variadic args in registers like fixed args.
+    if state.darwin && state.var_start >= 0 && idx >= state.var_start {
         let size = slot_size(ty)
         let alignment = if size > 16 { 16 } else { 8 }
         let off = (state.stack + alignment - 1) & -alignment
@@ -114,7 +115,7 @@ fn call_arg(m: MirMod, iid: i64, i: i64) -> i64 {
 }
 
 fn arg_size(m: MirMod, iid: i64, darwin: bool) -> i64 {
-    let var_start = call_var_start(m, iid)
+    let var_start = call_var_start(m, iid, darwin)
     if m.in_aux_len[iid] <= 4 && var_start < 0 { return 0 }
     var args = arg_start(darwin, var_start)
     var i = 0
@@ -432,7 +433,7 @@ fn emit_args(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, fid: i64) 
 
 fn emit_call(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid: i64) {
     let op = m.in_op[iid]
-    let var_start = call_var_start(m, iid)
+    let var_start = call_var_start(m, iid, a.darwin)
     let tail = op == MOP_TAILCALL || op == MOP_TAILCALL_IND
     let jump = tail && arg_size(m, iid, a.darwin) <= f.incoming
     let indirect = op == MOP_CALL_IND || op == MOP_TAILCALL_IND
