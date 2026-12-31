@@ -8,7 +8,7 @@ Grace validates tagged literals, embeds resources and folds supported constants 
 |---|---|---|
 | Compile-time functions & blocks | `comptime fn`, `comptime { ... }` | Parses and checks the code, then lowers expressions through the normal optimization pipeline |
 | Compile-time constants | `const NAME: T = expr` | Evaluates supported integer and string constants for use in MIR |
-| File embedding | `include_str("path")` | Reads text, embeds it as a literal and records the content digest for cache lookup |
+| File embedding | `include_str("path")`, `include_bytes("path")` | Reads text (`str`) or binary data (`Bytes`), embeds it in `.rodata` and records the content digest for cache lookup |
 | Validated tagged literals | `re"..."`, `sql"..."` | Checks regex delimiters and escapes, and rejects variable interpolation inside single-quoted SQL text |
 | Static HTML folding | `html { ... }` | Combines static markup into a single literal and checks HTML void elements |
 | Whole-program evaluation | `grace build --supercompile` | Can emit a small Linux x86-64 ELF that replays captured output and exit status |
@@ -41,25 +41,27 @@ fn main() -> i64 {
 
 Use `const` for immutable constants. Use `static` or `static mut` when the module needs storage that persists across calls.
 
-## 2. Compile-Time File Embedding (`include_str`)
+## 2. Compile-Time File Embedding (`include_str` & `include_bytes`)
 
-For `include_str("relative/path")`, the compiler first checks the working directory, then the directory containing the source file. It embeds the text as a literal. Reading the literal at runtime requires no `fs.Read` effect or external asset file.
+For `include_str("relative/path")` and `include_bytes("relative/path")`, the compiler first checks the working directory, then the directory containing the source file. `include_str` embeds UTF-8 text as a `str`; `include_bytes` embeds arbitrary binary data (including interior NUL bytes, compressed assets, or images) into `.rodata` and evaluates to an owned `Bytes` buffer. Reading either at runtime requires no `fs.Read` effect or external asset file.
 
-The self-hosted compiler uses this mechanism in `compiler/embedded.grace` to bundle the standard library, including the Grace runtime modules selected for each target.
+The self-hosted compiler uses `include_str` in `compiler/embedded.grace` to bundle the standard library, including the Grace runtime modules selected for each target.
 
 ```grace
 // Place package.grace next to this source file when compiling.
 pub const MANIFEST: str = include_str("package.grace")
+pub const RAW_MANIFEST: Bytes = include_bytes("package.grace")
 
 fn main() -> i64 {
     assert MANIFEST.contains("Package")
+    assert RAW_MANIFEST.len() == MANIFEST.len()
     0
 }
 ```
 
 ### Cache invalidation
 
-During parsing, Grace records the path and SHA-256 digest of each included file. Both the post-parse check cache and the post-check native executable cache use this information. Editing embedded text changes the whole-program key, even when the source files and text length stay unchanged. A missing include produces `error[include_str_missing]` before either lookup.
+During parsing, Grace records the path and SHA-256 digest of each included file. Both the post-parse check cache and the post-check native executable cache use this information. Editing embedded text or binary bytes changes the whole-program key, even when the source files and file size stay unchanged. A missing include produces `error[include_str_missing]` or `error[include_bytes_missing]` before either lookup.
 
 ## 3. Compile-Time Validated Tagged Literals (`re"..."` & `sql"..."`)
 

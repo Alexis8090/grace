@@ -209,7 +209,7 @@ fn main() -> i64 {
 Grace handles constant folding, asset embedding and literal validation during compilation. See [Comptime & Metaprogramming](./comptime.html).
 
 - **`const`** folds supported arithmetic and bit expressions. The compiler checks **`comptime fn`** and **`comptime { ... }`** and lowers their expressions to MIR for optimization.
-- **`include_str("path")`** embeds file contents in the program. The check and executable caches track changes to those contents.
+- **`include_str("path")`** and **`include_bytes("path")`** embed UTF-8 text (`str`) or raw binary file contents (`Bytes`) in the program. The check and executable caches track changes to those contents.
 - **`re"..."`** statically rejects malformed regex syntax (`error[invalid_regex]`).
 - **`sql"..."`** statically rejects interpolated variables inside single quotes (`error[sql_injection]`).
 - **`--supercompile`** can run a closed program during a Linux x86-64 build and emit a small ELF that replays its output and exit status. Use it only with trusted inputs.

@@ -2307,27 +2307,61 @@ fn resolve_include_str(rel: str, cur_dir: str, st: i64, en: i64) -> str with fs.
     ""
 }
 
+fn record_include_bytes(mid: i64, fpath: str, content: Bytes) with fs.Read {
+    let abs = fs.abs_path(fpath)
+    var use_p: str = fpath
+    if str.len(abs) > 0 { use_p = abs }
+    let h = crypto.sha256_bytes(content)
+    let entry = str.concat(gmeta_escape(use_p), str.concat("|", h))
+    let prev = g_mod_incs_str.get(mid)
+    if str.len(prev) == 0 { g_mod_incs_str.set(mid, entry) }
+    else { g_mod_incs_str.set(mid, str.concat(prev, str.concat("\n", entry))) }
+}
+
+fn resolve_include_bytes(rel: str, cur_dir: str, st: i64, en: i64) -> Bytes with fs.Read {
+    if fs.exists(rel) {
+        let c = fs.read_bytes(rel)
+        record_include_bytes(g_cur_parse_mod, rel, c)
+        return c
+    }
+    if str.len(cur_dir) > 0 {
+        let cand = fs.path_join(cur_dir, rel)
+        if fs.exists(cand) {
+            let c = fs.read_bytes(cand)
+            record_include_bytes(g_cur_parse_mod, cand, c)
+            return c
+        }
+    }
+    diag_error("include_bytes_missing", str.concat("cannot read include_bytes file: ", rel), st, en, "")
+    Bytes.new()
+}
+
 struct IncResult {
     found: i64,
     use_p: str,
     hash: str,
     content: str,
+    raw: Bytes,
 }
 
 fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.Read {
     if g_p_has_include == 0 { return }
     var inc_ids = Vec[i64].with_capacity(16)
     var inc_rels = StrVec.with_capacity(16)
+    var inc_is_bytes = Vec[i64].with_capacity(16)
     var id: i64 = start_id
     while id < end_id {
         if g_n_kind[id] == NK_CALL && ast_clen(id) == 1 {
             let callee: i64 = g_n_i0[id]
-            if callee >= 0 && g_n_kind[callee] == NK_PATH && g_n_sym0[callee] == SYM_INCLUDE_STR {
+            if callee >= 0 && g_n_kind[callee] == NK_PATH &&
+                (g_n_sym0[callee] == SYM_INCLUDE_STR || g_n_sym0[callee] == SYM_INCLUDE_BYTES)
+            {
                 let arg = ast_child(id, 0)
                 let a0: i64 = g_n_i0[arg]
                 if a0 >= 0 && g_n_kind[a0] == NK_LIT_STR {
                     inc_ids.push(id)
                     inc_rels.push(ast_str0(a0))
+                    inc_is_bytes.push(if g_n_sym0[callee] == SYM_INCLUDE_BYTES { 1 } else { 0 })
                 }
             }
         }
@@ -2339,19 +2373,26 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
         var i: i64 = 0
         while i < n_inc {
             let nid = inc_ids[i]
-            let content = resolve_include_str(inc_rels.get(i), cur_dir, g_n_start[nid], g_n_end[nid])
-            g_n_kind[nid] = NK_LIT_STR
-            ast_set_lit0(nid, content)
+            if inc_is_bytes[i] != 0 {
+                let raw = resolve_include_bytes(inc_rels.get(i), cur_dir, g_n_start[nid], g_n_end[nid])
+                let bid = ast_blit_put(raw)
+                g_n_kind[nid] = NK_LIT_BYTES
+                g_n_i0[nid] = bid
+            } else {
+                let content = resolve_include_str(inc_rels.get(i), cur_dir, g_n_start[nid], g_n_end[nid])
+                g_n_kind[nid] = NK_LIT_STR
+                ast_set_lit0(nid, content)
+            }
             i += 1
         }
         return
     }
-    // Parallel file read + sha256 for large include_str batches (e.g. compiler/embedded.grace)
+    // Parallel file read + sha256 for large include_str / include_bytes batches
     let _ = crypto.sha256_str("")
     var res = Vec[IncResult].with_capacity(n_inc)
     var i: i64 = 0
     while i < n_inc {
-        res.push(IncResult { found: 0, use_p: "", hash: "", content: "" })
+        res.push(IncResult { found: 0, use_p: "", hash: "", content: "", raw: Bytes.new() })
         i += 1
     }
     let nw = par_worker_count(n_inc, 2)
@@ -2369,14 +2410,23 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
                 if fs.exists(cand) { fpath = cand }
             }
             if str.len(fpath) > 0 {
-                let c = fs.read_text(fpath)
                 let abs = fs.abs_path(fpath)
                 let use_p = if str.len(abs) > 0 { abs } else { fpath }
-                let h = crypto.sha256_str(c)
-                res[k].found = 1
-                res[k].use_p = use_p
-                res[k].hash = h
-                res[k].content = c
+                if inc_is_bytes[k] != 0 {
+                    let b = fs.read_bytes(fpath)
+                    let h = crypto.sha256_bytes(b)
+                    res[k].found = 1
+                    res[k].use_p = use_p
+                    res[k].hash = h
+                    res[k].raw = b
+                } else {
+                    let c = fs.read_text(fpath)
+                    let h = crypto.sha256_str(c)
+                    res[k].found = 1
+                    res[k].use_p = use_p
+                    res[k].hash = h
+                    res[k].content = c
+                }
             }
         }
     })
@@ -2394,8 +2444,18 @@ fn expand_include_strs_range(start_id: i64, end_id: i64, cur_dir: str) with fs.R
             sb.push_str(gmeta_escape(res[i].use_p))
             sb.push_byte(124)
             sb.push_str(res[i].hash)
-            g_n_kind[nid] = NK_LIT_STR
-            ast_set_lit0(nid, res[i].content)
+            if inc_is_bytes[i] != 0 {
+                let bid = ast_blit_put(res[i].raw)
+                g_n_kind[nid] = NK_LIT_BYTES
+                g_n_i0[nid] = bid
+            } else {
+                g_n_kind[nid] = NK_LIT_STR
+                ast_set_lit0(nid, res[i].content)
+            }
+        } else if inc_is_bytes[i] != 0 {
+            diag_error("include_bytes_missing", str.concat("cannot read include_bytes file: ", inc_rels.get(i)), g_n_start[nid], g_n_end[nid], "")
+            g_n_kind[nid] = NK_LIT_BYTES
+            g_n_i0[nid] = ast_blit_put(Bytes.new())
         } else {
             diag_error("include_str_missing", str.concat("cannot read include_str file: ", inc_rels.get(i)), g_n_start[nid], g_n_end[nid], "")
             g_n_kind[nid] = NK_LIT_STR
@@ -2575,7 +2635,7 @@ fn parse_primary(mut p: ParseCtx) -> i64 {
     // Most common case first: identifier / path / struct literal / html|ui view
     if k == TK_IDENT {
         let name_sym: i64 = p.lx.tok_sym[p.pos]
-        if name_sym == SYM_INCLUDE_STR { p.has_include = 1 }
+        if name_sym == SYM_INCLUDE_STR || name_sym == SYM_INCLUDE_BYTES { p.has_include = 1 }
         if p.in_handler > 0 && name_sym == SYM_ABORT && p_peek_kind(p, 1) != TK_LPAREN &&
             p_peek_kind(p, 1) != TK_DOT && p.pos + 1 < p.lx.tok_nl.len() && p.lx.tok_nl[p.pos + 1] == 0
         {

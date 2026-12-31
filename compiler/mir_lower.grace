@@ -115,6 +115,7 @@ static mut ML_RT_VEC_POP: i64 = 0
 static mut ML_RT_VEC_CLEAR: i64 = 0
 static mut ML_RT_BYTES_GROW: i64 = 0
 static mut ML_RT_BYTES_NEW: i64 = 0
+static mut ML_RT_BYTES_WITH_CAP: i64 = 0
 static mut ML_RT_BYTES_INIT: i64 = 0
 static mut ML_RT_BYTES_INIT_CAP: i64 = 0
 static mut ML_RT_BYTES_INIT_ZEROED: i64 = 0
@@ -250,10 +251,12 @@ const CE_BOOL: i64  = 2
 const CE_FLOAT: i64 = 3
 const CE_STR: i64   = 4
 const CE_ARR: i64   = 5
+const CE_BYTES: i64 = 6
 
 static mut g_ml_const_i64: HashMap      = 0 // const_sym -> i64 (or bool 0/1 or f64 bits)
 static mut g_ml_const_kind: HashMap     = 0 // const_sym -> CE_*
 static mut g_ml_const_str_sym: HashMap  = 0 // const_sym -> ast lit node
+static mut g_ml_const_bytes_bid: HashMap = 0 // const_sym -> ast_blit id for `include_bytes`
 static mut g_ml_const_str_idx: HashMap  = 0 // const_sym -> index into g_ml_const_str_pool
 static mut g_ml_const_str_pool: StrVec  = 0 // evaluated const/static strings
 static mut g_ml_const_decl: HashMap     = 0 // const_sym -> NK_CONST ast node
@@ -436,6 +439,7 @@ fn ml_init_syms() {
     ML_RT_VEC_CLEAR = sym_intern_str("grace_vec_clear")
     ML_RT_BYTES_GROW = sym_intern_str("grace_bytes_grow")
     ML_RT_BYTES_NEW = sym_intern_str("grace_bytes_new")
+    ML_RT_BYTES_WITH_CAP = sym_intern_str("grace_bytes_with_capacity")
     ML_RT_BYTES_INIT = sym_intern_str("grace_bytes_init")
     ML_RT_BYTES_INIT_CAP = sym_intern_str("grace_bytes_init_cap")
     ML_RT_BYTES_INIT_ZEROED = sym_intern_str("grace_bytes_init_zeroed")
@@ -1527,6 +1531,7 @@ fn ml_init() {
         g_ml_const_i64.clear()
         g_ml_const_kind.clear()
         g_ml_const_str_sym.clear()
+        g_ml_const_bytes_bid.clear()
         g_ml_const_str_idx.clear()
         g_ml_const_str_pool.clear()
         g_ml_const_decl.clear()
@@ -1620,6 +1625,7 @@ fn ml_init() {
     g_ml_const_i64       = HashMap.with_capacity(256)
     g_ml_const_kind      = HashMap.with_capacity(256)
     g_ml_const_str_sym   = HashMap.with_capacity(32)
+    g_ml_const_bytes_bid = HashMap.with_capacity(16)
     g_ml_const_str_idx   = HashMap.with_capacity(16)
     g_ml_const_str_pool  = StrVec.with_capacity(16)
     g_ml_const_decl      = HashMap.with_capacity(16)
@@ -5121,6 +5127,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                 if ck == CE_BOOL { return LK_BOOL }
                 if ck == CE_FLOAT { return LK_FLOAT }
                 if ck == CE_STR { return LK_STR }
+                if ck == CE_BYTES { ml.infer_owned = 1; return LK_BYTES }
                 return ml_infer_type_node_kind(mut ml, g_n_i0[nid])
             }
             if nk == NK_FN { return LK_FN }
@@ -5228,6 +5235,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                         if ck == CE_BOOL { return LK_BOOL }
                         if ck == CE_FLOAT { return LK_FLOAT }
                         if ck == CE_STR { return LK_STR }
+                        if ck == CE_BYTES { ml.infer_owned = 1; return LK_BYTES }
                         return ml_infer_type_node_kind(mut ml, g_n_i0[nid])
                     }
                     if nk == NK_FN { return LK_FN }
@@ -5546,6 +5554,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         return LK_OWNED_STR
     }
     if k == NK_LIT_BSTR { ml.infer_owned = 1; return LK_VEC }
+    if k == NK_LIT_BYTES { ml.infer_owned = 1; return LK_BYTES }
     if k == NK_ARRAY_LIT {
         ml.infer_owned = 1
         if ml_array_lit_is_str(mut ml, e) { ml.infer_owned = 1; return LK_STRVEC }
@@ -6027,7 +6036,7 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
     let k: i64 = g_n_kind[id]
     if k == NK_LIT_INT || k == NK_PATH ||
         k == NK_LIT_STR || k == NK_LIT_BOOL || k == NK_LIT_FLOAT ||
-        k == NK_LIT_CHAR || k == NK_LIT_BYTE || k == NK_LIT_CSTR || k == NK_LIT_BSTR ||
+        k == NK_LIT_CHAR || k == NK_LIT_BYTE || k == NK_LIT_CSTR || k == NK_LIT_BSTR || k == NK_LIT_BYTES ||
         k == NK_LIT_TAGSTR || k == NK_CONTINUE || k == NK_RANGE
     {
         return
@@ -11253,6 +11262,9 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
                     g_ml_const_arr_len.insert(sym, b.len())
                     g_ml_const_arr_ftag.insert(sym, FT_U8)
                     g_ml_const_kind.insert(sym, CE_ARR)
+                } else if ek == NK_LIT_BYTES {
+                    g_ml_const_bytes_bid.insert(sym, g_n_i0[e])
+                    g_ml_const_kind.insert(sym, CE_BYTES)
                 } else {
                     g_ml_const_decl.insert(sym, it)
                     g_ml_const_list.push(it)
@@ -11412,7 +11424,7 @@ fn ml_ad_collect_uses(node: i64, depth: i64, drop_fsym: Bytes, mut st: AdScan) {
     let k: i64 = g_n_kind[node]
     if k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_FLOAT ||
         k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_CHAR ||
-        k == NK_LIT_BYTE || k == NK_LIT_BSTR || k == NK_LIT_TAGSTR || k == NK_CONTINUE
+        k == NK_LIT_BYTE || k == NK_LIT_BSTR || k == NK_LIT_BYTES || k == NK_LIT_TAGSTR || k == NK_CONTINUE
     {
         return
     }
@@ -11443,7 +11455,7 @@ fn ml_ad_collect_uses(node: i64, depth: i64, drop_fsym: Bytes, mut st: AdScan) {
         if sym > 0 && sym < st.n_syms {
             let ik: i64 = if init_e >= 0 { g_n_kind[init_e] } else { -1 }
             let fresh_owned = ik == NK_CALL || ik == NK_METHOD_CALL || ik == NK_STRUCT_LIT ||
-                ik == NK_ARRAY_LIT || ik == NK_LIT_BSTR ||
+                ik == NK_ARRAY_LIT || ik == NK_LIT_BSTR || ik == NK_LIT_BYTES ||
                 (ik == NK_UNARY && g_n_i0[init_e] == UOP_TAKE) ||
                 (ik == NK_LIT_INT && g_n_i0[init_e] == 0)
             let owned_bit: i64 = if fresh_owned { 2 } else { 0 }
@@ -11567,7 +11579,7 @@ fn ml_ad_collect_uses(node: i64, depth: i64, drop_fsym: Bytes, mut st: AdScan) {
 fn ml_ad_val_is_owned(val_e: i64, depth: i64, st: AdScan) -> bool {
     if val_e < 0 { return true }
     let k: i64 = g_n_kind[val_e]
-    if k == NK_CALL || k == NK_METHOD_CALL || k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_LIT_BSTR {
+    if k == NK_CALL || k == NK_METHOD_CALL || k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_LIT_BSTR || k == NK_LIT_BYTES {
         return true
     }
     if k == NK_UNARY && g_n_i0[val_e] == UOP_TAKE { return true }
@@ -11607,7 +11619,7 @@ fn ml_ad_check_node(node: i64, depth: i64, cur_mod: i64, drop_fsym: Bytes, st: A
     let k: i64 = g_n_kind[node]
     if k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_FLOAT ||
         k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_CHAR ||
-        k == NK_LIT_BYTE || k == NK_LIT_BSTR || k == NK_LIT_TAGSTR ||
+        k == NK_LIT_BYTE || k == NK_LIT_BSTR || k == NK_LIT_BYTES || k == NK_LIT_TAGSTR ||
         k == NK_PATH || k == NK_CONTINUE
     {
         return
@@ -12702,7 +12714,7 @@ fn ml_nll_scan_node(mut ml: MlCtx, id: i64, stmt_idx: i64) {
         return
     }
     if k == NK_LIT_INT || k == NK_LIT_STR || k == NK_LIT_BOOL || k == NK_LIT_FLOAT ||
-        k == NK_LIT_CHAR || k == NK_LIT_BYTE || k == NK_LIT_CSTR || k == NK_LIT_BSTR ||
+        k == NK_LIT_CHAR || k == NK_LIT_BYTE || k == NK_LIT_CSTR || k == NK_LIT_BSTR || k == NK_LIT_BYTES ||
         k == NK_LIT_TAGSTR || k == NK_CONTINUE
     {
         return
@@ -14638,6 +14650,9 @@ fn ml_emit_symbol_sym(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64) -> i64 {
     if g_ml_const_str_idx.contains(sym) {
         return ml_const_str(mut ml, mut m, ml_ce_str_get(ml, g_ml_const_str_idx.get_or(sym, 0)))
     }
+    if g_ml_const_bytes_bid.contains(sym) {
+        return ml_emit_lit_bytes(mut ml, mut m, g_ml_const_bytes_bid.get_or(sym, -1))
+    }
     if g_ml_const_i64.contains(sym) {
         let v = g_ml_const_i64.get_or(sym, 0)
         let ck = g_ml_const_kind.get_or(sym, CE_INT)
@@ -16020,6 +16035,26 @@ fn ml_aggregate(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     ml_aggregate_into(mut ml, mut m, e, 0, false)
 }
 
+fn ml_emit_lit_bytes(mut ml: MlCtx, mut m: MirMod, bid: i64) -> i64 {
+    let bbuf = ast_blit_bytes(bid)
+    let n = bbuf.len()
+    if n <= 0 {
+        return ml_emit_rt_call0(mut ml, mut m, ML_RT_BYTES_NEW, MT_PTR)
+    }
+    var padded = Bytes.with_capacity(n + 1)
+    padded.push_bytes(bbuf)
+    padded.push(0)
+    let ro = mir_intern_bytes(mut m, padded)
+    m.ro_lens[ro] = n
+    let rop = ml_emit_const_str_ro(mut ml, mut m, ro)
+    let bp = ml_emit_rt_call1(mut ml, mut m, ML_RT_BYTES_WITH_CAP, MT_PTR, ml_const_i64(mut ml, mut m, n))
+    let dp = mir_new_vreg(mut m, MT_PTR)
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD, MT_PTR, 0, dp, bp, -1, -1, 0)
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, dp, rop, ml_const_i64(mut ml, mut m, n), 0)
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_I64, 0, -1, bp, ml_const_i64(mut ml, mut m, n), -1, 8)
+    bp
+}
+
 fn ml_sequence(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let ek: i64 = g_n_kind[e]
     let interp = ek == NK_INTERP_STR
@@ -16270,6 +16305,7 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         }
         return r
     }
+    if k == NK_LIT_BYTES { return ml_emit_lit_bytes(mut ml, mut m, g_n_i0[e]) }
     if k == NK_INTERP_STR || k == NK_ARRAY_LIT || k == NK_LIT_BSTR { return ml_sequence(mut ml, mut m, e) }
     if k == NK_STRUCT_LIT || k == NK_TUPLE { return ml_aggregate(mut ml, mut m, e) }
     if k == NK_IS || k == NK_MATCH || k == NK_CATCH || k == NK_WITH || k == NK_HANDLE {
@@ -16530,7 +16566,7 @@ fn ml_ast_prequeue_collect(node: i64, cur_mod: i64, fid: i64, mut out_fids: Vec[
     if node < 0 { return }
     let k: i64 = g_n_kind[node]
     if k == NK_LIT_INT || k == NK_LIT_FLOAT || k == NK_LIT_BOOL || k == NK_LIT_CHAR ||
-       k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_BSTR || k == NK_LIT_CSTR ||
+       k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_BSTR || k == NK_LIT_BYTES || k == NK_LIT_CSTR ||
        k == NK_LIT_TAGSTR || k == NK_CONTINUE
     {
         return

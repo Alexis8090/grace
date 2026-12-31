@@ -2149,7 +2149,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
     if k == NK_LIT_CHAR { return g_m_ty_char }
     if k == NK_LIT_BYTE { return g_m_ty_u8 }
     if k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_INTERP_STR || k == NK_LIT_TAGSTR { return g_m_ty_str }
-    if k == NK_LIT_BSTR { return g_m_ty_bytes }
+    if k == NK_LIT_BSTR || k == NK_LIT_BYTES { return g_m_ty_bytes }
 
     if k == NK_PATH {
         let sym: i64 = g_n_sym0[e]

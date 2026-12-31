@@ -1784,7 +1784,7 @@ fn chk_infer_expr_ty(mut c: ChkCtx, e: i64) -> i64 {
     if k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_TAGSTR || k == NK_INTERP_STR { return TY_STR }
     if k == NK_VIEW { return if g_n_i0[e] == VIEW_UI { TY_NAMED } else { TY_STR } }
     if k == NK_CLOSURE { return TY_FN }
-    if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_LIT_BSTR { return TY_NAMED }
+    if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_LIT_BSTR || k == NK_LIT_BYTES { return TY_NAMED }
     if k == NK_CAST { return chk_ty_from_type_node(mut c, g_n_i1[e]) }
     if k == NK_PATH {
         let nsym: i64 = g_n_sym0[e]
@@ -2389,7 +2389,7 @@ fn chk_is_builtin_len_call(mut c: ChkCtx, e: i64) -> bool {
     }
     if cl != 0 || r < 0 { return false }
     let rk: i64 = g_n_kind[r]
-    if rk == NK_LIT_STR || rk == NK_LIT_CSTR || rk == NK_INTERP_STR || rk == NK_LIT_BSTR || rk == NK_ARRAY_LIT {
+    if rk == NK_LIT_STR || rk == NK_LIT_CSTR || rk == NK_INTERP_STR || rk == NK_LIT_BSTR || rk == NK_LIT_BYTES || rk == NK_ARRAY_LIT {
         return true
     }
     if rk == NK_PATH {
@@ -2496,7 +2496,7 @@ fn chk_expr_may_mutate(e: i64) -> bool {
     if e < 0 { return false }
     let k: i64 = g_n_kind[e]
     if k == NK_LIT_INT || k == NK_LIT_FLOAT || k == NK_LIT_BOOL || k == NK_LIT_CHAR ||
-        k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_BSTR ||
+        k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_BSTR || k == NK_LIT_BYTES ||
         k == NK_LIT_TAGSTR || k == NK_PATH
     {
         return false
@@ -3026,7 +3026,7 @@ fn chk_scan_closure_free_prov(mut c: ChkCtx, node: i64, param_mark: i64) -> i64 
         return 0
     }
     if k == NK_LIT_INT || k == NK_LIT_FLOAT || k == NK_LIT_BOOL || k == NK_LIT_CHAR ||
-        k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_BSTR ||
+        k == NK_LIT_BYTE || k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_BSTR || k == NK_LIT_BYTES ||
         k == NK_LIT_TAGSTR || k == NK_CONTINUE
     {
         return 0
@@ -6635,7 +6635,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
     if k == NK_LIT_STR || k == NK_LIT_CSTR { return TY_STR }
     if k == NK_LIT_BOOL { return TY_BOOL }
     if k == NK_LIT_FLOAT { return TY_FLOAT }
-    if k == NK_LIT_BSTR {
+    if k == NK_LIT_BSTR || k == NK_LIT_BYTES {
         c.last_tn = SYM_BYTES
         c.last_tnode = 0 - SYM_BYTES - 100
         return TY_NAMED
@@ -10741,6 +10741,7 @@ pub fn check_module(mod_node: i64) -> i64 {
             if ctn == 0 && g_n_i1[it] >= 0 {
                 let iek = g_n_kind[g_n_i1[it]]
                 if iek == NK_ARRAY_LIT || iek == NK_LIT_BSTR { ctn = SYM_VEC }
+                if iek == NK_LIT_BYTES { ctn = SYM_BYTES }
             }
             if ctn > 0 { g_global_tn.insert(mk, ctn) }
             let ctnode = chk_tnode_from_type_node(mut c0, ty_n)

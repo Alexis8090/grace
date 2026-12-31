@@ -627,7 +627,7 @@ fn el_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
     if k == NK_LIT_STR || k == NK_INTERP_STR || k == NK_LIT_CSTR || k == NK_LIT_TAGSTR {
         return el_mk_ty_path(ES_STR, st, en)
     }
-    if k == NK_LIT_BSTR { return el_mk_ty_path(SYM_BYTES, st, en) }
+    if k == NK_LIT_BSTR || k == NK_LIT_BYTES { return el_mk_ty_path(SYM_BYTES, st, en) }
     if k == NK_STRUCT_LIT { return el_mk_ty_path(g_n_sym0[e], st, en) }
     if k == NK_CAST { return el_clone_type(g_n_i1[e], st, en) }
     if k == NK_PATH {

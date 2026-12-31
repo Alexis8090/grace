@@ -13,7 +13,7 @@
 
 use std.str
 use std.fs
-use std.crypto_pure.{blake3_str}
+use std.crypto_pure.{blake3_str, blake3_bytes}
 use std.collections.{StrMap, Dict}
 use compiler.ast.*
 use compiler.gmeta.{gmeta_cache_root_ro}
@@ -88,6 +88,11 @@ fn incr_hash_expr(e: i64, mut sb: StringBuilder, mut refs: StrVec, mut seen: Str
     }
     if k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_TAGSTR || k == NK_LIT_FLOAT {
         sb.push_str(ast_str0(e))
+        sb.push_byte(59)
+        return
+    }
+    if k == NK_LIT_BYTES {
+        sb.push_str(blake3_bytes(ast_blit_bytes(g_n_i0[e])))
         sb.push_byte(59)
         return
     }

@@ -141,6 +141,7 @@ pub const NK_WITH: i64          = 90 // i0=body_block; children=[handler_exprs..
 pub const NK_HANDLE: i64        = 91 // i0=body_block; children=[NK_HANDLER...]
 pub const NK_COMPTIME: i64      = 92 // i0=inner_expr
 pub const NK_VIEW: i64          = 93 // i0=view_kind(0=html,1=ui); children=[NK_VNODE_*...]
+pub const NK_LIT_BYTES: i64     = 94 // i0=blit_id (compile-time `include_bytes(...)` -> `Bytes`)
 
 // View DSL Nodes (110..124)
 pub const VIEW_HTML: i64        = 0
@@ -360,6 +361,7 @@ pub static mut SYM_TEST: i64 = 0
 pub static mut SYM_DIV: i64 = 0
 pub static mut SYM_VEC: i64 = 0
 pub static mut SYM_INCLUDE_STR: i64 = 0
+pub static mut SYM_INCLUDE_BYTES: i64 = 0
 pub static mut SYM_TRUE: i64 = 0
 pub static mut SYM_FALSE: i64 = 0
 pub static mut SYM_ZERO: i64 = 0
@@ -1033,6 +1035,7 @@ pub fn sym_init() {
     SYM_DIV = sym_intern_str("div")
     SYM_VEC = sym_intern_str("Vec")
     SYM_INCLUDE_STR = sym_intern_str("include_str")
+    SYM_INCLUDE_BYTES = sym_intern_str("include_bytes")
     SYM_TRUE = sym_intern_str("true")
     SYM_FALSE = sym_intern_str("false")
     SYM_ZERO = sym_intern_str("0")
