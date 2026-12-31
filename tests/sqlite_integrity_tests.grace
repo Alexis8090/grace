@@ -233,24 +233,29 @@ test "SQLite CLI round trip preserves schema constraints, overflow values and he
 }
 
 // The shell exposes SQLITE_FCNTL_RESERVE_BYTES on recent SQLite builds.
+// Note: sqlite3 exits 0 even on "Error: unknown file-control: reserve_bytes",
+// so check both empty stderr and the echoed reservation count.
 fn has_reserve_bytes() -> bool {
     let cli = sys.find_in_path("sqlite3")
     if str.len(cli) == 0 { return false }
     var argv = StrVec.new()
     argv.push(cli)
     argv.push(":memory:")
-    argv.push(".filectrl reserve_bytes")
-    sys.exec_capture(argv) == 0
+    argv.push(".filectrl reserve_bytes 12")
+    sys.exec_capture(argv) == 0 && str.len(str.trim(sys.last_stderr())) == 0 && str.trim(sys.last_stdout()) == "12"
 }
 
 fn reserved_fixture(size: i64, reserved: i64) -> str with fs.Read {
     let path = temp_db()
     var argv = StrVec.new()
     argv.push(sys.find_in_path("sqlite3"))
-    argv.push(path)
+    argv.push("-cmd")
     argv.push("PRAGMA page_size=" + str.from_i64(size))
+    argv.push("-cmd")
     argv.push(".filectrl reserve_bytes " + str.from_i64(reserved))
-    argv.push("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB);
+    argv.push(path)
+    argv.push("VACUUM;
+        CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB);
         CREATE INDEX by_body ON t(body);
         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<24)
         INSERT INTO t SELECT i,randomblob(5000+i) FROM seq;
@@ -258,7 +263,13 @@ fn reserved_fixture(size: i64, reserved: i64) -> str with fs.Read {
         CREATE TABLE spare(v); INSERT INTO spare VALUES(zeroblob(12000)); DROP TABLE spare;")
     assert(sys.exec_capture(argv) == 0, "reserve fixture: " + sys.last_stderr())
     let image = fs.read_bytes(path)
-    assert(image.read_u16_be(16) == size && image[20] == reserved && image.read_u32_be(36) > 0, "page layout")
+    assert(
+        image.read_u16_be(16) == size && image[20] == reserved && image.read_u32_be(36) > 0,
+        "page layout: size=" + str.from_i64(image.read_u16_be(16)) +
+            " reserved=" + str.from_i64(image[20]) +
+            " freelist=" + str.from_i64(image.read_u32_be(36)) +
+            " stderr=" + sys.last_stderr()
+    )
     path
 }
 
