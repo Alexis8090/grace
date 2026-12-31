@@ -35,8 +35,9 @@ host=$os-$arch
 seed=bootstrap/grace_stage0.$host.gz
 seed_sums=bootstrap/SHA256SUMS
 stage0=build/grace-stage0$ext
-stage1=build/grace$ext
-stage2=build/grace-stage2$ext
+stage1=build/grace-stage1$ext
+stage2=build/grace$ext
+stage3=build/grace-stage3$ext
 mkdir -p build
 echo "==> Bootstrapping Grace for $host"
 if [ ! -f "$seed_sums" ]; then
@@ -67,21 +68,22 @@ gzip -dc "$seed" > "$stage0.new"
 chmod +x "$stage0.new"
 mv -f "$stage0.new" "$stage0"
 GRACE_NO_CACHE=1 "$stage0" build compiler/main.grace --release -o "$stage1"
-"$stage1" --version
+GRACE_NO_CACHE=1 "$stage1" build compiler/main.grace --release -o "$stage2"
+"$stage2" --version
 
 if [ "$cross_mac" = 1 ]; then
-    GRACE_NO_CACHE=1 "$stage1" build compiler/main.grace --target macos-x64 --release -o build/grace-x86_64-apple-darwin
+    GRACE_NO_CACHE=1 "$stage2" build compiler/main.grace --target macos-x64 --release -o build/grace-x86_64-apple-darwin
 fi
 if [ "$cross_win" = 1 ]; then
-    GRACE_NO_CACHE=1 "$stage1" build compiler/main.grace --target windows-x64 --release -o build/grace-x86_64-pc-windows-gnu.exe
+    GRACE_NO_CACHE=1 "$stage2" build compiler/main.grace --target windows-x64 --release -o build/grace-x86_64-pc-windows-gnu.exe
 fi
 if [ "$verify" = 0 ]; then exit 0; fi
 
 echo "==> Verifying uncached self-compilation with no external toolchain"
-GRACE_NO_CACHE=1 PATH=/nonexistent "$stage1" build compiler/main.grace --release -o "$stage2"
-cmp "$stage1" "$stage2"
-echo "==> Identical native compiler binaries"
-export GRACE_TEST_BIN="$ROOT/$stage1"
+GRACE_NO_CACHE=1 PATH=/nonexistent "$stage2" build compiler/main.grace --release -o "$stage3"
+cmp "$stage2" "$stage3"
+echo "==> Identical native compiler binaries (stage2 == stage3)"
+export GRACE_TEST_BIN="$ROOT/$stage2"
 for f in tests/*_tests.grace; do
     case "$f" in
         tests/native_x64_elf_*|tests/native_x64_isel_*) [ "$host" = linux-x64 ] || continue ;;
@@ -91,27 +93,27 @@ for f in tests/*_tests.grace; do
         tests/native_ui_*) [ "$os" != windows ] || continue ;;
     esac
     echo "==> $f"
-    "$stage1" test "$f"
+    "$stage2" test "$f"
 done
 case "$os" in
     macos)
-        "$stage1" test tests/native_appkit.grace
-        "$stage1" run tests/native_darwin_fs.grace
-        "$stage1" run tests/native_darwin_fs_sqlite.grace ;;
+        "$stage2" test tests/native_appkit.grace
+        "$stage2" run tests/native_darwin_fs.grace
+        "$stage2" run tests/native_darwin_fs_sqlite.grace ;;
     windows)
-        for f in tests/native_windows_*.grace; do "$stage1" run "$f"; done ;;
+        for f in tests/native_windows_*.grace; do "$stage2" run "$f"; done ;;
 esac
 
 for f in examples/wasm_math.grace examples/ui_and_web_dsl.grace examples/deterministic_sim.grace examples/tailcall_vm.grace bench/grace/det_race_1000.grace; do
-    "$stage1" test "$f"
+    "$stage2" test "$f"
 done
 echo "==> Verifying HTTP, TLS, tasks, CLI, SIMD and inference"
-"$stage1" run examples/web_api_server.grace -- --self-test
-"$stage1" run examples/https_ai_stream_and_ws.grace -- --self-test
+"$stage2" run examples/web_api_server.grace -- --self-test
+"$stage2" run examples/https_ai_stream_and_ws.grace -- --self-test
 for f in examples/deterministic_sim.grace examples/tailcall_vm.grace examples/simd_toml_parser.grace examples/local_ai_engine.grace; do
-    "$stage1" run "$f" >/dev/null
+    "$stage2" run "$f" >/dev/null
 done
-printf "alpha\ngrace-fast\nbeta\n" | "$stage1" run examples/cli_grep_tool.grace -- -n "grace-[a-z]+" | grep -q "2:grace-fast"
+printf "alpha\ngrace-fast\nbeta\n" | "$stage2" run examples/cli_grep_tool.grace -- -n "grace-[a-z]+" | grep -q "2:grace-fast"
 
 echo "==> Checking examples and standard library modules"
 for f in examples/*.grace std/*.grace; do
@@ -126,6 +128,6 @@ for f in examples/*.grace std/*.grace; do
         std/rt_ui_*) target=linux-x64 ;;
         *) target=native ;;
     esac
-    "$stage1" check "$f" --target "$target" >/dev/null
+    "$stage2" check "$f" --target "$target" >/dev/null
 done
 echo "==> Verification passed on $host"
