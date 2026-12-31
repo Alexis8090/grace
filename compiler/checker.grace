@@ -490,6 +490,8 @@ struct ChkCtx {
     out_refine_unproved: Vec[i64],
     out_refine_checked: Vec[i64],
     out_f64_vecs: Vec[i64],
+    out_vec_elem_stmts: Vec[i64],
+    out_vec_elem_vals: Vec[i64],
 
     // Worker-local diagnostics tagged with task index for exact deterministic ordering
     diag_task: Vec[i64],
@@ -617,6 +619,8 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         out_refine_unproved: Vec[i64].new(),
         out_refine_checked: Vec[i64].new(),
         out_f64_vecs: Vec[i64].new(),
+        out_vec_elem_stmts: Vec[i64].new(),
+        out_vec_elem_vals: Vec[i64].new(),
         diag_task: Vec[i64].new(),
         diag_st: Vec[i64].new(),
         diag_en: Vec[i64].new(),
@@ -714,6 +718,7 @@ fn chk_init() {
     g_refine_unproved.clear()
     g_refine_checked.clear()
     g_chk_f64_vecs.clear()
+    g_chk_vec_elems.clear()
     g_chk_ran = 1
     g_chk_has_alias = 0
     g_chk_fn_count = 0
@@ -8099,8 +8104,17 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     if cur_ve == TY_ANY {
                         c.loc_velem[rli] = aty
                         c.fn_has_velem = 1
-                        if aty == TY_FLOAT && c.loc_stmt_id[rli] >= 0 {
+                        if atnode >= 1 && g_n_kind[atnode - 1] == NK_STRUCT {
+                            c.loc_velem_tnode[rli] = atnode
+                            if c.loc_stmt_id[rli] >= 0 {
+                                c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
+                                c.out_vec_elem_vals.push(atnode)
+                            }
+                        } else if aty == TY_FLOAT && c.loc_stmt_id[rli] >= 0 {
                             c.out_f64_vecs.push(c.loc_stmt_id[rli])
+                        } else if aty == TY_BOOL && c.loc_stmt_id[rli] >= 0 {
+                            c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
+                            c.out_vec_elem_vals.push(-1)
                         }
                     } else if cur_ve != aty && ((cur_ve == TY_FLOAT) != (aty == TY_FLOAT)) {
                         c_diag_error(mut c, 
@@ -10650,6 +10664,11 @@ fn chk_merge_worker_outputs(c: ChkCtx) {
     while i < c.out_refine_checked.len() { g_refine_checked.insert(c.out_refine_checked[i]); i += 1 }
     i = 0
     while i < c.out_f64_vecs.len() { g_chk_f64_vecs.insert(c.out_f64_vecs[i]); i += 1 }
+    i = 0
+    while i < c.out_vec_elem_stmts.len() {
+        g_chk_vec_elems.insert(c.out_vec_elem_stmts[i], c.out_vec_elem_vals[i])
+        i += 1
+    }
 }
 
 pub fn check_module(mod_node: i64) -> i64 {

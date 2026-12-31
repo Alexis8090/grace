@@ -180,5 +180,12 @@ test "std.sqlite supports PRAGMA temp_store, cache_size, and journal_size_limit"
 
     // Invalid temp_store reports an error cleanly
     assert !db.exec("PRAGMA temp_store = BOGUS")
+
+    // PRAGMA journal_mode = WAL / DELETE / MEMORY on :memory: succeeds and stays "memory" (matching SQLite)
+    assert db.exec("PRAGMA journal_mode = WAL")
+    assert db.query("PRAGMA journal_mode").str(0, 0) == "memory"
+    assert db.exec("PRAGMA journal_mode = DELETE")
+    assert db.query("PRAGMA journal_mode").str(0, 0) == "memory"
+    assert !db.exec("PRAGMA journal_mode = BOGUS")
     db.close()
 }

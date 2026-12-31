@@ -653,6 +653,7 @@ pub static mut g_ens_unproved_fns: HashSet = 0
 pub static mut g_refine_unproved: HashSet  = 0
 pub static mut g_refine_checked: HashSet   = 0
 pub static mut g_chk_f64_vecs: HashSet     = 0
+pub static mut g_chk_vec_elems: HashMap    = 0
 pub static mut g_chk_ran: i64              = 0
 
 // Lightweight side tables for user generics, trait bounds, explicit type args, and `dyn Trait`
@@ -1682,6 +1683,7 @@ pub fn ast_init() {
         g_refine_unproved.clear()
         g_refine_checked.clear()
         g_chk_f64_vecs.clear()
+        g_chk_vec_elems.clear()
         g_chk_ran = 0
         if g_ast_has_derive != 0 {
             g_derive_map.clear()
@@ -1828,6 +1830,7 @@ pub fn ast_init() {
     g_refine_unproved  = HashSet.with_capacity(8)
     g_refine_checked   = HashSet.with_capacity(8)
     g_chk_f64_vecs     = HashSet.with_capacity(8)
+    g_chk_vec_elems    = HashMap.with_capacity(8)
     g_chk_ran          = 0
     g_ast_has_derive       = 0
     g_ast_has_derive_json  = 0

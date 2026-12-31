@@ -20000,7 +20000,15 @@ fn db_exec_pragma(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRow
         if !db_refresh(mut db) { return rows }
         let mode = str.to_lower(arg_s)
         if has_arg && mode != db.journal_mode {
-            if db.is_memory || (mode != "delete" && mode != "wal") || db.tx_depth != 0 || db.readonly {
+            if db.is_memory {
+                if mode != "memory" && mode != "wal" && mode != "delete" {
+                    db_set_err(mut db, SQLITE_ERROR, "cannot change journal mode")
+                    return rows
+                }
+                rows.tags.push(SQLITE_TEXT); rows.vals.push(slab_append_str(mut rows.slab, db.journal_mode)); rows.nrows = 1
+                return rows
+            }
+            if (mode != "delete" && mode != "wal") || db.tx_depth != 0 || db.readonly {
                 db_set_err(mut db, SQLITE_ERROR, "cannot change journal mode")
                 return rows
             }
