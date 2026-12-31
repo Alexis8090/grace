@@ -16049,9 +16049,9 @@ fn ml_emit_lit_bytes(mut ml: MlCtx, mut m: MirMod, bid: i64) -> i64 {
     let rop = ml_emit_const_str_ro(mut ml, mut m, ro)
     let bp = ml_emit_rt_call1(mut ml, mut m, ML_RT_BYTES_WITH_CAP, MT_PTR, ml_const_i64(mut ml, mut m, n))
     let dp = mir_new_vreg(mut m, MT_PTR)
-    let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD, MT_PTR, 0, dp, bp, -1, -1, 0)
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD, MT_PTR, MW_I64, dp, bp, -1, -1, 0)
     let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, dp, rop, ml_const_i64(mut ml, mut m, n), 0)
-    let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_I64, 0, -1, bp, ml_const_i64(mut ml, mut m, n), -1, 8)
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_VOID, MW_I64, -1, bp, ml_const_i64(mut ml, mut m, n), -1, 8)
     bp
 }
 

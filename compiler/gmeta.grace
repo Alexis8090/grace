@@ -160,7 +160,7 @@ pub fn gmeta_validate_header(gmeta_txt: str, mod_key: str, src_hash: str, mut de
             let ipath = gmeta_unescape(gmeta_tab_field(ln, 1))
             let ihash = gmeta_tab_field(ln, 2)
             if !fs.is_file(ipath) { return false }
-            let cur_h = crypto.sha256_str(fs.read_text(ipath))
+            let cur_h = crypto.sha256_bytes(fs.read_bytes(ipath))
             if !str.eq(cur_h, ihash) { return false }
         }
         i += 1

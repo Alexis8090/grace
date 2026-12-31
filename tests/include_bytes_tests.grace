@@ -5,6 +5,8 @@ use std.str
 use std.sys
 use std.time
 use std.crypto
+use compiler.embedded.{GRACE_VERSION}
+use compiler.gmeta.{gmeta_validate_header, gmeta_escape, GMETA_SCHEMA}
 
 const EMBEDDED_MANIFEST: Bytes = include_bytes("../package.grace")
 
@@ -105,4 +107,30 @@ test "include_bytes reports include_bytes_missing on absent file" {
     let rc = sys.exec_capture(cmd)
     assert rc != 0
     assert str.contains(sys.last_stderr(), "include_bytes_missing")
+}
+
+test "include_bytes gmeta header validates NUL-bearing binary assets" {
+    let dir = tmp_dir("gmeta")
+    defer { let _ = fs.remove_all(dir) }
+
+    let bin_path = fs.path_join(dir, "blob.bin")
+    var b = Bytes.new()
+    b.push(0x1F)
+    b.push(0x00)
+    b.push(0x8B)
+    b.push(0x42)
+    assert fs.write_bytes(bin_path, b)
+
+    let hash = crypto.sha256_bytes(b)
+    let meta = "GMETA\t" + GMETA_SCHEMA + "\t" + GRACE_VERSION +
+        "\nKEY\tassets\nSRC\tdeadbeef\nABI\tdeadbeef" +
+        "\nINC\t" + gmeta_escape(bin_path) + "\t" + hash +
+        "\n---BODY---\n"
+    var deps = StrVec.new()
+    assert gmeta_validate_header(meta, "assets", "deadbeef", mut deps)
+
+    // Mutate a byte AFTER the embedded NUL: gmeta validation must invalidate
+    b[3] = 0x99
+    assert fs.write_bytes(bin_path, b)
+    assert !gmeta_validate_header(meta, "assets", "deadbeef", mut deps)
 }
