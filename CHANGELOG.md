@@ -2,7 +2,7 @@
 
 All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURITY.md](SECURITY.md) for supported versions and [RELEASING.md](RELEASING.md) for the local release process.
 
-## Unreleased (post-v0.5.5 hardening)
+## v0.5.6
 
 ### Changed
 - **Storing a value moves it:** a struct field, tuple, array literal, `push` or assignment now takes its value over like an enum payload does, and using the name afterwards is `error[use_after_move]`. Use `.clone()` to keep both.
