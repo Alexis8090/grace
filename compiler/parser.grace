@@ -5837,7 +5837,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
             if g_mod_by_key.contains("std.regex") { let _ = discover_module_dfs("std.regex_pure", entry_dir, mut dm) }
             if g_mod_by_key.contains("std.cli") { let _ = discover_module_dfs("std.cli_pure", entry_dir, mut dm) }
             if g_mod_by_key.contains("std.web") { let _ = discover_module_dfs("std.web_pure", entry_dir, mut dm) }
-            if g_mod_by_key.contains("std.sys") || g_mod_by_key.contains("std.fs") ||
+            if g_mod_by_key.contains("std.sys") || g_mod_by_key.contains("std.fs") || g_mod_by_key.contains("std.term") ||
                g_mod_by_key.contains("std.time") || g_mod_by_key.contains("std.sqlite") {
                 let _ = discover_module_dfs("std.rt_fs_sys_time", entry_dir, mut dm)
             }
@@ -5912,7 +5912,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
         if g_p_has_view != 0 || g_mod_by_key.contains("std.web") {
             let _ = ensure_module_loaded("std.web_pure", entry_dir)
         }
-        if g_mod_by_key.contains("std.sys") || g_mod_by_key.contains("std.fs") ||
+        if g_mod_by_key.contains("std.sys") || g_mod_by_key.contains("std.fs") || g_mod_by_key.contains("std.term") ||
            g_mod_by_key.contains("std.time") || g_mod_by_key.contains("std.sqlite") {
             let _ = ensure_module_loaded("std.rt_fs_sys_time", entry_dir)
         }
