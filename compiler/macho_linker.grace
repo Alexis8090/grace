@@ -1584,6 +1584,8 @@ pub fn macho_codegen_shards_module_for_link(
 ) -> i64 with fs.Write {
     var a = arm64_new()
     a.ios = platform != MACH_PLATFORM_MACOS
+    a.darwin_tls_fn = a64_find_darwin_tls_fn(m)
+    a.entry_fn = entry_fn
     if !arm64_codegen_from_shards(mut a, shards, fids, starts, lens, m.fn_entry_bb.len(), true, false) {
         io.eprintln("error: Darwin ARM64 code generation failed: " + a.error)
         return 0
@@ -1637,6 +1639,8 @@ pub fn macho_codegen_module_for_link(
 ) -> i64 with fs.Write {
     var a = arm64_new()
     a.ios = platform != MACH_PLATFORM_MACOS
+    a.darwin_tls_fn = a64_find_darwin_tls_fn(m)
+    a.entry_fn = entry_fn
     if !arm64_codegen(mut a, m, true) {
         io.eprintln("error: Darwin ARM64 code generation failed: " + a.error)
         return 0

@@ -162,7 +162,25 @@ Pair16 c_pair_callback(int64_t ctx, Pair16 a, Pair16 b, PairCb cb, int32_t magic
     Pair16 sum;
     sum.u = a.u + b.u + ctx;
     sum.tag = a.tag + b.tag;
+#if defined(__aarch64__)
+    volatile uint64_t saved = 0;
+    volatile uint64_t after = 0;
+    __asm__ volatile("str x28, %0\n\tmov x28, #-1" : "=m"(saved) :: "x28");
+    Pair16 r = cb(ctx, sum, 7, 1234, magic, 99);
+    __asm__ volatile("str x28, %0\n\tldr x28, %1" : "=m"(after) : "m"(saved) : "x28");
+    if (after != UINT64_MAX) { r.u = -999999; }
+    return r;
+#elif defined(__x86_64__)
+    volatile uint64_t saved = 0;
+    volatile uint64_t after = 0;
+    __asm__ volatile("movq %%r15, %0\n\tmovq $-1, %%r15" : "=m"(saved) :: "r15");
+    Pair16 r = cb(ctx, sum, 7, 1234, magic, 99);
+    __asm__ volatile("movq %%r15, %0\n\tmovq %1, %%r15" : "=m"(after) : "m"(saved) : "r15");
+    if (after != UINT64_MAX) { r.u = -999999; }
+    return r;
+#else
     return cb(ctx, sum, 7, 1234, magic, 99);
+#endif
 }
 """
     let c2 = """#include <stdint.h>
@@ -210,7 +228,9 @@ int64_t dead_archive_fn(int64_t x) { return unresolved_unused_archive_member_sym
     run_ok(ar_args)
 
     // Use `{target}` placeholder inside `@link(...)` to verify per-target archive resolution
-    let g_src = """pub extern "C" struct Pair16 {
+    let g_src = """use std.str
+
+pub extern "C" struct Pair16 {
     pub u: i64,
     pub tag: i64,
 }
@@ -235,8 +255,13 @@ pub fn grace_cb_triple(x: i64) -> i64 {
 }
 
 extern "C" fn pair_cb(ctx: i64, v: Pair16, argc: i32, argv: i64, magic: i32, op: i64) -> Pair16 {
+    // Exercise both thread-local arena bump allocation and heap allocation inside a C callback
+    // while the C caller holds a sentinel value in x28 (ARM64) / R15 (x64).
+    var buf = Bytes.with_capacity(64)
+    buf.push_str("cb:" + str.from_i64(ctx) + ":" + str.from_i64(v.u))
+    let extra = if buf.len() > 0 { 0 } else { -10000 }
     Pair16 {
-        u: v.u * 2 + ctx + (argc as i64) + argv + (magic as i64) + op,
+        u: v.u * 2 + ctx + (argc as i64) + argv + (magic as i64) + op + extra,
         tag: v.tag + 100,
     }
 }

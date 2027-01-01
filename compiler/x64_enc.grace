@@ -118,6 +118,7 @@ pub const REL_ABS64_RO:  i64 = 6   // 64-bit absolute vaddr of rodata id + adden
 pub struct X64Asm {
     pub windows: bool,
     pub darwin: bool,
+    pub darwin_tls_fn: i64,
     pub error: str,
     pub code: Bytes,
     pub lbl_pos: Vec[i64],
@@ -153,6 +154,7 @@ pub fn x64_new() -> X64Asm {
     X64Asm {
         windows: false,
         darwin: false,
+        darwin_tls_fn: -1,
         error: "",
         code: Bytes.with_capacity(4096),
         lbl_pos: Vec.with_capacity(64),
