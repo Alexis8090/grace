@@ -5,6 +5,8 @@ use std.fs
 use std.sys
 use std.time
 use std.str
+use std.term
+use std.sandbox
 use std.rt_fs_sys_time.{fs_temp_dir_create}
 
 fn check_paths() {
@@ -86,6 +88,16 @@ fn run_child() -> i64 {
         return 0
     }
     if sys.arg(1) == "--silent" { return 0 }
+    if sys.arg(1) == "--spawn-check" {
+        let line = sys.read_stdin_all()
+        print("CWD=" + sys.cwd() + "|ENV=" + sys.env("GRACE_SPAWN_EX_VAR") + "|IN=" + line)
+        eprint("|ERR_MERGED")
+        return 0
+    }
+    if sys.arg(1) == "--sleep-long" {
+        time.sleep_ms(30000)
+        return 0
+    }
     99
 }
 
@@ -132,6 +144,73 @@ fn check_exec(root: str) with fs.Read + fs.Write {
     assert(sys.exec_capture(argv) == 127 && sys.last_stderr() == "", "missing executable")
 }
 
+fn check_extended(root: str) with fs.Read + fs.Write {
+    // Heap-owned string returns must drop cleanly without trapping grace_free
+    let self_exe = sys.self_exe()
+    assert(str.len(self_exe) > 0 && fs.is_file(self_exe), "sys.self_exe returns live executable")
+    assert(fs.readlink(fs.path_join(root, "nope")) == "", "fs.readlink empty owned str")
+    assert(str.len(sandbox.apply_landlock(StrVec.new(), false)) > 0, "sandbox.apply_landlock owned error str")
+
+    // Terminal helpers
+    let _ = term.is_tty_fd(0)
+    let sz = term.size_fd(1)
+    assert(sz.cols > 0 && sz.rows > 0, "term.size_fd valid dimensions")
+
+    // sys.env_entries() live enumeration
+    assert(sys.set_env("GRACE_WIN_ENUM_TEST", "enum_val"), "set env for enum")
+    let entries = sys.env_entries()
+    var saw_enum = false
+    var ei: i64 = 0
+    while ei < entries.len() {
+        if str.eq(entries.get(ei), "GRACE_WIN_ENUM_TEST=enum_val") { saw_enum = true }
+        ei += 1
+    }
+    assert(saw_enum, "sys.env_entries enumerates live environment")
+    assert(sys.unset_env("GRACE_WIN_ENUM_TEST"), "unset enum env")
+
+    // sys.Command streaming pipes, custom env, cwd, merged stderr, poll_stdout, wait
+    let sub = fs.path_join(root, "spawn_cwd")
+    assert(fs.mkdir_all(sub), "create spawn cwd")
+    var cmd = sys.Command.new(self_exe)
+    cmd.arg("--spawn-check")
+    cmd.cwd(sub)
+    cmd.env("GRACE_SPAWN_EX_VAR", "win_custom_42")
+    cmd.stdin(sys.STDIO_PIPE)
+    cmd.stdout(sys.STDIO_PIPE)
+    cmd.stderr(sys.STDIO_MERGE)
+    var child = cmd.spawn()
+    assert(child.is_valid(), "Command.spawn valid handle")
+    assert(child.write_stdin("hello-pipe") == 10, "Child.write_stdin")
+    child.close_stdin()
+    var out = Bytes.new()
+    while child.poll_stdout(5000) {
+        let chunk = child.read_stdout(4096)
+        if chunk.len() == 0 { break }
+        out.push_bytes(chunk)
+    }
+    child.close_pipes()
+    let rc = child.wait()
+    let out_str = out.to_str()
+    assert(rc == 0, "Child.wait exit 0")
+    assert(str.contains(out_str, "ENV=win_custom_42"), "custom env passed")
+    assert(str.contains(out_str, "IN=hello-pipe"), "stdin pipe delivered")
+    assert(str.contains(out_str, "|ERR_MERGED"), "stderr merged into stdout")
+    assert(str.contains(out_str, "spawn_cwd"), "custom cwd applied")
+
+    // Child.try_wait + kill
+    var kcmd = sys.Command.new(self_exe)
+    kcmd.arg("--sleep-long")
+    kcmd.stdin(sys.STDIO_NULL)
+    kcmd.stdout(sys.STDIO_NULL)
+    kcmd.stderr(sys.STDIO_NULL)
+    var kchild = kcmd.spawn()
+    assert(kchild.is_valid(), "spawn sleeper")
+    assert(kchild.try_wait() == -2, "try_wait reports still running")
+    assert(kchild.kill(9), "kill sleeper")
+    let krc = kchild.wait()
+    assert(krc != 0, "killed child non-zero exit")
+}
+
 fn main() -> i64 with fs.Read + fs.Write {
     if sys.argc() > 1 { return run_child() }
     assert sys.os() == "windows" && sys.arch() == (if ARCH_ARM64 == 1 { "aarch64" } else { "x86_64" })
@@ -150,6 +229,7 @@ fn main() -> i64 with fs.Read + fs.Write {
     assert(str.len(root) > 0 && fs.is_dir(root), "create temp directory")
     check_files(root)
     check_exec(root)
+    check_extended(root)
     assert(fs.remove_all(root) && !fs.exists(root), "cleanup")
     println("Win64 filesystem, process and time checks passed")
     0

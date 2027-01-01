@@ -234,7 +234,7 @@ pub fn grace_sys_unset_env(name: str) -> i64 {
 // Browser modules can use in-memory databases and import/export images.
 // There is no synchronous filesystem or process-shared file locking here.
 // SQLite file operations return SQLITE_CANTOPEN before acquiring a handle.
-pub fn fs_read_regular_text(path: str, limit: i64, private_file: bool) -> str { "" }
+pub fn fs_read_regular_text(path: str, limit: i64, private_file: bool) -> str { let _ = path; let _ = limit; let _ = private_file; str.concat("", "") }
 pub fn pager_path(path: str) -> str { str.concat(path, "") }
 pub fn pager_exists(path: str) -> bool { false }
 pub fn pager_backup(source: str, path: str, data: Bytes) -> bool { false }
@@ -264,13 +264,13 @@ pub fn grace_fs_chmod(path: str, mode: i64) -> i64 { let _ = path; let _ = mode;
 pub fn grace_fs_write_text_mode(path: str, content: str, mode: i64) -> i64 { let _ = path; let _ = content; let _ = mode; 0 }
 pub fn grace_fs_write_bytes_mode(path: str, content: Bytes, mode: i64) -> i64 { let _ = path; let _ = content; let _ = mode; 0 }
 pub fn grace_fs_symlink(target: str, link_path: str) -> i64 { let _ = target; let _ = link_path; 0 }
-pub fn grace_fs_readlink(path: str) -> str { let _ = path; "" }
+pub fn grace_fs_readlink(path: str) -> str { let _ = path; str.concat("", "") }
 pub fn grace_fs_is_symlink(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_is_executable(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_mtime_ns(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes { let _ = path; let _ = max_bytes; Bytes.new() }
 pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 { let _ = path; names.clear(); kinds.clear(); 0 }
-pub fn grace_sys_self_exe() -> str { "" }
+pub fn grace_sys_self_exe() -> str { str.concat("", "") }
 pub fn grace_sys_env_entries() -> StrVec { StrVec.new() }
 pub fn grace_sys_setsid() -> i64 { -1 }
 pub fn grace_sys_ignore_sigpipe() {}
@@ -303,9 +303,9 @@ pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 { let _ = fd; let _ = sa
 pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 { fds.clear(); 0 }
 pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) { let _ = read_fd; let _ = saved_out; let _ = saved_err }
 pub fn grace_sandbox_landlock_abi() -> i64 { 0 }
-pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str { let _ = write_roots; let _ = allow_net; "sandbox unavailable on web" }
+pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str { let _ = write_roots; let _ = allow_net; str.concat("", "sandbox unavailable on web") }
 pub fn grace_fs_dir_close(fd: i64) {}
-pub fn grace_fs_dir_read_text(fd: i64, rel: str) -> str { "" }
+pub fn grace_fs_dir_read_text(fd: i64, rel: str) -> str { let _ = fd; let _ = rel; str.concat("", "") }
 pub fn grace_fs_dir_write_text(fd: i64, rel: str, content: str) -> i64 { 0 }
 pub fn grace_fs_dir_exists(fd: i64, rel: str) -> i64 { 0 }
 pub fn grace_fs_dir_remove(fd: i64, rel: str) -> i64 { 0 }
