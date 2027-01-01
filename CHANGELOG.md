@@ -13,7 +13,14 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 ### Added
 - **`.clone()`** on `Vec[T]`, `Bytes`, `StrVec`, tuples, `Option`, `Result`, maps, sets and the other containers, and in generic code. `@derive(Clone)` works on generic types and on fields of all of these. New errors: `missing_clone`, `missing_type`.
 
+- **`Thread.detach()`** lets a thread run on by itself. Dropping a handle waits for its thread, and so does `let _ = thread.spawn(...)`. The stack and the record of a detached thread are freed after it ends.
+- **`fs.file_id(path)` and `fs.link_count(path)`** tell whether two paths are one file, whatever they are called.
+
 ### Fixed
+- **Text kept by a function:** `fn set(mut t: T, s: str) { t.s = s }`, or storing `s` behind a lock, left the field with text that the caller freed afterwards. The caller now keeps its hands off text that the function may have stored.
+- **Text that was never freed:** the result of a function that returns text it made on some paths and a literal on others, text made for a call (`f(a + b)`), what a `var` is assigned from a local, and the arguments of `Dict.set`, `Bytes.from_str` and `json.parse`.
+- **`return` of a `var` that only ever had a literal** or another name's text handed the caller text it may not free.
+- **`fs.abs_path` and `fs.realpath` on Windows** only tidied the path. They now resolve junctions, symbolic links, 8.3 names and `\\?\` prefixes as on other systems, for as much of the path as exists.
 - **Recursive types:** a list or tree drops all of its values, not only the first, and a very long list no longer overflows the stack.
 - **Statics:** assigning to a `static mut` drops its old value, and using a part of one after it may have been replaced is an error.
 - **Loops:** `for (a, b) in pairs` binds the names. It parsed before, but they were undefined.

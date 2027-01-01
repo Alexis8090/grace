@@ -328,6 +328,12 @@ static mut g_ml_str_fns: Vec[i64]       = 0 // fn_sym
 static mut g_ml_box_fns: Vec[i64]       = 0 // functions that return a plain struct or tuple, which has nothing to drop
 static mut g_ml_own_fns: Vec[i64]       = 0 // every function of the program that has a body
 static mut g_ml_reads: HashMap          = 0 // name -> 1 when no function of that name can keep a plain struct it is given, else 2
+static mut g_ml_text_use: HashMap       = 0 // name -> TEXT_* of the functions with that name, plus 1
+static mut g_ml_text_fn: HashMap        = 0 // function -> the same for that one alone
+static mut g_ml_text_rounds: i64        = 0
+static mut g_ml_fn_syms: Vec[i64]       = 0 // the names of `g_ml_own_fns`
+static mut g_ml_copy_fields: HashMap    = 0 // field name -> 1 when every field of that name copies the text put in it, else 2
+static mut g_ml_fn_lit_ret: HashMap     = 0 // functions that return text they made, or a literal
 static mut g_ml_fn_box: HashMap         = 0 // those that always return one they just made -> its size
 static mut g_ml_of_fns: Vec[i64]          = 0 // functions that return `T of(x)` by value
 static mut g_ml_owner: HashMap          = 0 // fn_sym -> owner_st_sym
@@ -926,6 +932,8 @@ pub struct MlCtx {
     catch_type: Vec[i64],
 
     ret_gen: Vec[i64],
+    own_made: i64, // `ml_owned_result` found text that the function made
+    own_lit: i64,  // and a literal
     box_body: i64, // the function that `ml_find_box_fns` looks at, or -1
     no_unbox_gen: Vec[i64],
     kept_gen: Vec[i64],
@@ -1157,6 +1165,8 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         catch_defmark: Vec[i64].with_capacity(8),
         catch_type: Vec[i64].with_capacity(8),
         ret_gen: Vec[i64].new(),
+        own_made: 0,
+        own_lit: 0,
         box_body: -1,
         no_unbox_gen: Vec[i64].new(),
         kept_gen: Vec[i64].new(),
@@ -1362,6 +1372,8 @@ fn ml_ctx_stub() -> MlCtx {
         catch_defmark: Vec[i64].new(),
         catch_type: Vec[i64].new(),
         ret_gen: Vec[i64].new(),
+        own_made: 0,
+        own_lit: 0,
         box_body: -1,
         no_unbox_gen: Vec[i64].new(),
         kept_gen: Vec[i64].new(),
@@ -1787,6 +1799,12 @@ fn ml_init() {
         g_ml_fn_box.clear()
         g_ml_own_fns.clear()
         g_ml_reads.clear()
+        g_ml_text_use.clear()
+        g_ml_fn_lit_ret.clear()
+        g_ml_copy_fields.clear()
+        g_ml_fn_syms.clear()
+        g_ml_text_rounds = 0
+        g_ml_text_fn.clear()
         g_ml_of_fns.clear()
         g_ml_owner.clear()
         g_ml_sym_to_fid.clear()
@@ -1903,6 +1921,11 @@ fn ml_init() {
     g_ml_fn_box          = HashMap.with_capacity(64)
     g_ml_own_fns         = Vec[i64].with_capacity(1024)
     g_ml_reads           = HashMap.with_capacity(1024)
+    g_ml_text_use        = HashMap.with_capacity(1024)
+    g_ml_fn_lit_ret      = HashMap.with_capacity(64)
+    g_ml_text_fn         = HashMap.with_capacity(1024)
+    g_ml_fn_syms         = Vec[i64].with_capacity(1024)
+    g_ml_copy_fields     = HashMap.with_capacity(256)
     g_ml_of_fns = Vec[i64].with_capacity(8)
     g_ml_owner           = HashMap.with_capacity(128)
     g_ml_sym_to_fid      = HashMap.with_capacity(1024)
@@ -6893,7 +6916,10 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                 e_tag = ml_infer_expr_type_tag(mut ml, eb)
             }
         }
-        if tk == LK_OWNED_STR && ek == LK_OWNED_STR && t_own != 0 && e_own != 0 {
+        // `ml_emit_if` copies a literal when the other branch makes its text
+        let t_made = tk == LK_OWNED_STR && t_own != 0
+        let e_made = ek == LK_OWNED_STR && e_own != 0
+        if (t_made && (e_made || ml_lit_text(eb))) || (e_made && ml_lit_text(tb)) {
             ml.infer_owned = 1
             return LK_OWNED_STR
         }
@@ -7102,15 +7128,37 @@ fn ml_index_decls() {
 fn ml_owned_result(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
     if e < 0 { return false }
     let k: i64 = g_n_kind[e]
+    // A literal is copied where the function returns it, see `ml_ret_text`
+    if k == NK_LIT_STR && kind == LK_STR { ml.own_lit = 1; return true }
+    if k == NK_BLOCK || k == NK_IF { return ml_owned_branch(mut ml, f, kind, e) }
+    let made = ml_owned_leaf(mut ml, f, kind, e)
+    if made { ml.own_made = 1 }
+    made
+}
+
+fn ml_owned_branch(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
+    if kind == LK_UINODE { return false }
+    if g_n_kind[e] == NK_BLOCK { return ml_owned_result(mut ml, f, kind, g_n_i0[e]) }
+    g_n_i1[e] >= 0 && g_n_i2[e] >= 0 && ml_owned_result(mut ml, f, kind, g_n_i1[e]) && ml_owned_result(mut ml, f, kind, g_n_i2[e])
+}
+
+// Whether `e` is a literal on every path
+fn ml_lit_text(e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    k == NK_LIT_STR || (k == NK_BLOCK && ml_lit_text(g_n_i0[e])) || (k == NK_IF && ml_lit_text(g_n_i1[e]) && ml_lit_text(g_n_i2[e]))
+}
+
+// What the current function returns: text that it may have made, or a literal, which is copied so that the caller can free both
+fn ml_ret_text(mut ml: MlCtx, mut m: MirMod, v: i64) -> i64 {
+    if ml.terminated != 0 || v < 0 || g_ml_fn_lit_ret.len() == 0 || !g_ml_fn_lit_ret.contains(ml.fn_sym) { return v }
+    ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_OWN, MT_PTR, ml_ensure_ty(mut ml, mut m, v, MT_PTR))
+}
+
+fn ml_owned_leaf(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
+    let k: i64 = g_n_kind[e]
     if kind == LK_UINODE { return k == NK_VIEW && g_n_i0[e] == VIEW_UI }
     if k == NK_UNARY && g_n_i0[e] == UOP_TAKE { return ml_owned_result(mut ml, f, kind, g_n_i1[e]) }
-    if k == NK_BLOCK { return ml_owned_result(mut ml, f, kind, g_n_i0[e]) }
-    if k == NK_IF {
-        let tb: i64 = g_n_i1[e]
-        let eb: i64 = g_n_i2[e]
-        if tb < 0 || eb < 0 { return false }
-        return ml_owned_result(mut ml, f, kind, tb) && ml_owned_result(mut ml, f, kind, eb)
-    }
     if k == NK_PATH && kind == LK_STR {
         let psym: i64 = g_n_sym0[e]
         var pi: i64 = 0
@@ -13058,7 +13106,7 @@ fn ml_declare_fn(mut ml: MlCtx, f: i64, owner_sym: i64) {
     if external { g_ml_ext_fn_ret_lk.insert(sym, rk) }
     else if rk == LK_STR && !g_ml_fn_ret_borrowed.contains(sym) { g_ml_str_fns.push(sym) }
     else if rk == LK_UINODE && !g_ml_fn_ret_borrowed.contains(sym) && ml_fn_returns_owned(mut ml, f, LK_UINODE) { g_ml_ui_owned.insert(sym, 1) }
-    if !external && g_n_i2[f] >= 0 { g_ml_own_fns.push(f) }
+    if !external && g_n_i2[f] >= 0 { g_ml_own_fns.push(f); g_ml_fn_syms.push(sym) }
     if !external && (rst > 0 || rk == LK_TUPLE) && g_n_i3[f] < 0 && g_n_i2[f] >= 0 && !g_ml_fn_ret_borrowed.contains(sym) && g_mod_is_rt[g_n_mod[f]] == 0 { g_ml_box_fns.push(sym) }
     g_ml_fn_ret_kind.insert(sym, rk)
     g_ml_fn_ret_mtys.insert(sym, rmt)
@@ -13491,9 +13539,11 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
     ml_index_decls()
     ml_collect_opt_str(mut ml)
     let saved_fn_sym = ml.fn_sym
+    ml_find_text_use(mut ml)
     var changed = true
     while changed {
         changed = false
+        var text_changed = false
         if g_ml_opt_str.len() > 0 {
             i = 0
             while i < g_ml_enum_ret_fns.len() {
@@ -13520,12 +13570,18 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
                 let f = g_ml_defined_fns.get_or(sym, -1)
                 ml.cur_mod = g_n_mod[f]
                 ml.fn_sym = sym
-                if ml_fn_returns_owned_str(mut ml, f) {
+                ml.own_made = 0
+                ml.own_lit = 0
+                if ml_fn_returns_owned_str(mut ml, f) && ml.own_made != 0 {
                     g_ml_fn_ret_kind.insert(sym, LK_OWNED_STR)
+                    if ml.own_lit != 0 { g_ml_fn_lit_ret.insert(sym, 1) }
                     changed = true
+                    text_changed = true
                 }
             }
         }
+        // That a function returns new text may show that others only read what they are given, and the other way round
+        if text_changed { ml_find_text_use(mut ml) }
     }
     ml.fn_sym = saved_fn_sym
     // `T of(x)` is a part of `x`, unless the function only ever returns what it made itself
@@ -13535,6 +13591,274 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
     ml_prescan_synth_drops(mut ml, root)
     ml_prescan_clones(mut ml)
     ml_find_box_fns(mut ml)
+}
+
+const TEXT_READ: i64  = 0 // only looks at the text it is given
+const TEXT_RT: i64    = 1 // hands it to the runtime, which may refer to it in a handle that it returns
+const TEXT_KEEP: i64  = 2 // may store it
+
+// What the functions of each name do with text that they are given. As with `g_ml_reads`, the best is assumed of every
+// name until a function shows otherwise.
+fn ml_find_text_use(mut ml: MlCtx) {
+    let mid = ml.cur_mod
+    g_ml_text_use.clear()
+    g_ml_text_fn.clear()
+    for n in 0..g_n_kind.len() {
+        if g_n_kind[n] != NK_FIELD || g_ml_text_rounds > 0 { continue }
+        ml.cur_mod = g_n_mod[n]
+        let copies = ml_lk_copies_text(ml_infer_type_node_kind(mut ml, g_n_i0[n])) && g_ml_copy_fields.get_or(g_n_sym0[n], 1) == 1
+        g_ml_copy_fields.insert(g_n_sym0[n], if copies { 1 } else { 2 })
+    }
+    g_ml_text_rounds += 1
+    var fns = Vec[i64].new()
+    for f in g_ml_own_fns {
+        var n = 0
+        var takes = false
+        for i in 0..ast_clen(f) {
+            let p = ast_child(f, i)
+            if !ml_text_param(mut ml, f, p) { continue }
+            if g_n_i0[p] == PM_TAKE { takes = true } else { n += 1 }
+        }
+        if n > 0 && !takes { fns.push(f) }
+        let u = if takes { TEXT_KEEP } else { TEXT_READ } + 1
+        g_ml_text_fn.insert(f, u)
+        if g_ml_text_use.get_or(g_n_sym0[f], 0) < u { g_ml_text_use.insert(g_n_sym0[f], u) }
+    }
+    var syms = HashMap.with_capacity(1024)
+    for s in g_ml_fn_syms { let f = g_ml_defined_fns.get_or(s, -1); if f >= 0 { syms.insert(f, s) } }
+    var names = Vec[i64].new()
+    var more = true
+    while more {
+        more = false
+        for f in fns {
+            let had = g_ml_text_fn.get_or(f, 0)
+            if had > TEXT_KEEP { continue }
+            ml.cur_mod = g_n_mod[f]
+            names.clear()
+            for i in 0..ast_clen(f) { let p = ast_child(f, i); if ml_text_param(mut ml, f, p) { names.push(g_n_sym0[p]) } }
+            var u = ml_text_use(mut ml, f, g_n_i2[f], mut names)
+            var n = 0
+            while n != names.len() && u < TEXT_KEEP { n = names.len(); u = ml_text_use(mut ml, f, g_n_i2[f], mut names) }
+            if ml_is_text_of(g_n_i2[f], names) { u = TEXT_KEEP }
+            if u == TEXT_RT && ml_callee_only_reads(mut ml, syms.get_or(f, 0)) { u = TEXT_READ }
+            if u + 1 > had {
+                g_ml_text_fn.insert(f, u + 1)
+                if g_ml_text_use.get_or(g_n_sym0[f], 0) < u + 1 { g_ml_text_use.insert(g_n_sym0[f], u + 1) }
+                more = true
+            }
+        }
+    }
+    ml.cur_mod = mid
+}
+
+fn ml_text_param(mut ml: MlCtx, f: i64, p: i64) -> bool {
+    if g_n_kind[p] != NK_PARAM { return false }
+    if g_n_i2[p] != 0 { return g_n_sym1[f] == SYM_STR }
+    g_n_i1[p] >= 0 && g_n_kind[g_n_i1[p]] != NK_TY_FN && lk_is_str(ml_infer_type_node_kind(mut ml, g_n_i1[p]))
+}
+
+// Whether the value of `e` may be the text of one of `names`
+fn ml_is_text_of(e: i64, names: Vec[i64]) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH { for s in names { if g_n_sym0[e] == s { return true } } }
+    if k == NK_BLOCK || k == NK_COMPTIME || k == NK_LOOP { return ml_is_text_of(g_n_i0[e], names) }
+    if k == NK_UNARY { return ml_is_text_of(g_n_i1[e], names) }
+    if k == NK_IF || (k == NK_BINARY && g_n_i0[e] == BOP_COALESCE) { return ml_is_text_of(g_n_i1[e], names) || ml_is_text_of(g_n_i2[e], names) }
+    if k == NK_CATCH { return ml_is_text_of(g_n_i0[e], names) || ml_is_text_of(g_n_i1[e], names) }
+    if k == NK_MATCH { for i in 0..ast_clen(e) { if ml_is_text_of(g_n_i2[ast_child(e, i)], names) { return true } } }
+    false
+}
+
+fn ml_pat_names(pat: i64) -> bool {
+    if pat < 0 { return false }
+    let k: i64 = g_n_kind[pat]
+    k != NK_PAT_WILD && k != NK_PAT_LIT && k != NK_PAT_RANGE && !(k == NK_PAT_VARIANT && ast_clen(pat) == 0)
+}
+
+fn ml_has_let(f: i64, sym: i64) -> bool {
+    var at: i64 = g_ml_decl_at.get_or(sym, 0) - 1
+    while at >= 0 {
+        let n: i64 = g_ml_decls[at]
+        if (g_n_kind[n] == NK_STMT_LET || g_n_kind[n] == NK_STMT_VAR) && g_n_i2[n] == 0 && g_n_mod[n] == g_n_mod[f] && g_n_start[n] >= g_n_start[g_n_i2[f]] && g_n_end[n] <= g_n_end[g_n_i2[f]] { return true }
+        at = g_ml_decls[at + 1] - 1
+    }
+    false
+}
+
+fn ml_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// TEXT_* for what `e`, a part of function `f`, does with the text of `names`, to which it adds locals that may have it too
+fn ml_text_use(mut ml: MlCtx, f: i64, e: i64, mut names: Vec[i64]) -> i64 {
+    if e < 0 { return TEXT_READ }
+    let k: i64 = g_n_kind[e]
+    if (k >= NK_LIT_INT && k <= NK_LIT_TAGSTR) || k == NK_LIT_BYTES || k == NK_PATH || k == NK_CONTINUE || (k >= NK_TY_PATH && k <= NK_TY_UNION) { return TEXT_READ }
+    let a: i64 = g_n_i0[e]
+    let b: i64 = g_n_i1[e]
+    var u = TEXT_READ
+    if k == NK_STMT_LET || k == NK_STMT_VAR {
+        if ml_is_text_of(b, names) {
+            if g_n_i2[e] != 0 || (g_n_i3[e] >= 0 && g_n_kind[g_n_i3[e]] != NK_PAT_IDENT) { return TEXT_KEEP }
+            if !chk_sym_in(names, g_n_sym0[e]) { names.push(g_n_sym0[e]) }
+        }
+        if ast_clen(e) > 0 { u = ml_text_use(mut ml, f, ast_child(e, 0), mut names) }
+        return ml_max(u, ml_text_use(mut ml, f, b, mut names))
+    }
+    if k == NK_ASSIGN {
+        if a == AOP_ASSIGN && ml_is_text_of(g_n_i2[e], names) {
+            if g_n_kind[b] != NK_PATH || !ml_has_let(f, g_n_sym0[b]) { return TEXT_KEEP }
+            if !chk_sym_in(names, g_n_sym0[b]) { names.push(g_n_sym0[b]) }
+        }
+        return ml_max(ml_text_use(mut ml, f, b, mut names), ml_text_use(mut ml, f, g_n_i2[e], mut names))
+    }
+    if k == NK_CALL || k == NK_METHOD_CALL {
+        var given = k == NK_METHOD_CALL && ml_is_text_of(a, names)
+        u = ml_text_use(mut ml, f, a, mut names)
+        for i in 0..ast_clen(e) {
+            let v: i64 = g_n_i0[ast_child(e, i)]
+            if ml_is_text_of(v, names) { given = true }
+            u = ml_max(u, ml_text_use(mut ml, f, v, mut names))
+        }
+        return if given && u < TEXT_KEEP { ml_max(u, ml_call_text_use(mut ml, f, e)) } else { u }
+    }
+    if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR || k == NK_BLOCK {
+        for i in 0..ast_clen(e) {
+            var c = ast_child(e, i)
+            if g_n_kind[c] == NK_ARG || k == NK_STRUCT_LIT { c = g_n_i0[c] }
+            if k != NK_INTERP_STR && k != NK_BLOCK && ml_is_text_of(c, names) { return TEXT_KEEP }
+            u = ml_max(u, ml_text_use(mut ml, f, c, mut names))
+        }
+        return if k == NK_BLOCK { ml_max(u, ml_text_use(mut ml, f, a, mut names)) } else { u }
+    }
+    if k == NK_RETURN || k == NK_THROW || k == NK_BREAK || k == NK_BECOME || k == NK_CAST || k == NK_TRY {
+        return if ml_is_text_of(a, names) { if k == NK_CAST { TEXT_RT } else { TEXT_KEEP } } else { ml_text_use(mut ml, f, a, mut names) }
+    }
+    if k == NK_STMT_EXPR || k == NK_STMT_DEFER || k == NK_LOOP || k == NK_COMPTIME || k == NK_FIELD_ACCESS { return ml_text_use(mut ml, f, a, mut names) }
+    if k == NK_UNARY { return ml_text_use(mut ml, f, b, mut names) }
+    if k == NK_BINARY { return ml_max(ml_text_use(mut ml, f, b, mut names), ml_text_use(mut ml, f, g_n_i2[e], mut names)) }
+    if k == NK_WHILE || k == NK_FOR || k == NK_RANGE || k == NK_INDEX || k == NK_CATCH || k == NK_STMT_ASSERT || k == NK_STMT_CHECK || k == NK_IF {
+        u = ml_max(ml_text_use(mut ml, f, a, mut names), ml_text_use(mut ml, f, b, mut names))
+        return if k == NK_IF { ml_max(u, ml_text_use(mut ml, f, g_n_i2[e], mut names)) } else { u }
+    }
+    if k == NK_IS { return if ml_is_text_of(a, names) && ml_pat_names(b) { TEXT_KEEP } else { ml_text_use(mut ml, f, a, mut names) } }
+    if k == NK_MATCH {
+        u = ml_text_use(mut ml, f, a, mut names)
+        for i in 0..ast_clen(e) {
+            let arm = ast_child(e, i)
+            if ml_is_text_of(a, names) && ml_pat_names(g_n_i0[arm]) { return TEXT_KEEP }
+            u = ml_max(u, ml_max(ml_text_use(mut ml, f, g_n_i1[arm], mut names), ml_text_use(mut ml, f, g_n_i2[arm], mut names)))
+        }
+        return u
+    }
+    if k == NK_CLOSURE && !ml_names_in(a, names) { return TEXT_READ }
+    TEXT_KEEP
+}
+
+// Whether `e` mentions one of `names`
+fn ml_names_in(e: i64, names: Vec[i64]) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH { return ml_is_text_of(e, names) }
+    if (k >= NK_LIT_INT && k <= NK_LIT_TAGSTR) || k == NK_LIT_BYTES || k == NK_CONTINUE || (k >= NK_TY_PATH && k <= NK_TY_UNION) { return false }
+    if k < NK_STMT_LET || k == NK_HANDLE || k >= NK_VIEW { return true }
+    let one = k == NK_UNARY || k == NK_STMT_LET || k == NK_STMT_VAR || k == NK_ASSIGN || k == NK_BINARY
+    if !one && ml_names_in(g_n_i0[e], names) { return true }
+    let two = one || k == NK_IF || k == NK_WHILE || k == NK_FOR || k == NK_RANGE || k == NK_INDEX || k == NK_CATCH || k == NK_STMT_ASSERT || k == NK_STMT_CHECK || k == NK_MATCH_ARM
+    if two && ml_names_in(g_n_i1[e], names) { return true }
+    if (k == NK_IF || k == NK_ASSIGN || k == NK_BINARY || k == NK_MATCH_ARM) && ml_names_in(g_n_i2[e], names) { return true }
+    for i in 0..ast_clen(e) { let c = ast_child(e, i); if g_n_kind[c] != NK_PARAM && ml_names_in(c, names) { return true } }
+    false
+}
+
+// TEXT_* for call `e` in function `f`, which passes it text
+fn ml_call_text_use(mut ml: MlCtx, f: i64, e: i64) -> i64 {
+    let r: i64 = g_n_i0[e]
+    if g_n_kind[e] == NK_CALL {
+        if g_n_kind[r] != NK_PATH { return TEXT_KEEP }
+        let name: i64 = g_n_sym0[r]
+        if ml_declares(g_n_i2[f], name) { return TEXT_KEEP } // the value of a local
+        let u = g_ml_text_use.get_or(name, 0)
+        if u > 0 { return u - 1 }
+        if (ml_mth_fl(name) & MF_NLL_PRINT_FN) != 0 { return TEXT_READ }
+        let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, name)
+        return if nid >= 0 && g_n_kind[nid] == NK_FN { TEXT_RT } else { TEXT_KEEP }
+    }
+    let name: i64 = g_n_sym0[e]
+    var ours = false // a function of a module or type, or another method of `self`
+    if g_n_kind[r] == NK_PATH {
+        let base: i64 = g_n_sym0[r]
+        ours = !ml_declares(g_n_i2[f], base)
+        if ours && base == SYM_RT && str.eq(ml_sym_str(ml, name), "json_parse") { return TEXT_READ } // the document has a copy
+        if ours && (base == SYM_RT || base == SYM_MEM) { return TEXT_RT }
+        if ours && base == SYM_STR && g_ml_text_use.get_or(name, 0) == 0 { return TEXT_READ }
+        let mid = if ours { mod_resolve_alias_sym(ml.cur_mod, base) } else { -1 }
+        if mid >= 0 {
+            let nid = ml_resolve_member_sym(mut ml, mid, name)
+            return if nid < 0 || g_n_kind[nid] != NK_FN { TEXT_KEEP } else { g_ml_text_fn.get_or(nid, TEXT_RT + 1) - 1 }
+        }
+        if str.eq(ml_sym_str(ml, base), "self") { ours = g_n_sym1[f] > 0 && ml_lk_from_sym(g_n_sym1[f]) == LK_SCALAR }
+    }
+    // Built-in text containers store their own copy. Others store what they get, whatever a function of that name does.
+    if ml_copies_text(mut ml, f, r) { return TEXT_READ }
+    let u = g_ml_text_use.get_or(name, 0)
+    if u == 0 {
+        let reads = (ml_mth_fl(name) & (MF_STR_CMP_MTH | MF_STR_OWNED_MTH)) != 0 || name == SYM_LEN || name == SYM_IS_EMPTY || name == SYM_CONTAINS || name == SYM_SPLIT || name == SYM_LINES || name == SYM_TRIM || str.starts_with(ml_sym_str(ml, name), "push_") || str.starts_with(ml_sym_str(ml, name), "slice_eq")
+        return if reads { TEXT_READ } else { TEXT_KEEP }
+    }
+    if !ours && ml_stores_elem(ml_sym_str(ml, name)) { return TEXT_KEEP }
+    u - 1
+}
+
+// Methods of `Vec` and other built-in containers that store what they are given
+fn ml_stores_elem(name: str) -> bool {
+    str.eq(name, "push") || str.eq(name, "insert") || str.eq(name, "set") || str.eq(name, "replace") || str.eq(name, "send") ||
+        str.eq(name, "push_back") || str.eq(name, "push_front") || str.eq(name, "get_or_insert") || str.eq(name, "store") || str.eq(name, "swap")
+}
+
+// Whether `r` is a `StringBuilder`, `StrVec`, `Dict`, `Bytes` or text, judged by its declaration
+fn ml_copies_text(mut ml: MlCtx, f: i64, r: i64) -> bool {
+    if r < 0 { return false }
+    var ty: i64 = -1
+    if g_n_kind[r] == NK_PATH {
+        let sym: i64 = g_n_sym0[r]
+        for i in 0..ast_clen(f) { let p = ast_child(f, i); if g_n_kind[p] == NK_PARAM && g_n_sym0[p] == sym && g_n_i2[p] == 0 { ty = g_n_i1[p] } }
+        let d = ml_only_decl(f, sym)
+        if ty < 0 && d >= 0 {
+            ty = g_n_i0[d]
+            // `var x = StrVec.new()`
+            let v: i64 = g_n_i1[d]
+            if ty < 0 && g_n_kind[v] == NK_METHOD_CALL && g_n_kind[g_n_i0[v]] == NK_PATH && (str.eq(ml_sym_str(ml, g_n_sym0[v]), "new") || str.eq(ml_sym_str(ml, g_n_sym0[v]), "with_capacity")) {
+                return ml_lk_copies_text(ml_lk_from_sym(g_n_sym0[g_n_i0[v]])) && ml_resolve_local_sym(mut ml, ml.cur_mod, g_n_sym0[g_n_i0[v]]) < 0
+            }
+            // `var x = f()` or `module.f()`
+            if ty < 0 && (g_n_kind[v] == NK_CALL || (g_n_kind[v] == NK_METHOD_CALL && g_n_kind[g_n_i0[v]] == NK_PATH && mod_resolve_alias_sym(ml.cur_mod, g_n_sym0[g_n_i0[v]]) >= 0)) {
+                let target = ml_call_target(mut ml, v)
+                return target > 0 && ml_lk_copies_text(g_ml_fn_ret_kind.get_or(target, LK_SCALAR))
+            }
+        }
+        if d < 0 && ty < 0 && !ml_declares(g_n_i2[f], sym) {
+            let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, sym)
+            if nid >= 0 && g_n_kind[nid] == NK_STATIC { ty = g_n_i0[nid] }
+        }
+        // Another declaration of the name may be of another type
+        if ty >= 0 && d < 0 && ml_has_let(f, sym) { return false }
+    } else if g_n_kind[r] == NK_FIELD_ACCESS { return g_ml_copy_fields.get_or(g_n_sym0[r], 2) == 1 }
+    ty >= 0 && ml_lk_copies_text(ml_infer_type_node_kind(mut ml, ty))
+}
+
+fn ml_lk_copies_text(lk: i64) -> bool { lk_is_str(lk) || lk == LK_STRVEC || lk == LK_SB || lk == LK_DICT || lk_is_bytes(lk) }
+
+// Whether text passed to function `sym` is the caller's alone again afterwards
+fn ml_callee_reads_text(mut ml: MlCtx, sym: i64) -> bool {
+    let f = g_ml_defined_fns.get_or(sym, -1)
+    if f < 0 { return false }
+    let u = g_ml_text_fn.get_or(f, TEXT_KEEP + 1) - 1
+    u == TEXT_READ || (u == TEXT_RT && ml_callee_only_reads(mut ml, sym))
+}
+
+fn chk_sym_in(v: Vec[i64], sym: i64) -> bool {
+    for s in v { if s == sym { return true } }
+    false
 }
 
 // Plain structs and tuples have no owner, as nothing keeps track of who else has them. One that a function just made
@@ -14825,7 +15149,7 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
         if ml.terminated == 0 { result = ml_const_i64(mut ml, mut m, 0) }
     }
     if ml.terminated == 0 {
-        if gives { ml_settle_temps(mut ml, mut m, tm, body, false) }
+        if gives { ml_settle_temps(mut ml, mut m, tm, body, false); result = ml_ret_text(mut ml, mut m, result) }
         var ret_e = body
         if ret_e >= 0 && g_n_kind[ret_e] == NK_BLOCK { ret_e = g_n_i0[ret_e] }
         if ml.fn_ret_is_ref_cur == 0 && !g_ml_fn_ret_borrowed.contains(ml.fn_sym) && ret_e >= 0 {
@@ -15936,6 +16260,8 @@ fn ml_emit_stmt_nll_inner(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_id
     let sep = track && !is_str && (oslot >= 0 || ml_needs_own_slot(ml, nsym))
     if is_str && ml_needs_own_slot(ml, nsym) { owned = 0 }
     if track && !is_str && (ml_is_assigned(ml, nsym) || (adi >= 0 && ml_is_assigned(ml, g_n_sym0[b]))) { owned = 1 }
+    // `let b = a` is another name for the text of `a`, which may end up where `a` cannot see it
+    if is_str && track && b >= 0 && !ml_text_is_owned(mut ml, b) && ml_may_keep(mut ml, ml.cur_fn_body, nsym, 0, false, false) { ml_share_text(mut ml, mut m, b) }
     let need_drop = !by_ref && owned != 0 && !ml_ret_var_has(mut ml, nsym)
     let drop_fn = if need_drop { ml_struct_drop_sym_id(mut ml, st) } else { 0 }
     let edrop_fn = if need_drop && drop_fn == 0 { ml_enum_drop_sym_id(en) } else { 0 }
@@ -16075,7 +16401,9 @@ fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
     ml_switch_bb(mut ml, yes)
     let dm = ml.drop_kind.len()
     ml_take_is_payloads(mut ml, mut m, g_n_i0[e], g_n_i1[e], ml_gives(ml, h) || if_owned, lm)
-    let y = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i1[e]) } else { ml_emit_tail(mut ml, mut m, g_n_i1[e], h) }
+    var y = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i1[e]) } else { ml_emit_tail(mut ml, mut m, g_n_i1[e], h) }
+    let text = !want_ref && kind == LK_OWNED_STR
+    if text && ml_lit_text(g_n_i1[e]) { y = ml_own_text(mut ml, mut m, g_n_i1[e], y, false) }
     let yes_live = ml.terminated == 0
     ml_close_scope(mut ml, mut m, dm, if gone { -1 } else { g_n_i1[e] }, if if_owned { ml_tail_path_sym(g_n_i1[e]) } else { 0 })
     if yes_live && if_owned {
@@ -16086,7 +16414,8 @@ fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
     ml_emit_jmp(mut ml, mut m, join_bb)
     ml_loc_truncate(mut ml, lm)
     ml_switch_bb(mut ml, no)
-    let n = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i2[e]) } else { ml_emit_tail(mut ml, mut m, g_n_i2[e], h) }
+    var n = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i2[e]) } else { ml_emit_tail(mut ml, mut m, g_n_i2[e], h) }
+    if text && ml_lit_text(g_n_i2[e]) { n = ml_own_text(mut ml, mut m, g_n_i2[e], n, false) }
     let no_live = ml.terminated == 0
     if no_live && if_owned {
         let ns = ml_tail_path_sym(g_n_i2[e])
@@ -16617,6 +16946,10 @@ fn ml_emit_to(mut ml: MlCtx, mut m: MirMod, e: i64, slot: i64, pb: i64, fb: i64)
             let text = pb == MV_LEAVE && ml_text_entry(ml, g_n_sym0[e]) >= 0 && g_ml_fn_ret_kind.get_or(ml.fn_sym, LK_SCALAR) == LK_OWNED_STR
             own = ml_take_local(mut ml, mut m, g_n_sym0[e], di)
             if text { v = ml_text_or_copy(mut ml, mut m, own, v); own = v }
+        } else if di < 0 && pb == MV_LEAVE && ml.terminated == 0 && lk_is_str(ml.loc_kind[ml_loc_find_sym(mut ml, g_n_sym0[e])]) && g_ml_fn_ret_kind.get_or(ml.fn_sym, LK_SCALAR) == LK_OWNED_STR {
+            // A local that never had text of its own: a literal, or another name for something
+            v = ml_own_text(mut ml, mut m, e, v, false)
+            own = v
         }
     } else if k == NK_FIELD_ACCESS && ml_field_goes(mut ml, e, pb, fb) {
         v = ml_emit_take_field(mut ml, mut m, e)
@@ -16930,7 +17263,11 @@ fn ml_direct_sym(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64, tail
         ml.arg_stk.set_len(mark)
         return ml_error(mut ml, mut m, e, str.concat("argument count mismatch in call to ", ml_sym_str(ml, sym)))
     }
-    let use_tail = tail && !g_ml_fn_cabi_pinfo_off.contains(sym) && !g_ml_fn_cabi_ret_sz.contains(sym)
+    var use_tail = tail && !g_ml_fn_cabi_pinfo_off.contains(sym) && !g_ml_fn_cabi_ret_sz.contains(sym)
+    if use_tail && sym != ml.fn_sym && ml_own_on(ml) && ml_callee_reads_text(mut ml, sym) {
+        // The caller frees text made for this call afterwards, so it has to stay. Recursion may go too deep for that.
+        for i in 0..ast_clen(e) { if ml_arg_text_temp(mut ml, e, sym, recv, i) { use_tail = false } }
+    }
     if !use_tail {
         let f = g_ml_defined_fns.get_or(sym, -1)
         // Emit the hint at its use, even in dev and when called via an
@@ -16947,12 +17284,14 @@ fn ml_direct_sym(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64, tail
             if mks == SYM_MOD_STD_STR {
                 ml_release_text_args_stk(mut ml, mut m, e, mark)
             }
+            else { ml_release_read_text(mut ml, mut m, e, sym, recv, mark) }
             ml_release_opt_args(mut ml, mut m, e, sym, recv, mark)
             ml.arg_stk.set_len(mark)
             return result
         }
         ml_load_call_args(mut ml, mark, end)
         let result = ml_emit_direct_fn_call_sym(mut ml, mut m, sym, ml.call_args)
+        ml_release_read_text(mut ml, mut m, e, sym, recv, mark)
         ml_release_opt_args(mut ml, mut m, e, sym, recv, mark)
         ml.arg_stk.set_len(mark)
         return result
@@ -17113,6 +17452,15 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
         let rpc = mir_rpc_call(mut ml, mut m, e, msym == SYM_RPC_WITH_STATUS)
         if rpc >= 0 { return rpc }
     }
+    if msym == SYM_PARSE && ml_own_on(ml) && ml_is_json_parse_call(mut ml, e) {
+        // `json.parse(make())`: the document takes the text over
+        let a: i64 = g_n_i0[ast_child(e, 0)]
+        let ak: i64 = g_n_kind[a]
+        if (ak == NK_CALL || ak == NK_METHOD_CALL || ak == NK_INTERP_STR || ak == NK_INDEX || ak == NK_BINARY) && ml_infer_expr_kind(mut ml, a) == LK_OWNED_STR && ml.infer_owned != 0 {
+            let v = ml_emit_expr(mut ml, mut m, a)
+            return if ml.terminated != 0 { -1 } else { ml_emit_rt_call1(mut ml, mut m, ML_RT_JSON_PARSE_OWNED, MT_PTR, v) }
+        }
+    }
     if msym == SYM_BYTE_AT && g_proved_bounds.contains(ast_span_key(e)) {
         if ast_clen(e) == 1 && lk_is_str(ml_infer_expr_kind(mut ml, r)) {
             return ml_emit_proved_byte(mut ml, mut m, r, g_n_i0[ast_child(e, 0)])
@@ -17232,7 +17580,9 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
             ml.arg_stk.set_len(mark)
             let saved_ve = ml.want_velem
             if ml.lit_ve.contains(e) { ml.want_velem = ml.lit_ve.get_or(e, 0) }
+            let arg0 = if msym == MS_FROM_STR && typ_sym == SYM_BYTES && ml.call_args.len() == 1 { ml.call_args[0] } else { -1 }
             let result = ml_emit_static_stdlib_sym(mut ml, mut m, typ_sym, msym, ml.call_args)
+            if arg0 >= 0 { ml_release_text_temp(mut ml, mut m, g_n_i0[ast_child(e, 0)], arg0) }
             ml.want_velem = saved_ve
             if result >= 0 { return result }
             return ml_error(mut ml, mut m, e, str.concat("unresolved static method ", str.concat(ml_sym_str(ml, rsym), str.concat(".", ml_sym_str(ml, msym)))))
@@ -17719,7 +18069,7 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
         }
     }
     let v = ml_emit_instance_stdlib_sym(mut ml, mut m, rk, rv, msym, ml.call_args)
-    if lk_is_str(rk) || rk == LK_SB || rk == LK_STRVEC || lk_is_bytes(rk) {
+    if ml_lk_copies_text(rk) {
         ml_release_text_args_stk(mut ml, mut m, e, mark)
     }
     ml.arg_stk.set_len(mark)
@@ -18636,8 +18986,8 @@ fn ml_may_keep(mut ml: MlCtx, e: i64, sym: i64, en: i64, tail_ok: bool, strict: 
                 i += 1
             }
             if target > 0 {
-                args_read = !has_mut && ml_callee_only_reads(mut ml, target)
-                recv_read = args_read
+                recv_read = !has_mut && ml_callee_only_reads(mut ml, target) && (!is_text || ml_callee_reads_text(mut ml, target))
+                args_read = if is_text { ml_callee_reads_text(mut ml, target) } else { recv_read }
             } else if k == NK_CALL {
                 args_read = is_text && r >= 0 && g_n_kind[r] == NK_PATH && (ml_mth_fl(g_n_sym0[r]) & MF_NLL_PRINT_FN) != 0
             } else if is_text {
@@ -18667,8 +19017,8 @@ fn ml_may_keep(mut ml: MlCtx, e: i64, sym: i64, en: i64, tail_ok: bool, strict: 
             let inner = if av >= 0 && g_n_kind[av] == NK_UNARY && g_n_i0[av] == UOP_TAKE { g_n_i1[av] } else { av }
             let idx = i + base
             let taken = inner != av || g_n_i1[ast_child(e, i)] == PM_TAKE || (idx < 62 && ((tmask >> idx) & 1) != 0)
-            let ok = args_read && (!taken || (idx < 62 && ((owned_mask >> idx) & 1) != 0))
-            if !(ok && ml_is_sym_path(inner, sym)) && ml_may_keep(mut ml, av, sym, en, false, strict) { return true }
+            let ok = args_read && (!is_text || g_n_i1[ast_child(e, i)] != PM_MUT) && (!taken || (idx < 62 && ((owned_mask >> idx) & 1) != 0))
+            if !(ok && ml_is_sym_path(inner, sym)) && (if ok && !taken { ml_read_keeps(mut ml, av, sym, en) } else { ml_may_keep(mut ml, av, sym, en, false, strict) }) { return true }
             i += 1
         }
         return false
@@ -18725,6 +19075,16 @@ fn ml_may_keep(mut ml: MlCtx, e: i64, sym: i64, en: i64, tail_ok: bool, strict: 
     }
     if k == NK_CLOSURE { return ml_may_keep(mut ml, g_n_i0[e], sym, en, false, true) }
     true
+}
+
+// `ml_may_keep` for `e`, whose value is only read: `f(if c { a } else { sym })`
+fn ml_read_keeps(mut ml: MlCtx, e: i64, sym: i64, en: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH { return false }
+    if k == NK_IF { return ml_may_keep(mut ml, g_n_i0[e], sym, en, false, false) || ml_read_keeps(mut ml, g_n_i1[e], sym, en) || ml_read_keeps(mut ml, g_n_i2[e], sym, en) }
+    if k == NK_BLOCK && ast_clen(e) == 0 { return ml_read_keeps(mut ml, g_n_i0[e], sym, en) }
+    ml_may_keep(mut ml, e, sym, en, false, false)
 }
 
 // Whether nothing but string variable `sym` refers to the strings it is given, so that each can be freed when the
@@ -19152,6 +19512,39 @@ fn ml_give_opt_str(mut ml: MlCtx, mut m: MirMod, e: i64, v: i64) -> i64 {
     if src == OSRC_TEMP { return v }
     if src == OSRC_LOCAL { ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[e]); return v }
     ml_dup_opt_str(mut ml, mut m, v)
+}
+
+// Whether argument `i` of call `e` to `sym` is text made for this call, which nobody has afterwards
+fn ml_arg_text_temp(mut ml: MlCtx, e: i64, sym: i64, recv: i64, i: i64) -> bool {
+    let a: i64 = g_n_i0[ast_child(e, i)]
+    let idx = if recv >= 0 { i + 1 } else { i }
+    if a < 0 || g_n_i1[ast_child(e, i)] != 0 || idx >= 62 || ((g_ml_fn_take_mask.get_or(sym, 0) >> idx) & 1) != 0 { return false }
+    let k: i64 = g_n_kind[a]
+    (k == NK_CALL || k == NK_METHOD_CALL || k == NK_INTERP_STR || k == NK_INDEX || k == NK_BINARY) && ml_infer_expr_kind(mut ml, a) == LK_OWNED_STR && ml.infer_owned != 0
+}
+
+// Something else may have the text of `e` from now on, so the locals that it may come from no longer free it.
+fn ml_share_text(mut ml: MlCtx, mut m: MirMod, e: i64) {
+    if e < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH { if ml_text_entry(ml, g_n_sym0[e]) >= 0 { ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[e]) } }
+    if k == NK_BLOCK { ml_share_text(mut ml, mut m, g_n_i0[e]) }
+    if k == NK_IF { ml_share_text(mut ml, mut m, g_n_i1[e]); ml_share_text(mut ml, mut m, g_n_i2[e]) }
+    if k == NK_MATCH { for i in 0..ast_clen(e) { ml_share_text(mut ml, mut m, g_n_i2[ast_child(e, i)]) } }
+}
+
+// Frees text passed straight to a call that only reads it.
+fn ml_release_read_text(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64, mark: i64) {
+    if ml.terminated != 0 || !ml_own_on(ml) { return }
+    if !ml_callee_reads_text(mut ml, sym) {
+        let f = g_ml_defined_fns.get_or(sym, -1)
+        if f < 0 || g_ml_text_fn.get_or(f, 0) != TEXT_KEEP + 1 { return }
+        for i in 0..ast_clen(e) { if g_n_i1[ast_child(e, i)] == 0 { ml_share_text(mut ml, mut m, g_n_i0[ast_child(e, i)]) } }
+        return
+    }
+    for i in 0..ast_clen(e) {
+        if ml_arg_text_temp(mut ml, e, sym, recv, i) { ml_release_text_temp(mut ml, mut m, g_n_i0[ast_child(e, i)], ml.arg_stk[mark + i + (if recv >= 0 { 1 } else { 0 })]) }
+    }
 }
 
 // Frees options passed straight to a call that only reads them.
@@ -19913,13 +20306,16 @@ fn ml_assign(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         boxed = ive < 0 && ml_struct_drop_sym_id(mut ml, 0 - ive) > 0
     }
     let text_di = if tli >= 0 && lk_is_str(ml.loc_kind[tli]) { ml_text_entry(ml, g_n_sym0[target]) } else { -1 }
-    let text_owned = text_di >= 0 && (op == AOP_ADD || ml_text_is_owned(mut ml, rhs))
+    // `s = t` copies the text of local `t`, which both of them free
+    let text_copy = text_di >= 0 && give && g_n_kind[rhs] == NK_PATH && ml_text_entry(ml, g_n_sym0[rhs]) >= 0
+    let text_owned = text_di >= 0 && (op == AOP_ADD || text_copy || ml_text_is_owned(mut ml, rhs))
     let oslot = if text_di < 0 && (odi >= 0 || boxed) && ml_is_branching(rhs) { ml_own_slot(mut ml, mut m) } else { -1 }
     let any0 = ml.mv_any
     ml.mv_any = 0
     var own = -1
     var val = -1
-    if give {
+    if text_copy { val = ml_own_text(mut ml, mut m, rhs, ml_emit_expr(mut ml, mut m, rhs), false) }
+    else if give {
         let self_f = tli >= 0 && ml_is_pure_place_root(rhs) == g_n_sym0[target]
         val = ml_emit_to(mut ml, mut m, rhs, oslot, if tk == NK_FIELD_ACCESS || static_t || (tk == NK_INDEX && !flat) { MV_LEAVE } else { 0 }, if tk == NK_INDEX { 0 } else if self_f && odi >= 0 { odi + 1 } else { tm + 1 })
         own = ml.mv_own
@@ -20471,6 +20867,7 @@ fn ml_emit_expr_inner(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
             else if track { ml_emit_to(mut ml, mut m, a, -1, MV_LEAVE, ml.drop_base + 1) }
             else { ml_emit_expr(mut ml, mut m, a) }
         if ml.terminated == 0 { ml_settle_temps(mut ml, mut m, tm, a, false) }
+        if k == NK_RETURN { v = ml_ret_text(mut ml, mut m, v) }
         ml.want_raw_fn = saved_rf
         ml.want_velem = saved_ve
         if k == NK_THROW {
