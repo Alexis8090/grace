@@ -476,6 +476,7 @@ pub static mut SYM_GET_STR: i64 = 0
 pub static mut SYM_AT_STR: i64 = 0
 pub static mut SYM_GET_PATH: i64 = 0
 pub static mut SYM_TO_STR: i64 = 0
+pub static mut SYM_TO_STR_LOSSY: i64 = 0
 pub static mut SYM_SLICE_STR: i64 = 0
 pub static mut SYM_SLICE_COPY: i64 = 0
 pub static mut SYM_TRIM: i64 = 0
@@ -1146,6 +1147,7 @@ pub fn sym_init() {
     SYM_AT_STR = sym_intern_str("at_str")
     SYM_GET_PATH = sym_intern_str("get_path")
     SYM_TO_STR = sym_intern_str("to_str")
+    SYM_TO_STR_LOSSY = sym_intern_str("to_str_lossy")
     SYM_SLICE_STR = sym_intern_str("slice_str")
     SYM_SLICE_COPY = sym_intern_str("slice_copy")
     SYM_TRIM = sym_intern_str("trim")
@@ -1447,6 +1449,7 @@ pub fn sym_init() {
     let _ = sym_add_flag("get_str", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("get_path", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("to_str", SYMF_MTH_RET_STR)
+    let _ = sym_add_flag("to_str_lossy", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("body", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("param", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("help_text", SYMF_MTH_RET_STR)

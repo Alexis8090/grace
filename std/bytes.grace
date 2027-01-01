@@ -8,6 +8,18 @@
 //! - Zero-copy slice helpers (`slice_eq`, `slice_eq_str`, `slice_hash`, `slice_parse_i64`, `slice_str`)
 //! - First-class portable SIMD loads/stores via `std.simd` (`u8x32.load(b, off)`).
 
+use std.prelude.{Option}
+use std.str
+
+/// Copies `b` into a new `str`, or returns `None` if `b` is not valid UTF-8 or contains a
+/// NUL byte, which a `str` cannot hold. `b.to_str_lossy()` replaces such bytes instead,
+/// and `b.to_str()` copies them unchecked.
+pub fn to_str_checked(b: Bytes) -> Option[str] {
+    let view = str.slice_from_bytes(b)
+    if !view.is_valid_utf8() || view.count_byte(0) != 0 { return Option[str].None }
+    Option[str].Some(b.to_str())
+}
+
 /// Finds the first index >= `from` of `needle` in `b`, or `-1` if absent.
 pub fn find_byte(b: Bytes, needle: i64, from: i64) -> i64 {
     __rt.bytes_find_byte(b, needle, from)

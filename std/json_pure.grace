@@ -11,6 +11,7 @@
 //! - Lazy open-addressed hash table for large objects (> 16 keys) giving O(1) lookup with
 //!   zero overhead on small objects
 //! - Streaming `PureJsonBuilder` with chunked SIMD escaping and `pretty(indent)` formatting
+//! - Text that is not UTF-8 is rejected when parsed, and written with U+FFFD for each bad byte
 //! - `PureJsonDoc` and `PureJsonBuilder` are RAII-freed automatically at scope exit
 //!
 //! NOTE (staging names): `PureJsonDoc` and `PureJsonBuilder` avoid colliding with the active
@@ -19,7 +20,8 @@
 
 use std.str
 use std.json
-use std.rt_json_write.{json_push_escaped}
+use std.rt_json_write.{json_push_escaped, json_utf8_lossy}
+use std.rt_str.{rt_utf8_prefix_n}
 use std.bits
 use std.math
 use std.hint
@@ -73,6 +75,7 @@ const ERR_EXPECTED_COMMA_OR_END: i64 = 14
 const ERR_MAX_DEPTH: i64         = 15
 const ERR_INVALID_LITERAL: i64   = 16
 const ERR_UNCLOSED_CONTAINER: i64 = 17
+const ERR_INVALID_UTF8: i64      = 18
 
 // ---------------------------------------------------------------------------
 // Inline Tape Word Bit-Packing Helpers
@@ -359,8 +362,13 @@ fn push_utf8_cp(mut out: Bytes, cp: i64) {
 }
 
 fn sb_push_escaped_str(mut sb: StringBuilder, s: str) {
-    sb.push_byte(34)
     let slen = str.len(s)
+    if hint.unlikely(slen > 0 && rt_utf8_prefix_n(__mem.ptr_of(s), slen) != slen) {
+        let clean = json_utf8_lossy(__mem.ptr_of(s), slen)
+        json_push_escaped(mut sb, clean, 0, clean.len())
+        return
+    }
+    sb.push_byte(34)
     var pos: i64 = 0
     while pos < slen {
         let hit = scan_str_raw(s, pos, slen)
@@ -2391,6 +2399,16 @@ fn validate_doc_body(src_ptr: i64, slen: i64, out_buf: i64) -> i64 {
     1
 }
 
+/// Second half of validity: `ok` from the structural scan, and the source is UTF-8.
+/// Outside strings a high-bit byte is already an unexpected token.
+fn check_utf8(ok: i64, src_ptr: i64, slen: i64, err_buf: i64) -> i64 {
+    if ok == 0 { return 0 }
+    let good = rt_utf8_prefix_n(src_ptr, slen)
+    if good == slen { return 1 }
+    let _ = jerr(err_buf, ERR_INVALID_UTF8, good)
+    0
+}
+
 @cold
 fn materialize_tape(doc: PureJsonDoc) {
     let src_hdr = __mem.ptr_of(doc.src)
@@ -2424,7 +2442,7 @@ impl PureJsonDoc {
         __mem.store_i64(src_hdr, 8, slen)
         if slen >= LAZY_JSON_THRESHOLD {
             let out_buf = __mem.stack_alloc(40)
-            let ok = validate_doc_body(src_ptr, slen, out_buf)
+            let ok = check_utf8(validate_doc_body(src_ptr, slen, out_buf), src_ptr, slen, out_buf)
             return PureJsonDoc {
                 src: src_bytes,
                 tape: Vec.new(),
@@ -2453,7 +2471,7 @@ impl PureJsonDoc {
             node_count_v: 0,
         }
         let err_buf = __mem.stack_alloc(16)
-        let ok = parse_doc_body(doc, src_ptr, slen, err_buf)
+        let ok = check_utf8(parse_doc_body(doc, src_ptr, slen, err_buf), src_ptr, slen, err_buf)
         if ok != 0 {
             doc.valid = 1
         } else {
@@ -2479,7 +2497,7 @@ impl PureJsonDoc {
         __mem.store_i64(src_hdr, 16, slen + 1)
         if slen >= LAZY_JSON_THRESHOLD {
             let out_buf = __mem.stack_alloc(40)
-            let ok = validate_doc_body(raw_ptr, slen, out_buf)
+            let ok = check_utf8(validate_doc_body(raw_ptr, slen, out_buf), raw_ptr, slen, out_buf)
             return PureJsonDoc {
                 src: src_bytes,
                 tape: Vec.new(),
@@ -2508,7 +2526,7 @@ impl PureJsonDoc {
             node_count_v: 0,
         }
         let err_buf = __mem.stack_alloc(16)
-        let ok = parse_doc_body(doc, raw_ptr, slen, err_buf)
+        let ok = check_utf8(parse_doc_body(doc, raw_ptr, slen, err_buf), raw_ptr, slen, err_buf)
         if ok != 0 {
             doc.valid = 1
         } else {
@@ -2550,6 +2568,7 @@ impl PureJsonDoc {
         if c == ERR_MAX_DEPTH { return "maximum JSON nesting depth (512) exceeded" }
         if c == ERR_INVALID_LITERAL { return "invalid JSON literal (expected true, false, or null)" }
         if c == ERR_UNCLOSED_CONTAINER { return "unclosed JSON object or array" }
+        if c == ERR_INVALID_UTF8 { return "JSON text is not valid UTF-8" }
         "JSON parse error"
     }
 

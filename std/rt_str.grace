@@ -1648,7 +1648,7 @@ pub fn grace_str_count_byte(s: i64, ch: i64) -> i64 {
     rt_count_byte(s, rt_cstr_len(s), ch)
 }
 
-/// Strict RFC 3629 UTF-8 validator with 8-byte SWAR ASCII fast path.
+/// Strict RFC 3629 UTF-8 validator with a 32-byte SIMD ASCII fast path.
 /// Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF),
 /// truncated sequences, stray continuation bytes, and codepoints > U+10FFFF.
 pub fn grace_str_is_valid_utf8(s: i64) -> i64 {
@@ -1656,46 +1656,89 @@ pub fn grace_str_is_valid_utf8(s: i64) -> i64 {
     rt_valid_utf8_n(s, rt_cstr_len(s))
 }
 
-fn rt_valid_utf8_n(s: i64, len: i64) -> i64 {
+/// Length of the longest well-formed UTF-8 prefix of `s[0..len)` (`len` if all of it is).
+pub fn rt_utf8_prefix_n(s: i64, len: i64) -> i64 {
     var i: i64 = 0
     while i < len {
-        // 8-byte SWAR ASCII fast path
-        while i + 8 <= len {
-            let w = __mem.load_i64(s + i)
-            if (w & RT_SWAR_HI1) != 0 { break }
-            i += 8
-        }
-        if i >= len { break }
         let c = __mem.load_u8(s + i)
         if c < 0x80 {
+            // Skip the rest of an ASCII run 32 bytes, then 8 bytes, at a time. Runs of
+            // multi-byte characters never get here, so they pay for no failed probes.
             i += 1
+            var high: i64 = 0
+            while i + 32 <= len {
+                high = __mem.load_u8x32(s + i, 0).bitmask()
+                if high != 0 { i += __cpu.ctz(high); break }
+                i += 32
+            }
+            if high != 0 { continue }
+            while i + 8 <= len {
+                if (__mem.load_i64(s + i) & RT_SWAR_HI1) != 0 { break }
+                i += 8
+            }
         } else if (c & 0xE0) == 0xC0 {
-            if i + 1 >= len || c < 0xC2 { return 0 }
+            if i + 1 >= len || c < 0xC2 { return i }
             let b1 = __mem.load_u8(s + i + 1)
-            if (b1 & 0xC0) != 0x80 { return 0 }
+            if (b1 & 0xC0) != 0x80 { return i }
             i += 2
         } else if (c & 0xF0) == 0xE0 {
-            if i + 2 >= len { return 0 }
+            if i + 2 >= len { return i }
             let b1 = __mem.load_u8(s + i + 1)
             let b2 = __mem.load_u8(s + i + 2)
-            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0 }
-            if c == 0xE0 && b1 < 0xA0 { return 0 }
-            if c == 0xED && b1 >= 0xA0 { return 0 }
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return i }
+            if c == 0xE0 && b1 < 0xA0 { return i }
+            if c == 0xED && b1 >= 0xA0 { return i }
             i += 3
         } else if (c & 0xF8) == 0xF0 {
-            if i + 3 >= len { return 0 }
+            if i + 3 >= len { return i }
             let b1 = __mem.load_u8(s + i + 1)
             let b2 = __mem.load_u8(s + i + 2)
             let b3 = __mem.load_u8(s + i + 3)
-            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return 0 }
-            if c == 0xF0 && b1 < 0x90 { return 0 }
-            if c > 0xF4 || (c == 0xF4 && b1 > 0x8F) { return 0 }
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return i }
+            if c == 0xF0 && b1 < 0x90 { return i }
+            if c > 0xF4 || (c == 0xF4 && b1 > 0x8F) { return i }
             i += 4
         } else {
-            return 0
+            return i
         }
     }
-    1
+    len
+}
+
+fn rt_valid_utf8_n(s: i64, len: i64) -> i64 {
+    if rt_utf8_prefix_n(s, len) == len { 1 } else { 0 }
+}
+
+/// Copies `src[0..len)` to `dst`, writing U+FFFD for each byte that is not part of a
+/// well-formed sequence, and for each NUL unless `keep_nul`. Returns the output length.
+/// With `dst == 0` nothing is written, so a first call can size the buffer.
+pub fn rt_utf8_lossy_n(src: i64, len: i64, dst: i64, keep_nul: bool) -> i64 {
+    var i: i64 = 0
+    var out: i64 = 0
+    var good: i64 = 0 // everything before this is well-formed, so a NUL needs no rescan
+    while i < len {
+        if i >= good { good = i + rt_utf8_prefix_n(src + i, len - i) }
+        var run = good - i
+        if !keep_nul && run > 0 {
+            let nul = rt_memchr(src + i, 0, run)
+            if nul != 0 { run = nul - (src + i) }
+        }
+        if run > 0 {
+            if dst != 0 { __mem.memcpy(dst + out, src + i, run) }
+            out += run
+            i += run
+        }
+        if i < len {
+            if dst != 0 {
+                __mem.store_u8(dst + out, 0xEF)
+                __mem.store_u8(dst + out + 1, 0xBF)
+                __mem.store_u8(dst + out + 2, 0xBD)
+            }
+            out += 3
+            i += 1
+        }
+    }
+    out
 }
 
 pub fn grace_str_parse_i64_or(s: i64, def: i64) -> i64 {

@@ -5154,6 +5154,13 @@ pub fn mono_module(mod_node: i64) -> i64 {
     // =========================================================================
     // Pass 4: Rewrite concrete bodies & drain fixed-point monomorph worklist
     // =========================================================================
+    // A std module that only imports a generic (`std.bytes` returning `Option[str]`)
+    // needs its bodies rewritten just like one that declares some.
+    i = 0
+    while i < g_mod_imp_src.len() {
+        if std_gen_keys.contains(mono_key(g_mod_imp_src[i], g_mod_imp_sym[i])) { std_gen_mods.insert(g_mod_imp_cur[i]) }
+        i += 1
+    }
     i = 0
     while i < conc_globals.len() {
         let g = conc_globals[i]

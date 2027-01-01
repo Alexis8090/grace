@@ -10,7 +10,7 @@ use std.math
 pub struct JsonDoc
 
 impl JsonDoc {
-    /// Parses JSON string `s` into a flat-tape `JsonDoc`.
+    /// Parses JSON string `s` into a flat-tape `JsonDoc`. Text that is not UTF-8 is invalid.
     pub fn parse(s: str) -> JsonDoc
     /// Returns `true` if `s` parsed as valid RFC 8259 JSON.
     pub fn is_valid(self) -> bool
@@ -73,6 +73,9 @@ impl JsonDoc {
 }
 
 /// Streaming RFC 8259 JSON serializer with automatic string escaping (RAII-freed at scope exit).
+///
+/// JSON text must be UTF-8, so keys and string values that are not valid UTF-8 are written with
+/// U+FFFD in place of each invalid byte. `kv_raw` and `push_raw` write their input unchecked.
 pub struct JsonBuilder
 
 impl JsonBuilder {
@@ -118,7 +121,7 @@ impl JsonBuilder {
     pub fn finish(self) -> str
 }
 
-/// Validates strict RFC 8259 JSON syntax without allocating a DOM.
+/// Validates strict RFC 8259 JSON syntax, including that `s` is UTF-8, without allocating a DOM.
 pub fn validate(s: str) -> bool {
     __rt.json_validate(s)
 }
