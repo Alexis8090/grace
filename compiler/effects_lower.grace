@@ -3615,6 +3615,7 @@ fn el_memfs_hook_name(fn_name: str) -> str {
     if str.eq(fn_name, "mkdir_all")   { return "memfs_mkdir_all" }
     if str.eq(fn_name, "read_lines")  { return "memfs_read_lines" }
     if str.eq(fn_name, "read_bytes")  { return "memfs_read_bytes" }
+    if str.eq(fn_name, "read_head")   { return "memfs_read_head" }
     if str.eq(fn_name, "write_bytes") { return "memfs_write_bytes" }
     if str.eq(fn_name, "copy_file")   { return "memfs_copy_file" }
     if str.eq(fn_name, "rename")      { return "memfs_rename" }

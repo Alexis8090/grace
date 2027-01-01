@@ -10542,181 +10542,755 @@ fn sqlite_repack_leaf_fast(mut out: Bytes, ps: i64, base: i64, chg_slots: Vec[i6
     true
 }
 
-// In-place update patcher for verified own-generation commits. Saves only the
-// original bytes of touched pages (typically 2-8 pages) instead of cloning the
-// full database image. In WAL mode (appending to an existing WAL that already
-// carries page 1 from the generation's initial commit), page 1 is left untouched
-// to avoid rewriting an unchanged header page on every transaction.
+// Incremental in-place B-tree patcher for commits containing `UNDO_INSERT`,
+// non-indexed `UNDO_UPDATE_CELL`, `UNDO_NEXT_ROWID`, and `UNDO_FK_PENDING`.
+// Preserves all untouched pages and B-tree roots across commits, appending new
+// leaf/overflow pages at the tail of `db.file_image` when leaves split so WAL
+// writes stay O(touched pages) instead of rebuilding the entire database image.
+
+fn sqlite_patch_restore(mut db: Sqlite, old_len: i64, ps: i64) {
+    if db.file_image.len() != old_len {
+        db.file_image.truncate(old_len)
+    }
+    sqlite_restore_backup(mut db.file_image, db.patch_pgs, db.patch_old, ps)
+}
+
+@inline
+fn sqlite_patch_mark_dirty(mut db: Sqlite, pg0: i64, old_pages: i64, ps: i64) {
+    if db.patch_dirty[pg0] == 0 {
+        db.patch_dirty[pg0] = 1
+        if pg0 < old_pages {
+            db.patch_pgs.push(pg0)
+            db.patch_old.push_bytes_slice(db.file_image, pg0 * ps, ps)
+        }
+    }
+}
+
+fn sqlite_patch_alloc_page(mut db: Sqlite, ps: i64) -> i64 {
+    let pg0 = db.file_image.len() / ps
+    let pg1 = pg0 + 1
+    let lock_page = 0x40000000 / ps + 1
+    if pg1 == lock_page || pg1 >= 0x7fffffff { return 0 }
+    let old_len = db.file_image.len()
+    db.file_image.reserve(ps)
+    db.file_image.set_len(old_len + ps)
+    let fptr = __mem.load_i64(__mem.ptr_of(db.file_image), 0)
+    __mem.memset(fptr + old_len, 0, ps)
+    db.patch_dirty.push(1)
+    pg1
+}
+
+@inline
+fn sqlite_patch_serial_len(st: i64) -> i64 {
+    if st == 0 || st == 8 || st == 9 { return 0 }
+    if st >= 1 && st <= 4 { return st }
+    if st == 5 { return 6 }
+    if st == 6 || st == 7 { return 8 }
+    if st >= 12 { return (st - 12) >> 1 }
+    -1
+}
+
+@inline
+fn sqlite_patch_read_sint(buf: Bytes, off: i64, st: i64) -> i64 {
+    if st == 8 { return 0 }
+    if st == 9 { return 1 }
+    let b0 = buf[off]
+    var v: i64 = if b0 >= 128 { b0 - 256 } else { b0 }
+    if st == 1 { return v }
+    v = (v << 8) | buf[off + 1]
+    if st == 2 { return v }
+    v = (v << 8) | buf[off + 2]
+    if st == 3 { return v }
+    v = (v << 8) | buf[off + 3]
+    if st == 4 { return v }
+    v = (v << 8) | buf[off + 4]
+    v = (v << 8) | buf[off + 5]
+    if st == 5 { return v }
+    v = (v << 8) | buf[off + 6]
+    (v << 8) | buf[off + 7]
+}
+
+fn sqlite_patch_cmp_bytes(a: Bytes, a_off: i64, a_len: i64, b: Bytes, b_off: i64, b_len: i64, coll: i64) -> i64 {
+    var la = a_len
+    var lb = b_len
+    if coll == COLL_RTRIM {
+        while la > 0 && a[a_off + la - 1] == 32 { la -= 1 }
+        while lb > 0 && b[b_off + lb - 1] == 32 { lb -= 1 }
+    }
+    let lim = if la < lb { la } else { lb }
+    var i: i64 = 0
+    if coll == COLL_NOCASE {
+        while i < lim {
+            var ca = a[a_off + i]
+            var cb = b[b_off + i]
+            if ca >= 65 && ca <= 90 { ca += 32 }
+            if cb >= 65 && cb <= 90 { cb += 32 }
+            if ca != cb { return if ca < cb { -1 } else { 1 } }
+            i += 1
+        }
+    } else {
+        while i < lim {
+            let ca = a[a_off + i]
+            let cb = b[b_off + i]
+            if ca != cb { return if ca < cb { -1 } else { 1 } }
+            i += 1
+        }
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    0
+}
+
+// Compares an inline SQLite index record `a` (inside `img` at `a_off..a_off+a_len`)
+// against newly encoded index record `b` (`0..b.len()`) under `key`.
+// Returns -1, 0, 1 on success, or -999 if a record is malformed/unsupported.
+fn sqlite_patch_cmp_index_recs(img: Bytes, a_off: i64, a_len: i64, b: Bytes, key: SqlIndexKey, mut width: Vec) -> i64 {
+    let a_end = a_off + a_len
+    let b_len = b.len()
+    if a_off < 0 || a_end > img.len() || b_len < 2 { return -999 }
+    let ah_len = sqlite_read_varint(img, a_off, a_end, mut width)
+    let ah_vl = width[0]
+    if ah_vl == 0 || ah_len < ah_vl || a_off + ah_len > a_end { return -999 }
+    let bh_len = sqlite_read_varint(b, 0, b_len, mut width)
+    let bh_vl = width[0]
+    if bh_vl == 0 || bh_len < bh_vl || bh_len > b_len { return -999 }
+    var ah = a_off + ah_vl
+    let ah_end = a_off + ah_len
+    var bh = bh_vl
+    let bh_end = bh_len
+    var ad = ah_end
+    var bd = bh_end
+    let nkey = key.cols.len()
+    let ncols = nkey + 1
+    var c: i64 = 0
+    while c < ncols {
+        if ah >= ah_end || bh >= bh_end { return -999 }
+        let sta = sqlite_read_varint(img, ah, ah_end, mut width)
+        if width[0] == 0 { return -999 }
+        ah += width[0]
+        let stb = sqlite_read_varint(b, bh, bh_end, mut width)
+        if width[0] == 0 { return -999 }
+        bh += width[0]
+        let la = sqlite_patch_serial_len(sta)
+        let lb = sqlite_patch_serial_len(stb)
+        if la < 0 || lb < 0 || ad + la > a_end || bd + lb > b_len { return -999 }
+
+        let cla = if sta == 0 { 0 } else if sta <= 9 { 1 } else if (sta & 1) == 1 { 2 } else { 3 }
+        let clb = if stb == 0 { 0 } else if stb <= 9 { 1 } else if (stb & 1) == 1 { 2 } else { 3 }
+        var cmp: i64 = 0
+        if cla != clb {
+            cmp = if cla < clb { -1 } else { 1 }
+        } else if cla == 1 {
+            if sta != 7 && stb != 7 {
+                let va = sqlite_patch_read_sint(img, ad, sta)
+                let vb = sqlite_patch_read_sint(b, bd, stb)
+                cmp = if va < vb { -1 } else if va > vb { 1 } else { 0 }
+            } else if sta == 7 && stb == 7 {
+                let fa = math.f64_from_bits(img.read_u64_be(ad))
+                let fb = math.f64_from_bits(b.read_u64_be(bd))
+                cmp = if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+            } else if sta == 7 {
+                cmp = 0 - sqlite_int_real_cmp(sqlite_patch_read_sint(b, bd, stb), math.f64_from_bits(img.read_u64_be(ad)))
+            } else {
+                cmp = sqlite_int_real_cmp(sqlite_patch_read_sint(img, ad, sta), math.f64_from_bits(b.read_u64_be(bd)))
+            }
+        } else if cla == 2 {
+            let coll = if c < key.coll.len() { key.coll[c] } else { COLL_BINARY }
+            cmp = sqlite_patch_cmp_bytes(img, ad, la, b, bd, lb, coll)
+        } else if cla == 3 {
+            cmp = sqlite_patch_cmp_bytes(img, ad, la, b, bd, lb, COLL_BINARY)
+        }
+        if cmp != 0 {
+            if c < nkey && key.desc[c] != 0 { return -cmp }
+            return cmp
+        }
+        ad += la
+        bd += lb
+        c += 1
+    }
+    0
+}
+
+// Appends a newly inserted rowid cell to the rightmost leaf of table `tid`'s B-tree,
+// splitting the rightmost leaf and promoting into its parent interior page when full.
+fn sqlite_patch_table_insert(
+    mut db: Sqlite, tid: i64, bid: i64, slot: i64, rid: i64, old_pages: i64, ps: i64,
+    mut rec: Bytes, mut hdr: Bytes, mut body: Bytes, mut cell: Bytes, mut anc: Vec[i64], mut width: Vec,
+) -> bool {
+    let root = db.file_roots[tid]
+    if root < 2 { return false }
+    anc.clear()
+    var pg = root
+    var depth: i64 = 0
+    while depth < 32 {
+        let base = (pg - 1) * ps
+        if pg < 2 || base + ps > db.file_image.len() { return false }
+        let kind = db.file_image[base]
+        if kind == 13 { break }
+        if kind != 5 { return false }
+        anc.push(pg)
+        pg = db.file_image.read_u32_be(base + 8)
+        depth += 1
+    }
+    if depth >= 32 { return false }
+    let lbase = (pg - 1) * ps
+    if db.file_image[lbase] != 13 { return false }
+    let first_fb = db.file_image.read_u16_be(lbase + 1)
+    let count = db.file_image.read_u16_be(lbase + 3)
+    var top = if count == 0 { ps } else { db.file_image.read_u16_be(lbase + 5) }
+    if top == 0 { top = 65536 }
+    if top > ps || top < 8 + count * 2 { return false }
+
+    // Require strictly ascending rowid append at the rightmost leaf.
+    var last_rid: i64 = 0
+    if count > 0 {
+        let lp = db.file_image.read_u16_be(lbase + 8 + (count - 1) * 2)
+        if lp < 8 + count * 2 || lp >= ps { return false }
+        let coff = lbase + lp
+        let _plen = sqlite_read_varint(db.file_image, coff, lbase + ps, mut width)
+        if width[0] == 0 { return false }
+        let r_off = coff + width[0]
+        last_rid = sqlite_read_varint(db.file_image, r_off, lbase + ps, mut width)
+        if width[0] == 0 || rid <= last_rid { return false }
+    }
+
+    sqlite_encode_table_record(db, tid, bid, slot, mut rec, mut hdr, mut body)
+    let plen = rec.len()
+    let local = sqlite_local_payload(ps, plen, false)
+    var first_ovfl: i64 = 0
+    if local < plen {
+        first_ovfl = sqlite_patch_alloc_page(mut db, ps)
+        if first_ovfl == 0 { return false }
+        var cur_opg = first_ovfl
+        var pos = local
+        var rem = plen - local
+        let chunk_max = ps - 4
+        while rem > 0 {
+            let take_n = if rem > chunk_max { chunk_max } else { rem }
+            let next_opg = if rem > take_n { sqlite_patch_alloc_page(mut db, ps) } else { 0 }
+            if rem > take_n && next_opg == 0 { return false }
+            let obase = (cur_opg - 1) * ps
+            db.file_image.write_u32_be(obase, next_opg)
+            db.file_image.copy_from(obase + 4, rec, pos, take_n)
+            pos += take_n
+            rem -= take_n
+            cur_opg = next_opg
+        }
+    }
+
+    cell.clear()
+    sqlite_write_varint(mut cell, plen)
+    sqlite_write_varint(mut cell, rid)
+    cell.push_bytes_slice(rec, 0, local)
+    if local < plen { cell.push_u32_be(first_ovfl) }
+    let csz = cell.len()
+    let min_off = 8 + (count + 1) * 2
+
+    // Fast path: fits directly on the existing rightmost leaf page.
+    if first_fb == 0 && top - csz >= min_off {
+        sqlite_patch_mark_dirty(mut db, pg - 1, old_pages, ps)
+        let new_top = top - csz
+        db.file_image.copy_from(lbase + new_top, cell, 0, csz)
+        db.file_image.write_u16_be(lbase + 8 + count * 2, new_top)
+        db.file_image.write_u16_be(lbase + 3, count + 1)
+        db.file_image.write_u16_be(lbase + 5, new_top & 0xffff)
+        return true
+    }
+
+    // Rightmost leaf split: leave old leaf packed, place new cell on a fresh leaf.
+    if count == 0 || 8 + 2 + csz > ps { return false }
+    let new_pg = sqlite_patch_alloc_page(mut db, ps)
+    if new_pg == 0 { return false }
+    let nbase = (new_pg - 1) * ps
+    let ntop = ps - csz
+    db.file_image[nbase] = 13
+    db.file_image.write_u16_be(nbase + 3, 1)
+    db.file_image.write_u16_be(nbase + 5, ntop & 0xffff)
+    db.file_image.write_u16_be(nbase + 8, ntop)
+    db.file_image.copy_from(nbase + ntop, cell, 0, csz)
+
+    // Promote `(old_leaf, last_rid)` into parent interior page (preserving root page number).
+    if anc.len() == 0 {
+        sqlite_patch_mark_dirty(mut db, root - 1, old_pages, ps)
+        let left_pg = sqlite_patch_alloc_page(mut db, ps)
+        if left_pg == 0 { return false }
+        let rbase = (root - 1) * ps
+        let left_base = (left_pg - 1) * ps
+        db.file_image.copy_from(left_base, db.file_image, rbase, ps)
+        let fptr = __mem.load_i64(__mem.ptr_of(db.file_image), 0)
+        __mem.memset(fptr + rbase, 0, ps)
+        cell.clear()
+        cell.push_u32_be(left_pg)
+        sqlite_write_varint(mut cell, last_rid)
+        let itop = ps - cell.len()
+        db.file_image[rbase] = 5
+        db.file_image.write_u16_be(rbase + 3, 1)
+        db.file_image.write_u16_be(rbase + 5, itop & 0xffff)
+        db.file_image.write_u32_be(rbase + 8, new_pg)
+        db.file_image.write_u16_be(rbase + 12, itop)
+        db.file_image.copy_from(rbase + itop, cell, 0, cell.len())
+        return true
+    }
+
+    let parent = anc[anc.len() - 1]
+    let pbase = (parent - 1) * ps
+    let pfb = db.file_image.read_u16_be(pbase + 1)
+    let pcount = db.file_image.read_u16_be(pbase + 3)
+    var ptop = if pcount == 0 { ps } else { db.file_image.read_u16_be(pbase + 5) }
+    if ptop == 0 { ptop = 65536 }
+    cell.clear()
+    cell.push_u32_be(pg)
+    sqlite_write_varint(mut cell, last_rid)
+    let icsz = cell.len()
+    if pfb != 0 || ptop - icsz < 12 + (pcount + 1) * 2 { return false }
+    sqlite_patch_mark_dirty(mut db, parent - 1, old_pages, ps)
+    let new_ptop = ptop - icsz
+    db.file_image.copy_from(pbase + new_ptop, cell, 0, icsz)
+    db.file_image.write_u16_be(pbase + 12 + pcount * 2, new_ptop)
+    db.file_image.write_u16_be(pbase + 3, pcount + 1)
+    db.file_image.write_u16_be(pbase + 5, new_ptop & 0xffff)
+    db.file_image.write_u32_be(pbase + 8, new_pg)
+    true
+}
+
+// Writes a slice `[lo..hi)` of `all_cells` into an index leaf page (0x0A) at `pg1`.
+fn sqlite_patch_write_index_leaf(
+    mut img: Bytes, pg1: i64, ps: i64, all_cells: Bytes, all_offs: Vec[i64], all_lens: Vec[i64], lo: i64, hi: i64
+) -> bool {
+    let base = (pg1 - 1) * ps
+    let fptr = __mem.load_i64(__mem.ptr_of(img), 0)
+    __mem.memset(fptr + base, 0, ps)
+    let cnt = hi - lo
+    let min_off = 8 + cnt * 2
+    var top = ps
+    var i: i64 = 0
+    while i < cnt {
+        let len = all_lens[lo + i]
+        top -= len
+        if top < min_off { return false }
+        img.copy_from(base + top, all_cells, all_offs[lo + i], len)
+        img.write_u16_be(base + 8 + i * 2, top)
+        i += 1
+    }
+    img[base] = 10
+    img.write_u16_be(base + 3, cnt)
+    img.write_u16_be(base + 5, top & 0xffff)
+    true
+}
+
+// Inserts one inline index entry for row `loc` into index `iid`'s B-tree,
+// splitting the leaf and promoting its separator cell to its parent when full.
+fn sqlite_patch_index_insert(
+    mut db: Sqlite, iid: i64, loc: i64, old_pages: i64, ps: i64,
+    mut irec: Bytes, mut ihdr: Bytes, mut icell: Bytes, mut anc_pgs: Vec[i64], mut anc_slots: Vec[i64], mut width: Vec,
+) -> bool {
+    let root = db.index_roots[iid]
+    if root < 2 { return false }
+    let key = db.idx_keys[iid]
+    sqlite_encode_index_record(db, key, loc, mut irec, mut ihdr)
+    let plen = irec.len()
+    let max_loc = sqlite_local_payload(ps, plen, true)
+    if plen > max_loc { return false }
+    icell.clear()
+    sqlite_write_varint(mut icell, plen)
+    icell.push_bytes(irec)
+    let csz = icell.len()
+
+    anc_pgs.clear()
+    anc_slots.clear()
+    var pg = root
+    var pos: i64 = 0
+    var depth: i64 = 0
+    while depth < 32 {
+        let base = (pg - 1) * ps
+        if pg < 2 || base + ps > db.file_image.len() { return false }
+        let kind = db.file_image[base]
+        let is_leaf = kind == 10
+        if !is_leaf && kind != 2 { return false }
+        let hdr_sz = if is_leaf { 8 } else { 12 }
+        let count = db.file_image.read_u16_be(base + 3)
+        if hdr_sz + count * 2 > ps { return false }
+        var lo: i64 = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            let ptr = db.file_image.read_u16_be(base + hdr_sz + mid * 2)
+            if ptr < hdr_sz + count * 2 || ptr >= ps { return false }
+            let p_off = base + ptr + (if is_leaf { 0 } else { 4 })
+            let mlen = sqlite_read_varint(db.file_image, p_off, base + ps, mut width)
+            let mvl = width[0]
+            if mvl == 0 || mlen > sqlite_local_payload(ps, mlen, true) || p_off + mvl + mlen > base + ps { return false }
+            let cmp = sqlite_patch_cmp_index_recs(db.file_image, p_off + mvl, mlen, irec, key, mut width)
+            if cmp == -999 || cmp == 0 { return false }
+            if cmp < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        if is_leaf {
+            pos = lo
+            break
+        }
+        anc_pgs.push(pg)
+        anc_slots.push(lo)
+        if lo < count {
+            let ptr = db.file_image.read_u16_be(base + 12 + lo * 2)
+            pg = db.file_image.read_u32_be(base + ptr)
+        } else {
+            pg = db.file_image.read_u32_be(base + 8)
+        }
+        depth += 1
+    }
+    if depth >= 32 { return false }
+
+    let lbase = (pg - 1) * ps
+    let first_fb = db.file_image.read_u16_be(lbase + 1)
+    let count = db.file_image.read_u16_be(lbase + 3)
+    var top = if count == 0 { ps } else { db.file_image.read_u16_be(lbase + 5) }
+    if top == 0 { top = 65536 }
+    if top > ps || top < 8 + count * 2 { return false }
+    let min_off = 8 + (count + 1) * 2
+
+    // Fast path: fits directly on existing index leaf page.
+    if first_fb == 0 && top - csz >= min_off {
+        sqlite_patch_mark_dirty(mut db, pg - 1, old_pages, ps)
+        let new_top = top - csz
+        db.file_image.copy_from(lbase + new_top, icell, 0, csz)
+        var k = count
+        while k > pos {
+            let prev_p = db.file_image.read_u16_be(lbase + 8 + (k - 1) * 2)
+            db.file_image.write_u16_be(lbase + 8 + k * 2, prev_p)
+            k -= 1
+        }
+        db.file_image.write_u16_be(lbase + 8 + pos * 2, new_top)
+        db.file_image.write_u16_be(lbase + 3, count + 1)
+        db.file_image.write_u16_be(lbase + 5, new_top & 0xffff)
+        return true
+    }
+
+    // Index leaf split: collect sorted cells, promote separator to parent.
+    if count < 2 { return false }
+    let total = count + 1
+    var all_cells = Bytes.with_capacity(ps + csz)
+    var all_offs = Vec.with_capacity(total)
+    var all_lens = Vec.with_capacity(total)
+    var ci: i64 = 0
+    while ci <= count {
+        if ci == pos {
+            all_offs.push(all_cells.len())
+            all_lens.push(csz)
+            all_cells.push_bytes(icell)
+        }
+        if ci < count {
+            let ptr = db.file_image.read_u16_be(lbase + 8 + ci * 2)
+            let c_off = lbase + ptr
+            let clen = sqlite_read_varint(db.file_image, c_off, lbase + ps, mut width)
+            let cvl = width[0]
+            if cvl == 0 || clen > sqlite_local_payload(ps, clen, true) || c_off + cvl + clen > lbase + ps { return false }
+            let tot_c = cvl + clen
+            all_offs.push(all_cells.len())
+            all_lens.push(tot_c)
+            all_cells.push_bytes_slice(db.file_image, c_off, tot_c)
+        }
+        ci += 1
+    }
+    let sep = if pos == count { count - 1 } else { total >> 1 }
+    let sep_off = all_offs[sep]
+    let sep_len = all_lens[sep]
+
+    if anc_pgs.len() == 0 {
+        sqlite_patch_mark_dirty(mut db, root - 1, old_pages, ps)
+        let left_pg = sqlite_patch_alloc_page(mut db, ps)
+        let right_pg = sqlite_patch_alloc_page(mut db, ps)
+        if left_pg == 0 || right_pg == 0 { return false }
+        if !sqlite_patch_write_index_leaf(mut db.file_image, left_pg, ps, all_cells, all_offs, all_lens, 0, sep) { return false }
+        if !sqlite_patch_write_index_leaf(mut db.file_image, right_pg, ps, all_cells, all_offs, all_lens, sep + 1, total) { return false }
+        let rbase = (root - 1) * ps
+        let fptr = __mem.load_i64(__mem.ptr_of(db.file_image), 0)
+        __mem.memset(fptr + rbase, 0, ps)
+        let icsz = 4 + sep_len
+        let itop = ps - icsz
+        if itop < 14 { return false }
+        db.file_image[rbase] = 2
+        db.file_image.write_u16_be(rbase + 3, 1)
+        db.file_image.write_u16_be(rbase + 5, itop & 0xffff)
+        db.file_image.write_u32_be(rbase + 8, right_pg)
+        db.file_image.write_u16_be(rbase + 12, itop)
+        db.file_image.write_u32_be(rbase + itop, left_pg)
+        db.file_image.copy_from(rbase + itop + 4, all_cells, sep_off, sep_len)
+        return true
+    }
+
+    let parent = anc_pgs[anc_pgs.len() - 1]
+    let pslot = anc_slots[anc_slots.len() - 1]
+    let pbase = (parent - 1) * ps
+    let pfb = db.file_image.read_u16_be(pbase + 1)
+    let pcount = db.file_image.read_u16_be(pbase + 3)
+    var ptop = if pcount == 0 { ps } else { db.file_image.read_u16_be(pbase + 5) }
+    if ptop == 0 { ptop = 65536 }
+    let icsz = 4 + sep_len
+    if pfb != 0 || ptop - icsz < 12 + (pcount + 1) * 2 { return false }
+
+    sqlite_patch_mark_dirty(mut db, pg - 1, old_pages, ps)
+    sqlite_patch_mark_dirty(mut db, parent - 1, old_pages, ps)
+    let right_pg = sqlite_patch_alloc_page(mut db, ps)
+    if right_pg == 0 { return false }
+    if !sqlite_patch_write_index_leaf(mut db.file_image, pg, ps, all_cells, all_offs, all_lens, 0, sep) { return false }
+    if !sqlite_patch_write_index_leaf(mut db.file_image, right_pg, ps, all_cells, all_offs, all_lens, sep + 1, total) { return false }
+
+    let new_ptop = ptop - icsz
+    db.file_image.write_u32_be(pbase + new_ptop, pg)
+    db.file_image.copy_from(pbase + new_ptop + 4, all_cells, sep_off, sep_len)
+    var pk = pcount
+    while pk > pslot {
+        let prev_p = db.file_image.read_u16_be(pbase + 12 + (pk - 1) * 2)
+        db.file_image.write_u16_be(pbase + 12 + pk * 2, prev_p)
+        pk -= 1
+    }
+    db.file_image.write_u16_be(pbase + 12 + pslot * 2, new_ptop)
+    if pslot == pcount {
+        db.file_image.write_u32_be(pbase + 8, right_pg)
+    } else {
+        let nxt_ptr = db.file_image.read_u16_be(pbase + 12 + (pslot + 1) * 2)
+        db.file_image.write_u32_be(pbase + nxt_ptr, right_pg)
+    }
+    db.file_image.write_u16_be(pbase + 3, pcount + 1)
+    db.file_image.write_u16_be(pbase + 5, new_ptop & 0xffff)
+    true
+}
+
+// In-place DML patcher for verified commits (both `UNDO_INSERT` and non-indexed
+// `UNDO_UPDATE_CELL`). Saves only the original bytes of touched pre-existing pages
+// and appends new pages at the tail of `db.file_image` on leaf splits or overflow.
 fn sqlite_patch_updates_inplace(mut db: Sqlite) -> bool {
     db.patch_dirty.clear()
     db.patch_pgs.clear()
     db.patch_old.clear()
     db.patch_hdr.clear()
     let ps = db.page_size
+    let old_len = db.file_image.len()
     if db.tx_depth == 0 || db.tx_dirty || db.undo_op.len() == 0 || db.encoding != 1 || ps < 4096 ||
-       !sqlite_valid_page_size(ps) || db.file_image.len() < ps || db.file_image.len() % ps != 0 ||
+       db.auto_vacuum != 0 || !sqlite_valid_page_size(ps) || old_len < ps || old_len % ps != 0 ||
        db.file_image[20] != 0 || (db.file_image[18] == 2) != (db.journal_mode == "wal") ||
        db.file_image.read_u16_be(16) != sqlite_page_size_header(ps) {
         return false
     }
     let n = db.undo_op.len()
+    var has_inserts = false
+    var has_updates = false
+    var ins_locs = Vec.new()
+    var ins_tids = Vec.new()
+    var ins_rids = Vec.new()
     for i in 0..n {
-        if db.undo_op[i] != UNDO_UPDATE_CELL { return false }
-        let bid = db.undo_b[i] >> BLK_SHIFT
+        let op = db.undo_op[i]
+        if op == UNDO_NEXT_ROWID || op == UNDO_FK_PENDING { continue }
+        if op == UNDO_INSERT {
+            let tid = db.undo_a[i]
+            let loc = db.undo_b[i]
+            let bid = loc >> BLK_SHIFT
+            let slot = loc & BLK_MASK
+            if tid < 0 || tid >= db.file_roots.len() || db.file_roots[tid] < 2 || db.tbl_without_rowid[tid] != 0 { return false }
+            if db.row_alive[db.blk_row_base[bid] + slot] == 0 { return false }
+            for j in 0..db.idx_tid.len() {
+                if db.idx_dropped[j] == 0 && db.idx_tid[j] == tid {
+                    if j >= db.index_roots.len() || db.index_roots[j] < 2 || sql_idx_is_special(db.idx_keys[j]) { return false }
+                }
+            }
+            ins_locs.push(loc)
+            ins_tids.push(tid)
+            ins_rids.push(db.row_ids[db.blk_row_base[bid] + slot])
+            has_inserts = true
+            continue
+        }
+        if op != UNDO_UPDATE_CELL { return false }
+        let loc = db.undo_b[i]
+        var is_new_row = false
+        for k in 0..ins_locs.len() {
+            if ins_locs[k] == loc { is_new_row = true; break }
+        }
+        if is_new_row { continue }
+        let bid = loc >> BLK_SHIFT
         let tid = db.blk_tid[bid]
-        if tid >= db.file_roots.len() || db.tbl_without_rowid[tid] != 0 { return false }
+        if tid >= db.file_roots.len() || db.file_roots[tid] < 2 || db.tbl_without_rowid[tid] != 0 { return false }
         let col = (db.undo_a[i] - db.blk_cell_base[bid]) / BLK_SIZE
         if col == db.tbl_pk_col[tid] { return false }
         for j in 0..db.idx_tid.len() {
             if db.idx_dropped[j] == 0 && db.idx_tid[j] == tid && (sql_idx_is_special(db.idx_keys[j]) || db_key_contains(db.idx_keys[j], col)) { return false }
         }
+        has_updates = true
     }
-    let pages = db.file_image.len() / ps
-    db.patch_dirty.reserve(pages)
-    db.patch_dirty.set_len(pages)
-    __mem.memset(__mem.load_i64(__mem.ptr_of(db.patch_dirty), 0), 0, pages)
+    if !has_inserts && !has_updates { return false }
+
+    let old_pages = old_len / ps
+    db.patch_dirty.reserve(old_pages + 16)
+    db.patch_dirty.set_len(old_pages)
+    __mem.memset(__mem.load_i64(__mem.ptr_of(db.patch_dirty), 0), 0, old_pages)
     db.patch_hdr.push_bytes_slice(db.file_image, 0, 100)
     db.patch_old.reserve(ps * 8)
-    var rec = Bytes.with_capacity(64)
-    var hdr = Bytes.with_capacity(16)
-    var body = Bytes.with_capacity(48)
+
+    var rec = Bytes.with_capacity(128)
+    var hdr = Bytes.with_capacity(32)
+    var body = Bytes.with_capacity(96)
     var width = Vec.zeroed(3)
-    var leaves = 0 as Vec[i64]
-    var chg_base = 0 as Vec[i64]
-    var chg_slot = 0 as Vec[i64]
-    var chg_off = 0 as Vec[i64]
-    var cells = 0 as Bytes
-    var shrink_buf = Bytes.with_capacity(64)
-    let img_ptr = __mem.load_i64(__mem.ptr_of(db.file_image), 0)
-    for i in 0..n {
-        let loc = db.undo_b[i]
-        if i > 0 && loc == db.undo_b[i - 1] { continue }
-        let bid = loc >> BLK_SHIFT
-        let slot = loc & BLK_MASK
-        let tid = db.blk_tid[bid]
-        let rid = db.row_ids[db.blk_row_base[bid] + slot]
-        sqlite_encode_table_record(db, tid, bid, slot, mut rec, mut hdr, mut body)
-        let off = sqlite_record_offset(db.file_image, ps, db.file_roots[tid], rid, rec.len(), mut width)
-        if off < 0 {
-            sqlite_restore_backup(mut db.file_image, db.patch_pgs, db.patch_old, ps)
-            db.patch_dirty.clear()
-            return false
-        }
-        if off > 0 {
-            let pg = off / ps
-            if db.patch_dirty[pg] == 0 {
-                db.patch_dirty[pg] = 1
-                db.patch_pgs.push(pg)
-                db.patch_old.push_bytes_slice(db.file_image, pg * ps, ps)
-            }
-            __mem.memcpy(img_ptr + off, __mem.load_i64(__mem.ptr_of(rec), 0), rec.len())
-            continue
-        }
-        let ptr = width[1]
-        let base = (ptr / ps) * ps
-        let cell_start = width[0]
-        let old_cell_len = width[2]
-        let new_cell_len = sqlite_varint_size(rec.len()) + sqlite_varint_size(rid) + rec.len()
-        let diff = old_cell_len - new_cell_len
-        // In-place cell shrink: when a record gets smaller and the leaf's
-        // fragmented free bytes stay within SQLite's 60-byte header limit,
-        // overwrite the cell in place without rebuilding the entire 4 KiB page.
-        if diff > 0 && diff <= 60 {
-            let cur_frag = __mem.load_u8(img_ptr, base + 7)
-            if cur_frag + diff <= 60 {
-                let pg = base / ps
-                if db.patch_dirty[pg] == 0 {
-                    db.patch_dirty[pg] = 1
-                    db.patch_pgs.push(pg)
-                    db.patch_old.push_bytes_slice(db.file_image, base, ps)
-                }
-                shrink_buf.clear()
-                sqlite_write_varint(mut shrink_buf, rec.len())
-                sqlite_write_varint(mut shrink_buf, rid)
-                shrink_buf.push_bytes(rec)
-                __mem.memcpy(img_ptr + cell_start, __mem.load_i64(__mem.ptr_of(shrink_buf), 0), new_cell_len)
-                __mem.memset(img_ptr + cell_start + new_cell_len, 0, diff)
-                __mem.store_u8(img_ptr, base + 7, cur_frag + diff)
-                continue
-            }
-        }
-        if leaves == 0 {
-            leaves = Vec.with_capacity(8)
-            chg_base = Vec.with_capacity(16)
-            chg_slot = Vec.with_capacity(16)
-            chg_off = Vec.with_capacity(16)
-            cells = Bytes.with_capacity(256)
-        }
-        let cslot = (ptr - base - 8) >> 1
-        var dup = false
-        for k in 0..chg_base.len() {
-            if chg_base[k] == base && chg_slot[k] == cslot { dup = true; break }
-        }
-        if dup { continue }
-        var seen_leaf = false
-        for k in 0..leaves.len() {
-            if leaves[k] == base { seen_leaf = true; break }
-        }
-        if !seen_leaf { leaves.push(base) }
-        chg_base.push(base)
-        chg_slot.push(cslot)
-        chg_off.push(cells.len())
-        cells.push_u16_be(new_cell_len)
-        sqlite_write_varint(mut cells, rec.len())
-        sqlite_write_varint(mut cells, rid)
-        cells.push_bytes(rec)
-    }
-    if leaves != 0 && leaves.len() > 0 {
-        var page = Bytes.with_capacity(ps)
-        page.set_len(ps)
-        var lslots = Vec.with_capacity(16)
-        var loffs = Vec.with_capacity(16)
-        let n_all = chg_base.len()
-        for base in leaves {
-            let pg = base / ps
-            if db.patch_dirty[pg] == 0 {
-                db.patch_dirty[pg] = 1
-                db.patch_pgs.push(pg)
-                db.patch_old.push_bytes_slice(db.file_image, base, ps)
-            }
-            lslots.clear()
-            loffs.clear()
-            for k in 0..n_all {
-                if chg_base[k] == base {
-                    let s = chg_slot[k]
-                    let o = chg_off[k]
-                    // Keep tiny per-leaf changed slot list sorted ascending.
-                    var pos = lslots.len()
-                    lslots.push(s)
-                    loffs.push(o)
-                    while pos > 0 && lslots[pos - 1] > s {
-                        lslots[pos] = lslots[pos - 1]
-                        loffs[pos] = loffs[pos - 1]
-                        pos -= 1
-                    }
-                    lslots[pos] = s
-                    loffs[pos] = o
-                }
-            }
-            if !sqlite_repack_leaf_fast(mut db.file_image, ps, base, lslots, loffs, lslots.len(), cells, mut page, mut width) {
-                sqlite_restore_backup(mut db.file_image, db.patch_pgs, db.patch_old, ps)
+
+    // 1. Apply all row inserts (table B-tree rightmost append + index B-tree inserts).
+    if has_inserts {
+        var cell = Bytes.with_capacity(256)
+        var anc = Vec[i64].with_capacity(16)
+        var anc_slots = Vec[i64].with_capacity(16)
+        var irec = Bytes.with_capacity(128)
+        var ihdr = Bytes.with_capacity(32)
+        var icell = Bytes.with_capacity(160)
+        for k in 0..ins_locs.len() {
+            let loc = ins_locs[k]
+            let tid = ins_tids[k]
+            let rid = ins_rids[k]
+            let bid = loc >> BLK_SHIFT
+            let slot = loc & BLK_MASK
+            if !sqlite_patch_table_insert(mut db, tid, bid, slot, rid, old_pages, ps, mut rec, mut hdr, mut body, mut cell, mut anc, mut width) {
+                sqlite_patch_restore(mut db, old_len, ps)
                 db.patch_dirty.clear()
                 return false
             }
+            for j in 0..db.idx_tid.len() {
+                if db.idx_dropped[j] == 0 && db.idx_tid[j] == tid {
+                    if !sqlite_patch_index_insert(mut db, j, loc, old_pages, ps, mut irec, mut ihdr, mut icell, mut anc, mut anc_slots, mut width) {
+                        sqlite_patch_restore(mut db, old_len, ps)
+                        db.patch_dirty.clear()
+                        return false
+                    }
+                }
+            }
         }
     }
-    if db.journal_mode != "wal" {
-        if db.patch_dirty[0] == 0 {
-            db.patch_dirty[0] = 1
-            db.patch_pgs.push(0)
-            db.patch_old.push_bytes_slice(db.file_image, 0, ps)
+
+    // 2. Apply all non-indexed cell updates on pre-existing rows.
+    if has_updates {
+        var leaves = 0 as Vec[i64]
+        var chg_base = 0 as Vec[i64]
+        var chg_slot = 0 as Vec[i64]
+        var chg_off = 0 as Vec[i64]
+        var cells = 0 as Bytes
+        var shrink_buf = Bytes.with_capacity(64)
+        let img_ptr = __mem.load_i64(__mem.ptr_of(db.file_image), 0)
+        for i in 0..n {
+            if db.undo_op[i] != UNDO_UPDATE_CELL { continue }
+            let loc = db.undo_b[i]
+            if i > 0 && db.undo_op[i - 1] == UNDO_UPDATE_CELL && loc == db.undo_b[i - 1] { continue }
+            if has_inserts {
+                var is_new_row = false
+                for k in 0..ins_locs.len() {
+                    if ins_locs[k] == loc { is_new_row = true; break }
+                }
+                if is_new_row { continue }
+            }
+            let bid = loc >> BLK_SHIFT
+            let slot = loc & BLK_MASK
+            let tid = db.blk_tid[bid]
+            let rid = db.row_ids[db.blk_row_base[bid] + slot]
+            sqlite_encode_table_record(db, tid, bid, slot, mut rec, mut hdr, mut body)
+            let off = sqlite_record_offset(db.file_image, ps, db.file_roots[tid], rid, rec.len(), mut width)
+            if off < 0 {
+                sqlite_patch_restore(mut db, old_len, ps)
+                db.patch_dirty.clear()
+                return false
+            }
+            if off > 0 {
+                let pg = off / ps
+                sqlite_patch_mark_dirty(mut db, pg, old_pages, ps)
+                __mem.memcpy(img_ptr + off, __mem.load_i64(__mem.ptr_of(rec), 0), rec.len())
+                continue
+            }
+            let ptr = width[1]
+            let base = (ptr / ps) * ps
+            let cell_start = width[0]
+            let old_cell_len = width[2]
+            let new_cell_len = sqlite_varint_size(rec.len()) + sqlite_varint_size(rid) + rec.len()
+            let diff = old_cell_len - new_cell_len
+            if diff > 0 && diff <= 60 {
+                let cur_frag = __mem.load_u8(img_ptr, base + 7)
+                if cur_frag + diff <= 60 {
+                    let pg = base / ps
+                    sqlite_patch_mark_dirty(mut db, pg, old_pages, ps)
+                    shrink_buf.clear()
+                    sqlite_write_varint(mut shrink_buf, rec.len())
+                    sqlite_write_varint(mut shrink_buf, rid)
+                    shrink_buf.push_bytes(rec)
+                    __mem.memcpy(img_ptr + cell_start, __mem.load_i64(__mem.ptr_of(shrink_buf), 0), new_cell_len)
+                    __mem.memset(img_ptr + cell_start + new_cell_len, 0, diff)
+                    __mem.store_u8(img_ptr, base + 7, cur_frag + diff)
+                    continue
+                }
+            }
+            if leaves == 0 {
+                leaves = Vec.with_capacity(8)
+                chg_base = Vec.with_capacity(16)
+                chg_slot = Vec.with_capacity(16)
+                chg_off = Vec.with_capacity(16)
+                cells = Bytes.with_capacity(256)
+            }
+            let cslot = (ptr - base - 8) >> 1
+            var dup = false
+            for k in 0..chg_base.len() {
+                if chg_base[k] == base && chg_slot[k] == cslot { dup = true; break }
+            }
+            if dup { continue }
+            var seen_leaf = false
+            for k in 0..leaves.len() {
+                if leaves[k] == base { seen_leaf = true; break }
+            }
+            if !seen_leaf { leaves.push(base) }
+            chg_base.push(base)
+            chg_slot.push(cslot)
+            chg_off.push(cells.len())
+            cells.push_u16_be(new_cell_len)
+            sqlite_write_varint(mut cells, rec.len())
+            sqlite_write_varint(mut cells, rid)
+            cells.push_bytes(rec)
         }
+        if leaves != 0 && leaves.len() > 0 {
+            var page = Bytes.with_capacity(ps)
+            page.set_len(ps)
+            var lslots = Vec.with_capacity(16)
+            var loffs = Vec.with_capacity(16)
+            let n_all = chg_base.len()
+            for base in leaves {
+                let pg = base / ps
+                sqlite_patch_mark_dirty(mut db, pg, old_pages, ps)
+                lslots.clear()
+                loffs.clear()
+                for k in 0..n_all {
+                    if chg_base[k] == base {
+                        let s = chg_slot[k]
+                        let o = chg_off[k]
+                        var pos = lslots.len()
+                        lslots.push(s)
+                        loffs.push(o)
+                        while pos > 0 && lslots[pos - 1] > s {
+                            lslots[pos] = lslots[pos - 1]
+                            loffs[pos] = loffs[pos - 1]
+                            pos -= 1
+                        }
+                        lslots[pos] = s
+                        loffs[pos] = o
+                    }
+                }
+                if !sqlite_repack_leaf_fast(mut db.file_image, ps, base, lslots, loffs, lslots.len(), cells, mut page, mut width) {
+                    sqlite_patch_restore(mut db, old_len, ps)
+                    db.patch_dirty.clear()
+                    return false
+                }
+            }
+        }
+    }
+
+    let new_pages = db.file_image.len() / ps
+    if new_pages > old_pages || db.journal_mode != "wal" {
+        sqlite_patch_mark_dirty(mut db, 0, old_pages, ps)
         let change = db.file_image.read_u32_be(24) + 1
         db.file_image.write_u32_be(24, change)
+        db.file_image.write_u32_be(28, new_pages)
         db.file_image.write_u32_be(92, change)
         db.file_image.write_u32_be(96, 0)
     }
-    db.patch_pgs.len() > 0
+    db.patch_pgs.len() > 0 || new_pages > old_pages
 }
 
 @inline
@@ -10733,25 +11307,31 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
         db_set_err(mut db, SQLITE_READONLY, "database is read-only")
         return false
     }
-    // Zero-copy in-place fast path when a verified own-generation pager mark is active.
-    if db.wal_mark.len() >= 192 && db.page_size >= 4096 {
+    // Incremental in-place DML fast path (INSERT + non-indexed UPDATE):
+    // patches only touched B-tree pages and appends new pages at EOF, avoiding
+    // full-database rebuilds even on the first commit after opening an existing file.
+    if db.page_size >= 4096 && db.file_image.len() >= db.page_size {
+        let old_len = db.file_image.len()
+        let old_img_ptr = __mem.ptr_of(db.file_image)
         if sqlite_patch_updates_inplace(mut db) {
-            let rc = pager_transact_inplace(db.path, db.writer_fd, db.file_image, db.patch_dirty, db.patch_pgs, db.patch_old, db.patch_hdr,
-                                            db.busy_timeout_ms, db_sync_mode(db), db.wal_threshold, mut db.wal_mark, mut db.patch_wal)
-            if rc == 0 {
-                db.file_exists = true
-                db.dirty = false
-                return true
+            if db.wal_mark.len() >= 192 {
+                let rc = pager_transact_inplace(db.path, db.writer_fd, db.file_image, db.patch_dirty, db.patch_pgs, db.patch_old, db.patch_hdr,
+                                                old_len, old_img_ptr, db.busy_timeout_ms, db_sync_mode(db), db.wal_threshold, mut db.wal_mark, mut db.patch_wal)
+                if rc == 0 {
+                    db.loaded_pages = db.file_image.len() / db.page_size
+                    db.file_exists = true
+                    db.dirty = false
+                    return true
+                }
+                if rc != -99 {
+                    sqlite_patch_restore(mut db, old_len, db.page_size)
+                    return pager_error(mut db, rc)
+                }
             }
-            if rc != -99 {
-                sqlite_restore_backup(mut db.file_image, db.patch_pgs, db.patch_old, db.page_size)
-                return pager_error(mut db, rc)
-            }
-            // Fast path missed (e.g. external writer or threshold transition):
-            // restore original bytes and run full snapshot validation.
+            // First commit after open or fast-path miss (e.g. external writer / threshold):
+            // commit the already-patched incremental image via full snapshot validation.
             let after = db.file_image.slice_copy(0, db.file_image.len())
-            sqlite_restore_backup(mut db.file_image, db.patch_pgs, db.patch_old, db.page_size)
-            // If WAL fast path missed, include page 1 change-counter bump for fresh WAL generation.
+            sqlite_patch_restore(mut db, old_len, db.page_size)
             if db.journal_mode == "wal" && db.patch_dirty[0] == 0 {
                 let change = after.read_u32_be(24) + 1
                 after.write_u32_be(24, change)
@@ -10763,7 +11343,8 @@ fn db_flush_internal(mut db: Sqlite) -> bool {
             let rc2 = pager_transact_ex(db.path, db.writer_fd, db.file_image, after, db.patch_dirty, db.busy_timeout_ms, false,
                                         db_sync_mode(db), db.wal_threshold, true, mut db.wal_mark, mut counts)
             if rc2 != 0 { return pager_error(mut db, rc2) }
-            db.file_image = after
+            db.file_image = take after
+            db.loaded_pages = db.file_image.len() / db.page_size
             db.file_exists = true
             db.dirty = false
             return true

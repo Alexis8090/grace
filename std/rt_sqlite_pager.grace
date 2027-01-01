@@ -890,7 +890,7 @@ pub fn pager_transact_ex(path: str, reserved: i64, before: Bytes, after: Bytes, 
     IOERR
 }
 
-fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
+fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
     if !lock_write(fd) { return BUSY }
     defer { unlock_write(fd) }
     let normal = sync_mode == 0
@@ -899,16 +899,18 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
     let shm = path + "-shm"
     let journal = path + "-journal"
     let size = header_page_size(after)
-    if size < 4096 || after.len() % size != 0 { return -99 }
+    if size < 4096 || after.len() % size != 0 || old_len < size || old_len % size != 0 { return -99 }
     let pages = after.len() / size
+    let old_pages = old_len / size
     if dirty_hint.len() != pages { return -99 }
 
-    // Fast Path A (in-place WAL append, zero full-image copy, single WAL open, zero-alloc frame buffer)
+    // Fast Path A (in-place WAL append, supports same-size and growing DBs, zero full-image copy)
     if mark.len() >= MARK_HDR_LEN && (mark[88] & MARK_DELETE_MODE) == 0 &&
        !__rt.fs_exists(journal) && !__rt.fs_exists(shm) &&
        old_hdr.len() == 100 && old_hdr[18] == 2 && after[18] == 2 &&
        old_hdr.read_u16_be(16) == after.read_u16_be(16) &&
-       mark_matches_hdr(mark, old_hdr, after.len(), __mem.ptr_of(after)) {
+       after.len() >= old_len &&
+       mark_matches_hdr(mark, old_hdr, old_len, old_img_ptr) {
         var stamp = Vec.zeroed(4)
         if sql_file_stamp(fd, mut stamp) && mark_matches_stamp(mark, stamp) {
             let log = sql_open(wal, 3)
@@ -942,16 +944,26 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
                             var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { Bytes.new() }
                             if has_dmap { merge_dirty(mut cum_dirty, dirty_hint, pages) }
                             auto_checkpoint(fd, path, after, after, cum_dirty, dirty_hint, extra, mut mark)
-                        } else if has_dmap && mark.len() == MARK_HDR_LEN + pages {
+                        } else if has_dmap && mark.len() == MARK_HDR_LEN + old_pages {
                             // Update verified WAL mark in-place: DB file stamp did not change.
+                            if pages > old_pages {
+                                mark.push_bytes(Bytes.zeroed(pages - old_pages))
+                            }
                             mark.write_u64_be(0, log_size + wal_buf.len())
                             mark.copy_from(8, wal_buf, wal_buf.len() - size - 16, 16)
                             mark.write_u64_be(24, total_committed)
+                            mark.write_u64_be(64, after.len())
+                            mark.write_u64_be(72, __mem.ptr_of(after))
                             mark[88] = (if wal_synced && do_sync { MARK_SYNCED } else { 0 }) | MARK_DIRTY_MAP
                             mark.copy_from(92, after, 0, 100)
                             for k in 0..old_pgs.len() {
                                 let pg = old_pgs[k]
                                 if pg >= 0 && pg < pages { mark[MARK_HDR_LEN + pg] = 1 }
+                            }
+                            var np = old_pages
+                            while np < pages {
+                                mark[MARK_HDR_LEN + np] = 1
+                                np += 1
                             }
                         } else {
                             var cum_dirty = if has_dmap { mark.slice_copy(MARK_HDR_LEN, mark.len() - MARK_HDR_LEN) } else { Bytes.new() }
@@ -965,11 +977,12 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
         }
     }
 
-    // Fast Path B (in-place DELETE commit, zero full-image copy)
+    // Fast Path B (in-place DELETE commit, same-size zero full-image copy)
     if mark.len() >= MARK_HDR_LEN && (mark[88] & MARK_DELETE_MODE) != 0 &&
        old_hdr.len() == 100 && old_hdr[18] == 1 && after[18] == 1 &&
+       after.len() == old_len &&
        !__rt.fs_exists(wal) && !__rt.fs_exists(shm) && !__rt.fs_exists(journal) &&
-       mark_matches_hdr(mark, old_hdr, after.len(), __mem.ptr_of(after)) {
+       mark_matches_hdr(mark, old_hdr, old_len, old_img_ptr) {
         var stamp = Vec.zeroed(4)
         if sql_file_stamp(fd, mut stamp) && mark_matches_stamp(mark, stamp) && stamp[1] == after.len() {
             let hdr = sql_read(fd, 0, 100)
@@ -995,13 +1008,13 @@ fn commit_inplace_once(fd: i64, path: str, after: Bytes, dirty_hint: Bytes, old_
 // a sparse backup of modified pages. Returns 0 on success, -99 if the caller
 // should restore the original pages and run full-snapshot `pager_transact_ex`,
 // or an SQLite error code on lock timeout / I/O failure.
-pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
+pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 {
     let start = os_monotonic_ns()
     let fd = if reserved >= 0 { reserved } else { pager_reserve(path, ms) }
     if fd < 0 { mark.clear(); return -fd }
     defer { if reserved < 0 { pager_release(fd) } }
     while true {
-        let rc = commit_inplace_once(fd, path, after, dirty_hint, old_pgs, old_data, old_hdr, sync_mode, threshold, mut mark, mut wal_buf)
+        let rc = commit_inplace_once(fd, path, after, dirty_hint, old_pgs, old_data, old_hdr, old_len, old_img_ptr, sync_mode, threshold, mut mark, mut wal_buf)
         if rc == -99 { return -99 }
         if rc != BUSY || !retry(start, ms) {
             if rc != 0 { mark.clear() }

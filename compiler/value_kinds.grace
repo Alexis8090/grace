@@ -294,7 +294,7 @@ pub fn rt_return_kind(method: str) -> i64 {
     {
         return LK_STRVEC
     }
-    if str.eq(method, "fs_read_bytes") || str.eq(method, "fs_dir_read_bytes") || str.eq(method, "crypto_sha256_raw") ||
+    if str.eq(method, "fs_read_bytes") || str.eq(method, "fs_read_head") || str.eq(method, "fs_dir_read_bytes") || str.eq(method, "crypto_sha256_raw") ||
         str.eq(method, "crypto_sha384_raw") || str.eq(method, "crypto_sha512_raw") ||
         str.eq(method, "crypto_sha1_raw") || str.eq(method, "crypto_hmac_sha256_raw") ||
         str.eq(method, "crypto_hmac_sha384_raw") || str.eq(method, "crypto_hmac_sha512_raw") ||
