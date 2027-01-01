@@ -1143,8 +1143,37 @@ fn try_emit_shrinkwrap_fast_ret(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegA
     }
 }
 
+fn x64_find_darwin_tls_fn(m: MirMod) -> i64 {
+    var i: i64 = 0
+    while i < m.fn_names.len() {
+        let nm = m.fn_names.get(i)
+        if str.eq(nm, "grace_darwin_tls_get") || str.ends_with(nm, "__grace_darwin_tls_get") {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn x64_fn_needs_darwin_tls(a: X64Asm, m: MirMod, fid: i64) -> bool {
+    a.darwin && a.darwin_tls_fn >= 0 && fid != a.darwin_tls_fn &&
+        fid < m.fn_flags.len() && (m.fn_flags[fid] & (MF_C_ABI | MF_EXPORT)) != 0 &&
+        (fid >= m.fn_names.len() || !str.eq(m.fn_names.get(fid), "main"))
+}
+
+fn x64_sse_movups_rsp(mut a: X64Asm, reg: i64, disp: i64, load: bool) {
+    a.code.push(0x0f)
+    a.code.push(if load { 0x10 } else { 0x11 })
+    a.code.push(0x84 | ((reg & 7) << 3))
+    a.code.push(0x24)
+    a.code.push_u32_le(disp)
+}
+
 fn emit_prologue(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegAllocResult) {
-    try_emit_shrinkwrap_fast_ret(mut a, m, fid, mut ra)
+    let restore_tls = x64_fn_needs_darwin_tls(a, m, fid)
+    if !restore_tls {
+        try_emit_shrinkwrap_fast_ret(mut a, m, fid, mut ra)
+    }
     if ra.push_pop_frame {
         var n_pushed: i64 = 0
         var ci: i64 = 0
@@ -1177,6 +1206,42 @@ fn emit_prologue(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegAllocResult) {
         if ra.jtab_hoist_reg >= 0 && ra.jtab_hoist_off != 0 {
             mov_mr(mut a, RBP, ra.jtab_hoist_off, ra.jtab_hoist_reg)
         }
+    }
+
+    // On Darwin x64, C code may reuse callee-saved R15 before invoking a Grace callback.
+    // R15 was already pushed by the RBP prologue above; reload Grace's thread pointer via
+    // pthread_getspecific without disturbing any incoming SysV argument registers.
+    if restore_tls {
+        sub_ri(mut a, RSP, 192)
+        mov_mr(mut a, RSP, 0, RDI)
+        mov_mr(mut a, RSP, 8, RSI)
+        mov_mr(mut a, RSP, 16, RDX)
+        mov_mr(mut a, RSP, 24, RCX)
+        mov_mr(mut a, RSP, 32, R8)
+        mov_mr(mut a, RSP, 40, R9)
+        mov_mr(mut a, RSP, 48, RAX)
+        var xi: i64 = 0
+        while xi < 8 {
+            x64_sse_movups_rsp(mut a, xi, 64 + xi * 16, false)
+            xi += 1
+        }
+        call_fn(mut a, a.darwin_tls_fn)
+        a.code.push(0x48); a.code.push(0x85); a.code.push(0xC0) // test rax, rax
+        a.code.push(0x74); a.code.push(0x03)                   // jz +3
+        a.code.push(0x49); a.code.push(0x89); a.code.push(0xC7) // mov r15, rax
+        xi = 0
+        while xi < 8 {
+            x64_sse_movups_rsp(mut a, xi, 64 + xi * 16, true)
+            xi += 1
+        }
+        mov_rm(mut a, RDI, RSP, 0)
+        mov_rm(mut a, RSI, RSP, 8)
+        mov_rm(mut a, RDX, RSP, 16)
+        mov_rm(mut a, RCX, RSP, 24)
+        mov_rm(mut a, R8, RSP, 32)
+        mov_rm(mut a, R9, RSP, 40)
+        mov_rm(mut a, RAX, RSP, 48)
+        add_ri(mut a, RSP, 192)
     }
 
     // Move all incoming System V AMD64 parameters into their allocated locations
@@ -2864,7 +2929,7 @@ fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail
 
     // The allocator keeps a frame for calls with stack arguments. The return
     // address at [rbp + 8] remains in place across the tail jump.
-    if is_tail && tail_args_fit(m, ra.fid, stk_bytes, stack_ymm) {
+    if is_tail && !x64_fn_needs_darwin_tls(a, m, ra.fid) && tail_args_fit(m, ra.fid, stk_bytes, stack_ymm) {
         var si = 0
         while si < ra.stk_vregs.len() {
             let av = ra.stk_vregs[si]
@@ -6870,10 +6935,11 @@ fn x64_merge_shard(mut dst: X64Asm, src: X64Asm, fid_lo: i64, fid_hi: i64) {
     }
 }
 
-fn x64_new_shard(windows: bool, darwin: bool, est_code: i64, est_rel: i64) -> X64Asm {
+fn x64_new_shard(windows: bool, darwin: bool, darwin_tls_fn: i64, est_code: i64, est_rel: i64) -> X64Asm {
     var s = x64_new()
     s.windows = windows
     s.darwin = darwin
+    s.darwin_tls_fn = darwin_tls_fn
     if est_code > 4096 { s.code.reserve(est_code) }
     if est_rel > 64 {
         s.rel_pos.reserve(est_rel)
@@ -6888,6 +6954,9 @@ fn x64_new_shard(windows: bool, darwin: bool, est_code: i64, est_rel: i64) -> X6
 /// Uses deterministic balanced multi-threaded sharding on large modules via the
 /// persistent compiler worker pool, producing bit-for-bit identical machine code.
 pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
+    if a.darwin && a.darwin_tls_fn < 0 {
+        a.darwin_tls_fn = x64_find_darwin_tls_fn(m)
+    }
     let nfns = m.fn_entry_bb.len()
     let ninsts = m.in_op.len()
     if ninsts > 512 {
@@ -6945,10 +7014,11 @@ pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
     let est_r = (ninsts / 8) / n_shards
     let win = a.windows
     let dar = a.darwin
+    let dtls = a.darwin_tls_fn
     var shards_asm = Vec[X64Asm].with_capacity(n_shards)
     var w: i64 = 0
     while w < n_shards {
-        shards_asm.push(x64_new_shard(win, dar, est_c, est_r))
+        shards_asm.push(x64_new_shard(win, dar, dtls, est_c, est_r))
         w += 1
     }
     par_run(n_shards, |wid: i64| {
@@ -7025,6 +7095,10 @@ pub fn x64_codegen_from_shards_into(
     let nw = par_worker_count(ns, 1)
     let win = a.windows
     let dar = a.darwin
+    if dar && a.darwin_tls_fn < 0 && ns > 0 {
+        a.darwin_tls_fn = x64_find_darwin_tls_fn(shards[0])
+    }
+    let dtls = a.darwin_tls_fn
     var max_vr: i64 = 64
     var max_in: i64 = 64
     var max_bb: i64 = 64
@@ -7044,7 +7118,7 @@ pub fn x64_codegen_from_shards_into(
     var shard_asms = Vec[X64Asm].with_capacity(nw)
     var w: i64 = 0
     while w < nw {
-        shard_asms.push(x64_new_shard(win, dar, 0, 0))
+        shard_asms.push(x64_new_shard(win, dar, dtls, 0, 0))
         w += 1
     }
 
@@ -7085,7 +7159,7 @@ pub fn x64_codegen_from_shards_into(
     let cur_s = AtomicI64.new(0)
     par_run(nw, |wid: i64| {
         let tw0 = if prof { time.now_ns() } else { 0 }
-        shard_asms[wid] = x64_new_shard(win, dar, est_c, est_r)
+        shard_asms[wid] = x64_new_shard(win, dar, dtls, est_c, est_r)
         var ra = x64_regalloc_new_sized(max_vr, max_in, max_bb)
         ra.fast_o0 = fast_o0
         ra.prof_en = prof && wid == 0

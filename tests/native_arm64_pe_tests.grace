@@ -131,15 +131,18 @@ test "Windows ARM64 startup, DIR64 globals, zero-fill and CreateThread preserve 
     let start = first + b.read_u32_le(opt + 16) - b.read_u32_le(text + 12)
     let end = first + b.read_u32_le(text + 8)
     assert b.read_u32_le(start + 12) == 0x927ae463 // align TLS down to 64
-    assert b.read_u32_le(start + 48) == 0x910003fc // mov x28, sp
-    assert b.read_u32_le(start + 52) == 0xaa1c03e3 // mov x3, x28
+    assert b.read_u32_le(start + 48) == 0x910003e3 // mov x3, sp
+    assert b.read_u32_le(start + 52) == 0xf9001643 // str x3, [x18,#40]
     let getter = find_word(b, start, end, 0x10000040) // adr x0, .+8
     assert getter > start && b.read_u32_le(getter + 4) == 0xd65f03c0
-    assert b.read_u32_le(getter + 16) == 0xf9000bfc // str x28, [sp,#16]
-    assert b.read_u32_le(getter + 20) == 0x9100a01c // add x28, x0, #40
-    assert b.read_u32_le(getter + 24) == 0xf9401010 // ldr x16, [x0,#32]
-    assert b.read_u32_le(getter + 28) == 0xd63f0200 // blr x16
-    assert b.read_u32_le(getter + 32) == 0xf9400bfc // ldr x28, [sp,#16]
+    assert b.read_u32_le(getter + 16) == 0xf9401651 // ldr x17, [x18,#40]
+    assert b.read_u32_le(getter + 20) == 0xf9000bf1 // str x17, [sp,#16]
+    assert b.read_u32_le(getter + 24) == 0x9100a011 // add x17, x0, #40
+    assert b.read_u32_le(getter + 28) == 0xf9001651 // str x17, [x18,#40]
+    assert b.read_u32_le(getter + 32) == 0xf9401010 // ldr x16, [x0,#32]
+    assert b.read_u32_le(getter + 36) == 0xd63f0200 // blr x16
+    assert b.read_u32_le(getter + 40) == 0xf9400bf1 // ldr x17, [sp,#16]
+    assert b.read_u32_le(getter + 44) == 0xf9001651 // str x17, [x18,#40]
     // Four imported kernel calls, ExitProcess and the null terminator.
     assert b.read_u32_le(opt + 112 + 12 * 8 + 4) == 6 * 8
 }
