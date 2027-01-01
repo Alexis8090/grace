@@ -561,6 +561,13 @@ pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes {
     if max_bytes <= 0 { return Bytes.new() }
     let file = open_file(path, GENERIC_READ, OPEN_EXISTING)
     if file == -1 { return Bytes.new() }
+    var size: i64 = 0
+    if win_u32(GetFileType(file)) == FILE_TYPE_DISK && win_u32(GetFileSizeEx(file, __mem.addr_of(size))) != 0 && size > 0 {
+        let want = if size < max_bytes { size } else { max_bytes }
+        let out = read_all(file, want)
+        close_handle(file)
+        return out
+    }
     let init_cap = if max_bytes < 65536 { max_bytes } else { 65536 }
     var out = Bytes.with_capacity(init_cap)
     while out.len() < max_bytes {

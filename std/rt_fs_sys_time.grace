@@ -413,6 +413,25 @@ pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes {
     if max_bytes <= 0 { return Bytes.new() }
     let fd = sys_openat_str(path, O_RDONLY | O_CLOEXEC, 0)
     if fd < 0 { return Bytes.new() }
+    let st = __mem.stack_alloc(STAT_SIZE)
+    var r = __sys.call2(SYS_FSTAT, fd, st)
+    while r == -EINTR { r = __sys.call2(SYS_FSTAT, fd, st) }
+    if r == 0 {
+        let mode = __mem.load_u32(st, STAT_OFF_MODE)
+        let sz = __mem.load_i64(st, STAT_OFF_SIZE)
+        if (mode & S_IFMT) == S_IFREG && sz > 0 {
+            let want = if sz < max_bytes { sz } else { max_bytes }
+            var out = Bytes.with_capacity(want)
+            while out.len() < want {
+                let off = out.len()
+                let n = linux_read_retry(fd, bytes_data(out) + off, want - off)
+                if n <= 0 { break }
+                out.set_len(off + n)
+            }
+            let _ = sys_close(fd)
+            return out
+        }
+    }
     let init_cap = if max_bytes < 65536 { max_bytes } else { 65536 }
     var out = Bytes.with_capacity(init_cap)
     while out.len() < max_bytes {
