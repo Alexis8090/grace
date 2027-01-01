@@ -3900,6 +3900,7 @@ pub struct Sqlite {
     pub path: str,
     pub is_memory: bool,
     pub readonly: bool,
+    pub snapshot: bool,
     pub auto_flush: bool,
     pub dirty: bool,
     pub file_image: Bytes,
@@ -4049,7 +4050,7 @@ pub struct Sqlite {
 
 fn db_new_empty(path: str, is_mem: bool, readonly: bool, auto_flush: bool) -> Sqlite {
     Sqlite {
-        path: sql_sdup(path), is_memory: is_mem, readonly: readonly, auto_flush: auto_flush,
+        path: sql_sdup(path), is_memory: is_mem, readonly: readonly, snapshot: false, auto_flush: auto_flush,
         dirty: false, valid: true, closed: false, writer_fd: -1, file_image: Bytes.new(), file_roots: Vec.new(), index_roots: Vec.new(), wal_mark: Bytes.new(), patch_dirty: Bytes.new(), patch_old: Bytes.new(), patch_hdr: Bytes.new(), patch_wal: Bytes.new(), patch_pgs: Vec.new(), file_exists: false, page_size: 4096, encoding: 1, auto_vacuum: 0, pending_size: 0, pending_vacuum: -1,
         last_err: "", last_code: SQLITE_OK, last_changes: 0, total_changes: 0, last_rowid: 0,
         schema_cookie: 0, loaded_pages: 0, free_pages: 0,
@@ -7705,6 +7706,7 @@ struct SqliteReader {
     pub sqls: StrVec,
     pub count: i64,
     pub last_rid: i64,
+    pub last_loc: i64,
     pub leaf_depth: i64,
 }
 
@@ -8129,12 +8131,13 @@ fn sqlite_accept_record(
             }
         }
         if reader.count > 0 {
-            let prev = db_pk_lookup(db, tid, reader.last_rid)
+            let prev = reader.last_loc
             if prev < 0 { return false }
             let cmp = sqlite_index_key_cmp(db, key, prev, loc)
             if cmp > 0 || (cmp == 0 && (reader.last_rid >= vals[n] || (db.idx_unique[iid] != 0 && !has_null))) { return false }
         }
         reader.last_rid = vals[n]
+        reader.last_loc = loc
     } else {
         if reader.count > 0 && rid <= reader.last_rid { return false }
         reader.last_rid = rid
@@ -8854,7 +8857,10 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
     var reader = SqliteReader {
         file: file, page_size: size, usable: usable, largest_root: largest, seen: Bytes.zeroed(file.len() / size + 1),
         types: StrVec.new(), names: StrVec.new(), tables: StrVec.new(), roots: Vec.new(), sqls: StrVec.new(),
-        count: 0, last_rid: 0, leaf_depth: -1,
+        count: 0, last_rid: 0, last_loc: -1, leaf_depth: -1,
+    }
+    if file.len() >= 65536 {
+        db.blob_arena.reserve(file.len() / 2)
     }
     let lock_page = 0x40000000 / size + 1
     if lock_page < reader.seen.len() { reader.seen[lock_page] = 1 }
@@ -8889,7 +8895,9 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
                 return sqlite_invalid(mut db, "unsupported SQLite table definition: " + name + " " + plan.err)
             }
             let tid = db_find_table(db, name)
-            if tid >= 0 && file.len() >= 65536 && db.tbl_without_rowid[tid] == 0 {
+            let root_pg = reader.roots[i]
+            let root_hdr = if root_pg == 1 { 100 } else { (root_pg - 1) * size }
+            if tid >= 0 && file.len() >= 65536 && db.tbl_without_rowid[tid] == 0 && root_hdr < file.len() && file[root_hdr] != 13 {
                 let nc0 = db.tbl_col_count[tid]
                 var est = file.len() / (nc0 * 6 + 2)
                 if est > 131072 { est = 131072 }
@@ -10110,9 +10118,18 @@ fn db_refresh(mut db: Sqlite) -> bool {
     db_refresh_timeout(mut db, db.busy_timeout_ms)
 }
 
+fn sqlite_open_snapshot(path: str) -> Sqlite {
+    var db = sqlite_open_file(path, true, false)
+    if db.valid {
+        db.snapshot = true
+        db.file_image = Bytes.new()
+    }
+    db
+}
+
 fn db_refresh_timeout(mut db: Sqlite, wait: i64) -> bool {
     if !db_check_open(mut db) { return false }
-    if db.is_memory || db.tx_depth != 0 || db.dirty { return true }
+    if db.is_memory || db.snapshot || db.tx_depth != 0 || db.dirty { return true }
     var data = Bytes.new()
     let rc = pager_read_cached(db.path, db.readonly, wait, db.file_image, mut data, mut db.wal_mark)
     if rc == -1 { return true }
@@ -21664,6 +21681,13 @@ impl Sqlite {
         sqlite_open_file(path, true, false)
     }
 
+    /// Opens an immutable point-in-time read-only snapshot of an existing SQLite file
+    /// (acquires SQLite read locks once, replays any WAL, then serves all queries from
+    /// memory without re-reading the file on disk).
+    pub fn open_snapshot(path: str) -> Sqlite with fs.Read {
+        sqlite_open_snapshot(path)
+    }
+
     /// Returns `true` if the database handle is open and valid.
     @inline
     pub fn is_valid(self) -> bool { self.valid && !self.closed }
@@ -22062,6 +22086,9 @@ pub fn open_fast(path: str) -> Sqlite with fs.Read + fs.Write { Sqlite.open_fast
 
 /// Opens an existing SQLite 3 database file in read-only mode.
 pub fn open_readonly(path: str) -> Sqlite with fs.Read { Sqlite.open_readonly(path) }
+
+/// Opens an immutable point-in-time read-only snapshot of an existing SQLite 3 database file.
+pub fn open_snapshot(path: str) -> Sqlite with fs.Read { Sqlite.open_snapshot(path) }
 
 /// Loads a SQLite 3 database from an in-memory binary `.db` buffer.
 pub fn from_bytes(data: Bytes) -> Sqlite { Sqlite.from_bytes(data) }
