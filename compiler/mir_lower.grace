@@ -916,6 +916,8 @@ pub struct MlCtx {
     empty_args: Vec[i64],
 
     infer_owned: i64,
+    mv_tails: Vec[i64], // blocks whose tail is handed to a new owner by `ml_emit_moved`
+    mv_e: i64, // branching expression whose value is being given away, or -1
     idx_is_byte: i64,
     su_kind: i64,
     su_velem: i64,
@@ -1099,6 +1101,8 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         phi_vals: take pv,
         empty_args: Vec[i64].new(),
         infer_owned: 0,
+        mv_tails: Vec[i64].new(),
+        mv_e: -1,
         idx_is_byte: 0,
         su_kind: 0,
         su_velem: 0,
@@ -1266,6 +1270,8 @@ fn ml_ctx_stub() -> MlCtx {
         phi_vals: Vec[i64].new(),
         empty_args: Vec[i64].new(),
         infer_owned: 0,
+        mv_tails: Vec[i64].new(),
+        mv_e: -1,
         idx_is_byte: 0,
         su_kind: 0,
         su_velem: 0,
@@ -6182,6 +6188,52 @@ fn ml_mark_closure_free_escaped(mut ml: MlCtx, id: i64, only_no_unbox: bool, mut
     }
 }
 
+fn ml_is_moved_tail(ml: MlCtx, blk: i64) -> bool {
+    var i: i64 = 0
+    while i < ml.mv_tails.len() {
+        if ml.mv_tails[i] == blk { return true }
+        i += 1
+    }
+    false
+}
+
+// The blocks that end in the value of a branching expression. When that value is given away, the
+// branch taken empties its local's drop slot, and every other branch leaves the local to drop as usual.
+fn ml_moved_tails(mut ml: MlCtx, e: i64) {
+    if e < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK {
+        let t: i64 = g_n_i0[e]
+        if t >= 0 && g_n_kind[t] == NK_PATH { ml_no_unbox_mark(mut ml, g_n_sym0[t]) }
+        ml.mv_tails.push(e)
+        ml_moved_tails(mut ml, t)
+    } else if k == NK_IF {
+        ml_moved_tails(mut ml, g_n_i1[e])
+        ml_moved_tails(mut ml, g_n_i2[e])
+    } else if k == NK_MATCH {
+        var i: i64 = 0
+        while i < ast_clen(e) { ml_moved_tails(mut ml, g_n_i2[ast_child(e, i)]); i += 1 }
+    } else if k == NK_CATCH {
+        ml_moved_tails(mut ml, g_n_i0[e])
+        ml_moved_tails(mut ml, g_n_i1[e])
+    } else if k == NK_BINARY && g_n_i0[e] == BOP_COALESCE {
+        ml_moved_tails(mut ml, g_n_i1[e])
+        ml_moved_tails(mut ml, g_n_i2[e])
+    }
+}
+
+// Whether call `e` builds an enum variant that owns its argument `i`
+fn ml_ctor_takes(mut ml: MlCtx, e: i64, i: i64) -> bool {
+    if g_n_kind[e] != NK_METHOD_CALL { return false }
+    let r: i64 = g_n_i0[e]
+    if r < 0 || g_n_kind[r] != NK_PATH { return false }
+    let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, g_n_sym0[r])
+    if nid < 0 || g_n_kind[nid] != NK_ENUM { return false }
+    let en = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
+    let tag = g_ml_var_tag.get_or(ml_pack2(en, g_n_sym0[e]), -1)
+    tag >= 0 && g_ml_enum_drop_fn.contains(en) && ml_payload_owns(mut ml, nid, tag, i)
+}
+
 fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
     if id < 0 { return }
     let k: i64 = g_n_kind[id]
@@ -6218,7 +6270,7 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
         while i < cl { ml_scan_returned_vars(mut ml, ast_child(id, i)); i += 1 }
         let t: i64 = g_n_i0[id]
         if t >= 0 {
-            if g_n_kind[t] == NK_PATH { ml_ret_var_mark(mut ml, g_n_sym0[t]) }
+            if g_n_kind[t] == NK_PATH && !ml_is_moved_tail(ml, id) { ml_ret_var_mark(mut ml, g_n_sym0[t]) }
             ml_scan_returned_vars(mut ml, t)
         }
         return
@@ -6285,6 +6337,7 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
                     ml_no_unbox_mark(mut ml, g_n_sym0[aval])
                 }
             }
+            if g_n_i1[arg] == PM_TAKE || ml_ctor_takes(mut ml, id, i) { ml_moved_tails(mut ml, aval) }
             ml_scan_returned_vars(mut ml, aval)
             i += 1
         }
@@ -6341,6 +6394,7 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
     if k == NK_UNARY {
         let inn: i64 = g_n_i1[id]
         if g_n_i0[id] == UOP_TAKE && inn >= 0 && g_n_kind[inn] == NK_PATH { ml_no_unbox_mark(mut ml, g_n_sym0[inn]) }
+        if g_n_i0[id] == UOP_TAKE { ml_moved_tails(mut ml, inn) }
         ml_scan_returned_vars(mut ml, inn)
         return
     }
@@ -9193,16 +9247,15 @@ fn ml_emit_enum_construct_sym(mut ml: MlCtx, mut m: MirMod, en_sym: i64, vidx: i
     if args_node >= 0 { nargs = ast_clen(args_node) }
     let niche = g_ml_enum_niche.get_or(en_sym, 0)
     let has_drop = g_ml_enum_drop_fn.contains(en_sym)
+    let edecl = g_ml_enum_decl.get_or(en_sym, -1)
     if niche == 2 {
         if vidx == 0 { return ml_const_i64(mut ml, mut m, 0) }
         if nargs <= 0 { return ml_const_i64(mut ml, mut m, 0) }
         let a0 = g_n_i0[ast_child(args_node, 0)]
-        let av = ml_ensure_ty(mut ml, mut m, ml_emit_expr(mut ml, mut m, a0), MT_I64)
+        let owns = has_drop && ml_payload_owns(mut ml, edecl, vidx, 0)
+        let av = if owns { ml_emit_moved(mut ml, mut m, a0) } else { ml_emit_expr(mut ml, mut m, a0) }
         if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
-        if has_drop && a0 >= 0 && g_n_kind[a0] == NK_PATH {
-            ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[a0])
-        }
-        return av
+        return ml_ensure_ty(mut ml, mut m, av, MT_I64)
     }
     if niche == 1 {
         if vidx == 0 { return ml_const_i64(mut ml, mut m, 0) }
@@ -9210,12 +9263,10 @@ fn ml_emit_enum_construct_sym(mut ml: MlCtx, mut m: MirMod, en_sym: i64, vidx: i
         var i: i64 = 0
         while i < nargs {
             let ae = g_n_i0[ast_child(args_node, i)]
-            let _mv = ml_ensure_ty(mut ml, mut m, ml_emit_expr(mut ml, mut m, ae), MT_I64)
-            ml.arg_stk.push(_mv)
+            let owns = has_drop && ml_payload_owns(mut ml, edecl, vidx, i)
+            let av = if owns { ml_emit_moved(mut ml, mut m, ae) } else { ml_emit_expr(mut ml, mut m, ae) }
             if ml.terminated != 0 { ml.arg_stk.set_len(mark); return ml_const_i64(mut ml, mut m, 0) }
-            if has_drop && ae >= 0 && g_n_kind[ae] == NK_PATH {
-                ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[ae])
-            }
+            ml.arg_stk.push(ml_ensure_ty(mut ml, mut m, av, MT_I64))
             i += 1
         }
         let mem = if has_drop {
@@ -9238,12 +9289,10 @@ fn ml_emit_enum_construct_sym(mut ml: MlCtx, mut m: MirMod, en_sym: i64, vidx: i
     var i: i64 = 0
     while i < nargs {
         let ae = g_n_i0[ast_child(args_node, i)]
-        let _mv = ml_ensure_ty(mut ml, mut m, ml_emit_expr(mut ml, mut m, ae), MT_I64)
-        ml.arg_stk.push(_mv)
+        let owns = has_drop && ml_payload_owns(mut ml, edecl, vidx, i)
+        let av = if owns { ml_emit_moved(mut ml, mut m, ae) } else { ml_emit_expr(mut ml, mut m, ae) }
         if ml.terminated != 0 { ml.arg_stk.set_len(mark); return ml_const_i64(mut ml, mut m, 0) }
-        if has_drop && ae >= 0 && g_n_kind[ae] == NK_PATH {
-            ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[ae])
-        }
+        ml.arg_stk.push(ml_ensure_ty(mut ml, mut m, av, MT_I64))
         i += 1
     }
     let mem = if has_drop {
@@ -11953,6 +12002,21 @@ fn ml_ad_collect_uses(node: i64, depth: i64, drop_fsym: Bytes, mut st: AdScan) {
         ml_ad_collect_uses(g_n_i2[node], depth, drop_fsym, mut st)
         return
     }
+    if k == NK_STMT_ASSERT || k == NK_STMT_CHECK {
+        ml_ad_collect_uses(g_n_i0[node], depth, drop_fsym, mut st)
+        ml_ad_collect_uses(g_n_i1[node], depth, drop_fsym, mut st)
+        return
+    }
+    if k == NK_IS || k == NK_BECOME || k == NK_VATTR || k == NK_VNODE_STMT || k == NK_VNODE_COMP || k == NK_VNODE_TEXT || k == NK_VNODE_RAW || k == NK_VNODE_CODE {
+        ml_ad_collect_uses(g_n_i0[node], depth, drop_fsym, mut st)
+        return
+    }
+    if k == NK_VIEW || k == NK_VNODE_ELEM || k == NK_VNODE_IF || k == NK_VNODE_FOR {
+        if k == NK_VNODE_IF || k == NK_VNODE_FOR { ml_ad_collect_uses(g_n_i0[node], depth, drop_fsym, mut st) }
+        var i: i64 = 0
+        while i < ast_clen(node) { ml_ad_collect_uses(ast_child(node, i), depth, drop_fsym, mut st); i += 1 }
+        return
+    }
     if k == NK_INDEX || k == NK_RANGE || k == NK_CATCH {
         ml_ad_collect_uses(g_n_i0[node], depth, drop_fsym, mut st)
         ml_ad_collect_uses(g_n_i1[node], depth, drop_fsym, mut st)
@@ -12157,6 +12221,21 @@ fn ml_ad_check_node(node: i64, depth: i64, cur_mod: i64, drop_fsym: Bytes, st: A
     if k == NK_BINARY {
         ml_ad_check_node(g_n_i1[node], depth, cur_mod, drop_fsym, st, mut out)
         ml_ad_check_node(g_n_i2[node], depth, cur_mod, drop_fsym, st, mut out)
+        return
+    }
+    if k == NK_STMT_ASSERT || k == NK_STMT_CHECK {
+        ml_ad_check_node(g_n_i0[node], depth, cur_mod, drop_fsym, st, mut out)
+        ml_ad_check_node(g_n_i1[node], depth, cur_mod, drop_fsym, st, mut out)
+        return
+    }
+    if k == NK_IS || k == NK_BECOME || k == NK_VATTR || k == NK_VNODE_STMT || k == NK_VNODE_COMP || k == NK_VNODE_TEXT || k == NK_VNODE_RAW || k == NK_VNODE_CODE {
+        ml_ad_check_node(g_n_i0[node], depth, cur_mod, drop_fsym, st, mut out)
+        return
+    }
+    if k == NK_VIEW || k == NK_VNODE_ELEM || k == NK_VNODE_IF || k == NK_VNODE_FOR {
+        if k == NK_VNODE_IF || k == NK_VNODE_FOR { ml_ad_check_node(g_n_i0[node], depth, cur_mod, drop_fsym, st, mut out) }
+        var i: i64 = 0
+        while i < ast_clen(node) { ml_ad_check_node(ast_child(node, i), depth, cur_mod, drop_fsym, st, mut out); i += 1 }
         return
     }
     if k == NK_INDEX || k == NK_RANGE || k == NK_CATCH {
@@ -12744,6 +12823,7 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
     }
     let body = if test_body { g_n_i0[f] } else { g_n_i2[f] }
     ml.cur_fn_body = body
+    ml.mv_tails.clear()
     ml_scan_returned_vars(mut ml, body)
     let owner = g_ml_owner.get_or(ml.fn_sym, 0)
     let np = m.fn_nparams[fid]
@@ -13482,6 +13562,7 @@ fn ml_zero_escaped_field(mut ml: MlCtx, mut m: MirMod, expr: i64, drop_mark: i64
 // Lexical scopes own their local slots, deferred expressions and drop lists.
 // Exit edges run the appropriate cleanups before transferring control.
 fn ml_emit_block(mut ml: MlCtx, mut m: MirMod, blk: i64, want_ref: bool) -> i64 {
+    let moved = ml_take_mv(mut ml, blk)
     let lm = ml.loc_kind.len()
     let dm = ml.drop_kind.len()
     let df = ml.defer_expr.len()
@@ -13592,7 +13673,7 @@ fn ml_emit_block(mut ml: MlCtx, mut m: MirMod, blk: i64, want_ref: bool) -> i64 
                 v = ml_try_emit_json_parse_owned(mut ml, mut m, tail, dm, n, true)
             }
             if v < 0 && ml.terminated == 0 {
-                v = ml_emit_expr(mut ml, mut m, tail)
+                v = if moved { ml_emit_moved(mut ml, mut m, tail) } else { ml_emit_expr(mut ml, mut m, tail) }
             }
         }
     }
@@ -14009,6 +14090,7 @@ fn ml_emit_stmt(mut ml: MlCtx, mut m: MirMod, s: i64) {
 }
 
 fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
+    let moved = ml_take_mv(mut ml, e)
     let lm = ml.loc_kind.len()
     let yes = mir_add_bb(mut m, ml.fid)
     let no = mir_add_bb(mut m, ml.fid)
@@ -14020,8 +14102,16 @@ fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
     let slot = ml_value_slot(mut ml, mut m, ty, sub)
     ml_emit_condition(mut ml, mut m, g_n_i0[e], yes, no)
     ml_switch_bb(mut ml, yes)
-    let y = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i1[e]) } else { ml_emit_expr(mut ml, mut m, g_n_i1[e]) }
+    let dm = ml.drop_kind.len()
+    ml_take_is_payloads(mut ml, mut m, g_n_i0[e], g_n_i1[e], moved || if_owned, lm)
+    let y = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i1[e]) }
+        else if moved { ml_emit_moved(mut ml, mut m, g_n_i1[e]) }
+        else { ml_emit_expr(mut ml, mut m, g_n_i1[e]) }
     let yes_live = ml.terminated == 0
+    if yes_live && ml.drop_kind.len() > dm {
+        ml_emit_drops_from_sym(mut ml, mut m, dm, if moved || if_owned { ml_tail_path_sym(g_n_i1[e]) } else { 0 })
+    }
+    ml_drop_truncate(mut ml, dm)
     if yes_live && if_owned {
         let ys = ml_tail_path_sym(g_n_i1[e])
         if ys > 0 { ml_null_local_drop_slot(mut ml, mut m, ys) }
@@ -14030,7 +14120,9 @@ fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
     ml_emit_jmp(mut ml, mut m, join_bb)
     ml_loc_truncate(mut ml, lm)
     ml_switch_bb(mut ml, no)
-    let n = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i2[e]) } else { ml_emit_expr(mut ml, mut m, g_n_i2[e]) }
+    let n = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i2[e]) }
+        else if moved { ml_emit_moved(mut ml, mut m, g_n_i2[e]) }
+        else { ml_emit_expr(mut ml, mut m, g_n_i2[e]) }
     let no_live = ml.terminated == 0
     if no_live && if_owned {
         let ns = ml_tail_path_sym(g_n_i2[e])
@@ -14220,15 +14312,19 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         else { ml_emit_jmp(mut ml, mut m, body) }
         ml_switch_bb(mut ml, body)
     }
+    let bdm = ml.drop_kind.len()
     ml.loop_cont.push(step)
     ml.loop_exit.push(exit)
     ml.loop_rslot.push(res)
     ml.loop_rmty.push(MT_I64)
     ml.loop_broke.push(0)
     ml.loop_cont_hit.push(0)
-    ml.loop_dmark.push(ml.drop_kind.len())
+    ml.loop_dmark.push(bdm)
     ml.loop_defmark.push(ml.defer_expr.len())
+    if k == NK_WHILE { ml_take_is_payloads(mut ml, mut m, it, g_n_i1[e], false, lm) }
     let _ = ml_emit_expr(mut ml, mut m, if k == NK_LOOP { it } else { g_n_i1[e] })
+    if ml.terminated == 0 && ml.drop_kind.len() > bdm { ml_emit_drops_from_sym(mut ml, mut m, bdm, 0) }
+    ml_drop_truncate(mut ml, bdm)
     let _ = ml.loop_cont.pop()
     let _ = ml.loop_exit.pop()
     let _ = ml.loop_rslot.pop()
@@ -14314,6 +14410,53 @@ fn ml_emit_take_field(mut ml: MlCtx, mut m: MirMod, fnode: i64) -> i64 {
     ml_emit_expr(mut ml, mut m, fnode)
 }
 
+// Emits `e` for a new owner. Whatever held the value gives it up, on the path that hands it over:
+// a local's drop slot, a struct field, or those of the branch taken.
+fn ml_emit_moved(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
+    if e < 0 { return ml_emit_expr(mut ml, mut m, e) }
+    let k: i64 = g_n_kind[e]
+    if k == NK_FIELD_ACCESS { return ml_emit_take_field(mut ml, mut m, e) }
+    if k == NK_BLOCK || k == NK_IF || k == NK_MATCH || k == NK_CATCH || (k == NK_BINARY && g_n_i0[e] == BOP_COALESCE) {
+        ml.mv_e = e
+        let v = ml_emit_expr(mut ml, mut m, e)
+        ml.mv_e = -1
+        return v
+    }
+    let v = ml_emit_expr(mut ml, mut m, e)
+    if k == NK_PATH { ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[e]) }
+    v
+}
+
+fn ml_take_mv(mut ml: MlCtx, e: i64) -> bool {
+    let hit = ml.mv_e == e
+    ml.mv_e = -1
+    hit
+}
+
+fn ml_enum_slot_sym(ml: MlCtx, e: i64) -> bool {
+    if e < 0 || g_n_kind[e] != NK_PATH { return false }
+    let sym = g_n_sym0[e]
+    var di: i64 = ml.drop_kind.len() - 1
+    while di >= ml.drop_base {
+        if ml.drop_sym[di] == sym && ml.drop_kind[di] == LK_ENUM_DROP { return true }
+        di -= 1
+    }
+    false
+}
+
+// Whether dropping the enum frees this payload (`str` payloads are shared, not freed)
+fn ml_payload_owns(mut ml: MlCtx, edecl: i64, vidx: i64, i: i64) -> bool {
+    if edecl < 0 { return true }
+    let vnode = ast_child(edecl, vidx)
+    if i >= ast_clen(vnode) { return true }
+    let pty: i64 = g_n_i0[ast_child(vnode, i)]
+    if pty < 0 || g_n_kind[pty] == NK_TY_REF { return false }
+    let fk = ml_infer_type_node_kind(mut ml, pty)
+    if fk != LK_OWNED_STR && ml_drop_sym_id(fk) > 0 { return true }
+    let fst = ml_resolve_type_tag_in(mut ml, pty, g_n_mod[edecl])
+    (fst > 0 && g_ml_struct_drop_fn.contains(fst)) || (fst < 0 && g_ml_enum_drop_fn.contains(0 - fst))
+}
+
 fn ml_push_args_rmask(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64, extra_rmask: i64) -> i64 {
     let mark = ml.arg_stk.len()
     let cl = ast_clen(e)
@@ -14330,8 +14473,11 @@ fn ml_push_args_rmask(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64,
         let is_take_str = is_take && idx < 62 && ((tsmask >> idx) & 1) != 0
         let take_field = is_take && !is_take_str && !(idx < 62 && ((rmask >> idx) & 1) != 0) &&
             arg >= 0 && g_n_kind[arg] == NK_FIELD_ACCESS
-        var av = if take_field {
-            ml_emit_take_field(mut ml, mut m, arg)
+        let take_branch = is_take && !is_take_str && !(idx < 62 && ((rmask >> idx) & 1) != 0) && arg >= 0 &&
+            (g_n_kind[arg] == NK_BLOCK || g_n_kind[arg] == NK_IF || g_n_kind[arg] == NK_MATCH ||
+             g_n_kind[arg] == NK_CATCH || (g_n_kind[arg] == NK_BINARY && g_n_i0[arg] == BOP_COALESCE))
+        var av = if take_field || take_branch {
+            ml_emit_moved(mut ml, mut m, arg)
         } else {
             ml_emit_call_arg_sym(mut ml, mut m, sym, rmask, idx, arg)
         }
@@ -15692,7 +15838,67 @@ fn ml_expr_escapes_sym(ml: MlCtx, e: i64, sym: i64, tail_escapes: bool) -> bool 
     false
 }
 
+// Gives the payload bindings of `pat` that leave `body` their own drop slots, and zeroes the field or
+// slot of the enum `v` they came from so its drop skips them.
+fn ml_take_payloads(mut ml: MlCtx, mut m: MirMod, pat: i64, v: i64, scr: i64, scr_en: i64, tmp_slot: i64, mark: i64, body: i64, tail_escapes: bool) {
+    if pat < 0 || g_n_kind[pat] != NK_PAT_VARIANT || ast_clen(pat) == 0 { return }
+    let vsym: i64 = g_n_sym0[pat]
+    let en_sym = if g_ml_var_tag.contains(ml_pack2(scr_en, vsym)) { scr_en } else { ml_resolve_variant_en_sym(mut ml, vsym, g_n_sym1[pat]) }
+    if en_sym <= 0 { return }
+    let niche = g_ml_enum_niche.get_or(en_sym, 0)
+    let off = if niche == 2 { -1 } else if niche == 1 { 0 } else { 8 }
+    var pi: i64 = 0
+    let pn = ast_clen(pat)
+    while pi < pn {
+        let psub = ast_child(pat, pi)
+        let bsym = if g_n_kind[psub] == NK_PAT_IDENT { g_n_sym0[psub] } else { 0 }
+        let bli = if bsym > 0 && bsym != SYM_UNDERSCORE { ml_loc_find_sym(mut ml, bsym) } else { -1 }
+        if bli >= mark {
+            let blk = ml.loc_kind[bli]
+            let bst = ml.loc_stype[bli]
+            let b_sdrop = if bst > 0 { ml_struct_drop_sym_id(mut ml, bst) } else { 0 }
+            let b_edrop = if bst < 0 { ml_enum_drop_sym_id(0 - bst) } else { 0 }
+            let b_bdrop = if b_sdrop == 0 && b_edrop == 0 && blk != LK_OWNED_STR { ml_drop_sym_id(blk) } else { 0 }
+            if (b_sdrop > 0 || b_edrop > 0 || b_bdrop > 0) && ml_expr_escapes_sym(ml, body, bsym, tail_escapes) {
+                if off >= 0 {
+                    ml_emit_field_store(mut ml, mut m, v, off + pi * 8, FT_I64, ml_const_i64(mut ml, mut m, 0))
+                } else if tmp_slot >= 0 {
+                    ml_store_slot(mut ml, mut m, tmp_slot, MT_I64, 0, ml_const_i64(mut ml, mut m, 0))
+                } else if scr >= 0 && g_n_kind[scr] == NK_PATH {
+                    ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[scr])
+                }
+                if b_sdrop > 0 {
+                    ml_drop_push_ex(mut ml, bsym, LK_STRUCT_DROP, ml.loc_slot[bli], b_sdrop, -1, 1)
+                } else if b_edrop > 0 {
+                    ml_drop_push_ex(mut ml, bsym, LK_ENUM_DROP, ml.loc_slot[bli], b_edrop, -1, 1)
+                } else {
+                    ml_drop_push_ex(mut ml, bsym, blk, ml.loc_slot[bli], 0, -1, 1)
+                }
+            }
+        }
+        pi += 1
+    }
+}
+
+// The same for the bindings of `local is .Variant(x)` once the whole condition holds
+fn ml_take_is_payloads(mut ml: MlCtx, mut m: MirMod, cond: i64, body: i64, tail_escapes: bool, mark: i64) {
+    if cond < 0 || ml.terminated != 0 { return }
+    if g_n_kind[cond] == NK_BINARY && g_n_i0[cond] == BOP_AND {
+        ml_take_is_payloads(mut ml, mut m, g_n_i1[cond], body, tail_escapes, mark)
+        ml_take_is_payloads(mut ml, mut m, g_n_i2[cond], body, tail_escapes, mark)
+        return
+    }
+    if g_n_kind[cond] != NK_IS { return }
+    let scr: i64 = g_n_i0[cond]
+    if !ml_enum_slot_sym(ml, scr) { return }
+    let tag = ml_infer_expr_type_tag(mut ml, scr)
+    if tag >= 0 { return }
+    let v = ml_emit_expr(mut ml, mut m, scr)
+    ml_take_payloads(mut ml, mut m, g_n_i1[cond], v, scr, 0 - tag, -1, mark, body, tail_escapes)
+}
+
 fn ml_emit_match(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
+    let moved = ml_take_mv(mut ml, e)
     let scr = g_n_i0[e]
     let lk = ml_infer_expr_kind(mut ml, scr)
     let scr_owned = ml.infer_owned
@@ -15745,54 +15951,10 @@ fn ml_emit_match(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
             ml_emit_condition(mut ml, mut m, guard, body, next)
         }
         if ml.terminated == 0 {
-            // Transfer ownership of escaping payload bindings from movable droppable enums
-            // into arm-scoped drop slots (zeroing the source field/slot to prevent double-free).
-            if scr_movable && pat >= 0 && g_n_kind[pat] == NK_PAT_VARIANT && ast_clen(pat) > 0 {
-                let vsym: i64 = g_n_sym0[pat]
-                let en_sym = if g_ml_var_tag.contains(ml_pack2(scr_en, vsym)) { scr_en } else { ml_resolve_variant_en_sym(mut ml, vsym, g_n_sym1[pat]) }
-                if en_sym > 0 {
-                    let niche = g_ml_enum_niche.get_or(en_sym, 0)
-                    let off = if niche == 2 { -1 } else if niche == 1 { 0 } else { 8 }
-                    var pi: i64 = 0
-                    let pn = ast_clen(pat)
-                    while pi < pn {
-                        let psub = ast_child(pat, pi)
-                        if g_n_kind[psub] == NK_PAT_IDENT {
-                            let bsym = g_n_sym0[psub]
-                            let bli = if bsym > 0 && bsym != SYM_UNDERSCORE { ml_loc_find_sym(mut ml, bsym) } else { -1 }
-                            if bli >= mark {
-                                let blk = ml.loc_kind[bli]
-                                let bst = ml.loc_stype[bli]
-                                let b_sdrop = if bst > 0 { ml_struct_drop_sym_id(mut ml, bst) } else { 0 }
-                                let b_edrop = if bst < 0 { ml_enum_drop_sym_id(0 - bst) } else { 0 }
-                                let b_bdrop = if b_sdrop == 0 && b_edrop == 0 && blk != LK_OWNED_STR { ml_drop_sym_id(blk) } else { 0 }
-                                if (b_sdrop > 0 || b_edrop > 0 || b_bdrop > 0) && ml_expr_escapes_sym(ml, arm_body, bsym, match_res_owned) {
-                                    if off < 0 {
-                                        if scr_tmp_slot >= 0 {
-                                            ml_store_slot(mut ml, mut m, scr_tmp_slot, MT_I64, 0, ml_const_i64(mut ml, mut m, 0))
-                                        } else if scr >= 0 && g_n_kind[scr] == NK_PATH {
-                                            ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[scr])
-                                        }
-                                    } else {
-                                        ml_emit_field_store(mut ml, mut m, v, off + pi * 8, FT_I64, ml_const_i64(mut ml, mut m, 0))
-                                    }
-                                    if b_sdrop > 0 {
-                                        ml_drop_push_ex(mut ml, bsym, LK_STRUCT_DROP, ml.loc_slot[bli], b_sdrop, -1, 1)
-                                    } else if b_edrop > 0 {
-                                        ml_drop_push_ex(mut ml, bsym, LK_ENUM_DROP, ml.loc_slot[bli], b_edrop, -1, 1)
-                                    } else {
-                                        ml_drop_push_ex(mut ml, bsym, blk, ml.loc_slot[bli], 0, -1, 1)
-                                    }
-                                }
-                            }
-                        }
-                        pi += 1
-                    }
-                }
-            }
-            let value = ml_emit_expr(mut ml, mut m, arm_body)
+            if scr_movable { ml_take_payloads(mut ml, mut m, pat, v, scr, scr_en, scr_tmp_slot, mark, arm_body, match_res_owned || moved) }
+            let value = if moved { ml_emit_moved(mut ml, mut m, arm_body) } else { ml_emit_expr(mut ml, mut m, arm_body) }
             if ml.terminated == 0 {
-                let arm_skip = if match_res_owned { ml_tail_path_sym(arm_body) } else { 0 }
+                let arm_skip = if match_res_owned || moved { ml_tail_path_sym(arm_body) } else { 0 }
                 if ml.drop_kind.len() > dm_base {
                     ml_emit_drops_from_sym(mut ml, mut m, dm_base, arm_skip)
                 }
@@ -15821,6 +15983,7 @@ fn ml_emit_match(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
 }
 
 fn ml_emit_catch(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
+    let moved = ml_take_mv(mut ml, e)
     let handler_bb = mir_add_bb(mut m, ml.fid)
     let err = ml_alloc_typed_slot(mut ml, mut m, MT_I64)
     ml.catch_bb.push(handler_bb)
@@ -15860,7 +16023,7 @@ fn ml_emit_catch(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         let st = ml_resolve_type_tag_in(mut ml, err_type, mid)
         ml_loc_push_sym(mut ml, nsym, err, kind, st)
     }
-    let fallback = ml_emit_expr(mut ml, mut m, g_n_i1[e])
+    let fallback = if moved { ml_emit_moved(mut ml, mut m, g_n_i1[e]) } else { ml_emit_expr(mut ml, mut m, g_n_i1[e]) }
     ml_loc_truncate(mut ml, mark)
     if !success { return fallback }
     ml_store_slot(mut ml, mut m, slot, mt, sub, fallback)
@@ -15980,7 +16143,7 @@ fn ml_emit_pattern_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     ml_load_slot(mut ml, mut m, slot, MT_BOOL, 0)
 }
 
-fn ml_emit_coalesce_opt(mut ml: MlCtx, mut m: MirMod, l_en: i64, opt_v: i64, rhs: i64) -> i64 {
+fn ml_emit_coalesce_opt(mut ml: MlCtx, mut m: MirMod, l_en: i64, opt_v: i64, rhs: i64, moved: bool, named: bool) -> i64 {
     let ed = g_ml_enum_decl.get_or(l_en, -1)
     let v1 = ast_child(ed, 1)
     let fty: i64 = g_n_i0[ast_child(v1, 0)]
@@ -16007,15 +16170,19 @@ fn ml_emit_coalesce_opt(mut ml: MlCtx, mut m: MirMod, l_en: i64, opt_v: i64, rhs
         val = ml_ensure_ty(mut ml, mut m, opt_v, mt)
     } else if niche == 1 {
         val = ml_emit_field_load(mut ml, mut m, opt_v, 0, p_ft, p_lk)
-        let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_FREE, MT_VOID, ml_ensure_ty(mut ml, mut m, opt_v, MT_PTR))
     } else {
         val = ml_emit_field_load(mut ml, mut m, opt_v, 8, p_ft, p_lk)
-        let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_FREE, MT_VOID, ml_ensure_ty(mut ml, mut m, opt_v, MT_PTR))
+    }
+    if niche != 2 {
+        if !named { let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_FREE, MT_VOID, ml_ensure_ty(mut ml, mut m, opt_v, MT_PTR)) }
+        else if moved && ml_payload_owns(mut ml, ed, 1, 0) {
+            ml_emit_field_store(mut ml, mut m, opt_v, if niche == 1 { 0 } else { 8 }, FT_I64, ml_const_i64(mut ml, mut m, 0))
+        }
     }
     ml_store_slot(mut ml, mut m, slot, mt, 0, ml_ensure_ty(mut ml, mut m, val, mt))
     ml_emit_jmp(mut ml, mut m, end_bb)
     ml_switch_bb(mut ml, none_bb)
-    let rv = ml_emit_expr(mut ml, mut m, rhs)
+    let rv = if moved { ml_emit_moved(mut ml, mut m, rhs) } else { ml_emit_expr(mut ml, mut m, rhs) }
     if ml.terminated == 0 {
         ml_store_slot(mut ml, mut m, slot, mt, 0, ml_ensure_ty(mut ml, mut m, rv, mt))
         ml_emit_jmp(mut ml, mut m, end_bb)
@@ -16665,6 +16832,7 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         if a == BOP_AND { return ml_emit_pattern_expr(mut ml, mut m, e) }
         let right = g_n_i2[e]
         if a == BOP_COALESCE {
+            let moved = ml_take_mv(mut ml, e)
             // 1. `Option[T] ?? default`: unwrap `.Some(v)`, lazily evaluate `default` on `.None`
             let l_en = ml_infer_expr_enum(mut ml, b)
             if l_en > 0 {
@@ -16673,9 +16841,12 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
                     let v0 = ast_child(ed, 0)
                     let v1 = ast_child(ed, 1)
                     if g_n_kind[v0] == NK_VARIANT && g_n_i0[v0] == 0 && g_n_kind[v1] == NK_VARIANT && g_n_i0[v1] == 1 && ast_clen(v1) >= 1 {
-                        let opt_v = ml_emit_expr(mut ml, mut m, b)
+                        let niche = g_ml_enum_niche.get_or(l_en, 0)
+                        let opt_v = if moved && niche == 2 { ml_emit_moved(mut ml, mut m, b) } else { ml_emit_expr(mut ml, mut m, b) }
                         if ml.terminated != 0 { return -1 }
-                        return ml_emit_coalesce_opt(mut ml, mut m, l_en, opt_v, right)
+                        // A named option keeps its box; only a fresh one is opened and thrown away
+                        let named = ml_is_pure_place_root(b) > 0 || (b >= 0 && g_n_kind[b] == NK_INDEX)
+                        return ml_emit_coalesce_opt(mut ml, mut m, l_en, opt_v, right, moved, named)
                     }
                 }
             }
@@ -16794,13 +16965,7 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     if k == NK_WHILE || k == NK_FOR || k == NK_LOOP { return ml_emit_loop(mut ml, mut m, e) }
     if k == NK_UNARY {
         if a == UOP_TAKE {
-            if b >= 0 && g_n_kind[b] == NK_FIELD_ACCESS {
-                return ml_emit_take_field(mut ml, mut m, b)
-            }
-            let v = ml_emit_expr(mut ml, mut m, b)
-            if ml.terminated != 0 { return -1 }
-            if b >= 0 && g_n_kind[b] == NK_PATH { ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[b]) }
-            return v
+            return ml_emit_moved(mut ml, mut m, b)
         }
         let v = ml_emit_expr(mut ml, mut m, b)
         if ml.terminated != 0 { return -1 }

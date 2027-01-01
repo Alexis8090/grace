@@ -1715,13 +1715,24 @@ fn parse_stmt(mut p: ParseCtx) -> i64 {
         p.pos += 1
         var cond: i64 = -1
         var msg: i64 = -1
+        let open = p.pos
+        var whole = true
         if p_eat(mut p, TK_LPAREN) {
             cond = parse_expr(mut p)
             if p_eat(mut p, TK_COMMA) {
                 if !p_at(p, TK_RPAREN) { msg = parse_expr(mut p) }
+                p_expect(mut p, TK_RPAREN, "`)`")
+                whole = false
+            } else {
+                p_expect(mut p, TK_RPAREN, "`)`")
+                // `assert (a ?? 0) == 5`: the parentheses were only the start of the condition
+                let nk: i64 = p.lx.tok_kind[p.pos]
+                whole = nk == TK_AMPAMP || nk == TK_PIPEPIPE ||
+                    (p.lx.tok_nl[p.pos] == 0 && nk != TK_SEMI && nk != TK_RBRACE && nk != TK_EOF)
+                if whole { p.pos = open }
             }
-            p_expect(mut p, TK_RPAREN, "`)`")
-        } else {
+        }
+        if whole {
             cond = parse_expr(mut p)
             if p_eat(mut p, TK_COMMA) { msg = parse_expr(mut p) }
         }

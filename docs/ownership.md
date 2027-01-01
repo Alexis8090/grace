@@ -97,6 +97,43 @@ fn main() -> i64 {
 }
 ```
 
+### Who Owns a Value After It Is Stored
+
+A value that owns memory (a `Vec`, `Bytes`, a map, anything with `__drop`, and any struct or enum containing one) has one owner. What happens to a name after you hand its value on depends on where it goes:
+
+| Code | `v` afterwards |
+|---|---|
+| `f(take v)`, `o.push(take v)`, `take v` | Moved. Any use is `error[use_after_move]`. |
+| `B.Full(v)`, `Option.Some(v)` | Moved, with or without `take`: an enum frees its payload. |
+| `W { v: v }`, `(v, 1)`, `[v]`, `o.push(v)`, `w.v = v` | Still readable, but the new holder owns the value: moving `v` is `error[cannot_move_borrowed]` until you assign it a new value. |
+| `let w = v` | Still readable, and `w` is the owner. Moving `w` ends both names. |
+
+The same holds for a struct field (`B.Full(w.v)`), for a value picked by `if`, `match`, a block, `catch` or `??` (the branch that runs gives its value away, so none of the names may be used afterwards), and for what a pattern binds (`if o is .Full(x) { eat(take x) }` takes the value out of `o`).
+
+```grace
+enum Body { Empty, Full(Vec[i64]) }
+
+fn wrap(take v: Vec[i64]) -> Body { Body.Full(v) }
+
+fn main() -> i64 {
+    var v: Vec[i64] = Vec.new()
+    v.push(1)
+    let a = wrap(take v)
+    v = Vec.new()         // `v` may be used again once it has a new value
+    v.push(2)
+    let b = Body.Full(v)
+    if a is .Full(x) { assert x[0] == 1 }
+    if b is .Full(x) { assert x[0] == 2 }
+    0
+}
+```
+
+Some values cannot be moved because somebody else owns them (`error[cannot_move_borrowed]`): a parameter without `take`, an element reached by index (`vv[0]`; use `.pop()` or `.remove(i)`), a `static`, the item of a `for` loop over a container, and a value inside a `Map` or `IndexMap` (use `.with_get(key, |v| ...)` or `.remove(key)`). A move inside a loop needs a `break` after it or a new value before the next round.
+
+A closure can give away what it captured only if it is a `move` closure, and it can then be called once: calling it twice is `error[use_after_move]`, and passing it where it might be called more than once is `error[once_fn_expected]`.
+
+`str` is exempt from these rules when stored or wrapped in an enum, because text is shared rather than freed with its holder.
+
 ## 4. Lifetime-Free Modular Provenance (`ref T of(...)`)
 
 Instead of `'a` lifetime parameters, functions returning a reference declare the exact set of input parameters the reference may borrow from via `of(...)`:

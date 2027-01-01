@@ -55,7 +55,6 @@ fn touch(mut v: Vec[i64]) -> ref Vec[i64] { v.clear(); v }
 local ## let ## var w = v ## w.clear()
 local ## assign ## var w: Vec[i64] = Vec.new(); w = v ## w.clear()
 local ## ifx ## var w = if yes() { v } else { Vec.new() } ## w.clear()
-local ## matchx ## var w = match i { 0 => Vec.new(), _ => v } ## w.clear()
 local ## block ## var w = { let q: i64 = 1; v } ## w.clear()
 local ## lit ## var b = Bag { items: v } ## b.items.clear()
 local ## lit_m ## var b = Bag { items: v } ## b.wipe()
@@ -72,7 +71,6 @@ local ## nest_set ## var o: Vec[Vec[i64]] = Vec.new(); o.push(Vec.new()); o[0] =
 local ## arr ## var o = [v] ## var w: Vec[i64] = o[0]; w.clear()
 local ## tuple ## var t = (v, 1) ## t.0.clear()
 local ## tuple_d ## let (a, _) = (v, 1); var w = a ## w.clear()
-local ## opt ## let o = Option[Vec[i64]].Some(v) ## match o { .Some(w) => { var x = w; x.clear() }, .None => {} }
 local ## coal ## let o: Option[Vec[i64]] = .None; var w = o ?? v ## w.clear()
 local ## cl ## let g = || { v.clear() } ## g()
 local ## cl_f ## let g = || { wipe(mut v) } ## g()
@@ -130,8 +128,6 @@ field ## matchb ## let w = match i { 0 => Vec.new(), _ => { let q: i64 = 1; b.FI
 field ## coal ## let o: Option[Vec[i64]] = .None; let w = o ?? b.FIELD
 field ## tuple ## let t = (b.FIELD, 1); let w = t.0
 field ## tupled ## let (w, _) = (b.FIELD, 1)
-field ## opt ## let o = Option[Vec[i64]].Some(b.FIELD); let w = o ?? Vec.new()
-field ## optm ## let o = Option[Vec[i64]].Some(b.FIELD); let w = match o { .Some(x) => x, .None => Vec.new() }
 field ## arr ## let o = [b.FIELD]; let w: Vec[i64] = o[0]
 field ## push ## var o: Vec[Vec[i64]] = Vec.new(); o.push(b.FIELD); let w: Vec[i64] = o[0]
 field ## idx ## var o: Vec[Vec[i64]] = Vec.new(); o.push(Vec.new()); o[0] = b.FIELD; let w: Vec[i64] = o[0]

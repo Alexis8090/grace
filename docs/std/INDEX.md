@@ -7,7 +7,7 @@
 | [`std.bits`](bits.md) | 43 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
 | [`std.bytes`](bytes.md) | 4 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
 | [`std.cli`](cli.md) | 31 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
-| [`std.collections`](collections.md) | 128 | Grace High-Performance Zero-RC Collections (`std.collections`). |
+| [`std.collections`](collections.md) | 130 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
 | [`std.compress`](compress.md) | 29 | Grace Pure-Grace Compression & Checksum Suite (`std.compress`). |
 | [`std.crypto`](crypto.md) | 47 | Grace Zero-Dependency Cryptographic Suite (`std.crypto`). |

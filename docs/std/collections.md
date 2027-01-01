@@ -98,7 +98,7 @@ Works with scalar keys (`i64`, `u64`, `i32`, `bool`), `str` keys (heap-duplicate
 on insert and freed on remove/`__drop`), and user structs implementing `hash_u64(self) -> u64`
 and `eq(self, other: Self) -> bool`.
 
-### `Set` · [L539](https://github.com/egoist/grace/blob/master/std/collections.grace#L539)
+### `Set` · [L541](https://github.com/egoist/grace/blob/master/std/collections.grace#L541)
 
 ```grace
 pub struct Set[T] {
@@ -112,7 +112,7 @@ pub struct Set[T] {
 
 Generic open-addressed hash set `Set[T]` with 1-byte hash-tag filtering and RAII `__drop`.
 
-### `IndexMap` · [L754](https://github.com/egoist/grace/blob/master/std/collections.grace#L754)
+### `IndexMap` · [L756](https://github.com/egoist/grace/blob/master/std/collections.grace#L756)
 
 ```grace
 pub struct IndexMap[K, V] {
@@ -129,7 +129,7 @@ pub struct IndexMap[K, V] {
 Generic insertion-order-preserving hash map `IndexMap[K, V]` with O(1) lookup,
 O(1) index access (`key_at` / `val_at`), deterministic iteration order, and RAII `__drop`.
 
-### `IndexSet` · [L1025](https://github.com/egoist/grace/blob/master/std/collections.grace#L1025)
+### `IndexSet` · [L1049](https://github.com/egoist/grace/blob/master/std/collections.grace#L1049)
 
 ```grace
 pub struct IndexSet[T] {
@@ -727,25 +727,27 @@ pub fn contains(self, key: K) -> bool
 
 Returns `true` if `key` is present in the map.
 
-### `Map.get` · [L414](https://github.com/egoist/grace/blob/master/std/collections.grace#L414)
+### `Map.get` · [L415](https://github.com/egoist/grace/blob/master/std/collections.grace#L415)
 
 ```grace
 pub fn get(self, key: K) -> Option[V]
 ```
 
 Returns `Option.Some(val)` for `key`, or `Option.None` if absent.
-Duplicates owned `str` values automatically; for other droppable value types
-(`Vec`, structs with `__drop`), prefer `with_get`, `with_get_mut`, or `remove`.
+Duplicates owned `str` values automatically. Values that own memory (`Vec`, structs with
+`__drop`) cannot be copied out (`error[cannot_move_borrowed]`): use `with_get`,
+`with_get_mut`, or `remove`.
 
-### `Map.get_or` · [L423](https://github.com/egoist/grace/blob/master/std/collections.grace#L423)
+### `Map.get_or` · [L425](https://github.com/egoist/grace/blob/master/std/collections.grace#L425)
 
 ```grace
 pub fn get_or(self, key: K, take default_val: V) -> V
 ```
 
-Returns the stored value for `key`, or `default_val` if absent.
+Returns the stored value for `key`, or `default_val` if absent. Like `get`, not for values
+that own memory.
 
-### `Map.with_get` · [L433](https://github.com/egoist/grace/blob/master/std/collections.grace#L433)
+### `Map.with_get` · [L435](https://github.com/egoist/grace/blob/master/std/collections.grace#L435)
 
 ```grace
 pub fn with_get[R](self, key: K, f: fn(V) -> R) -> Option[R]
@@ -754,7 +756,7 @@ pub fn with_get[R](self, key: K, f: fn(V) -> R) -> Option[R]
 Borrows the value for `key` (read-only) and returns `Option.Some(f(val))`,
 or `Option.None` if absent. Safe for droppable values (`Vec`, `Counter`, etc.).
 
-### `Map.with_get_mut` · [L442](https://github.com/egoist/grace/blob/master/std/collections.grace#L442)
+### `Map.with_get_mut` · [L444](https://github.com/egoist/grace/blob/master/std/collections.grace#L444)
 
 ```grace
 pub fn with_get_mut(mut self, key: K, f: fn(mut V)) -> bool
@@ -762,7 +764,7 @@ pub fn with_get_mut(mut self, key: K, f: fn(mut V)) -> bool
 
 Borrows the value for `key` mutably and runs `f(mut val)`. Returns `true` if found.
 
-### `Map.remove` · [L452](https://github.com/egoist/grace/blob/master/std/collections.grace#L452)
+### `Map.remove` · [L454](https://github.com/egoist/grace/blob/master/std/collections.grace#L454)
 
 ```grace
 pub fn remove(mut self, key: K) -> Option[V]
@@ -770,7 +772,7 @@ pub fn remove(mut self, key: K) -> Option[V]
 
 Removes `key` and returns its owned value as `Option[V]` (or `Option.None`).
 
-### `Map.for_each` · [L470](https://github.com/egoist/grace/blob/master/std/collections.grace#L470)
+### `Map.for_each` · [L472](https://github.com/egoist/grace/blob/master/std/collections.grace#L472)
 
 ```grace
 pub fn for_each(self, f: fn(K, V))
@@ -778,7 +780,7 @@ pub fn for_each(self, f: fn(K, V))
 
 Invokes `f(key, val)` for every live entry in the map.
 
-### `Map.fold` · [L486](https://github.com/egoist/grace/blob/master/std/collections.grace#L486)
+### `Map.fold` · [L488](https://github.com/egoist/grace/blob/master/std/collections.grace#L488)
 
 ```grace
 pub fn fold[A](self, take init: A, f: fn(A, K, V) -> A) -> A
@@ -786,7 +788,7 @@ pub fn fold[A](self, take init: A, f: fn(A, K, V) -> A) -> A
 
 Folds all live `(key, val)` entries into an accumulator starting from `init`.
 
-### `Map.clear` · [L504](https://github.com/egoist/grace/blob/master/std/collections.grace#L504)
+### `Map.clear` · [L506](https://github.com/egoist/grace/blob/master/std/collections.grace#L506)
 
 ```grace
 pub fn clear(mut self)
@@ -794,7 +796,7 @@ pub fn clear(mut self)
 
 Drops and removes all entries while keeping allocated table capacity.
 
-### `Set.new` · [L549](https://github.com/egoist/grace/blob/master/std/collections.grace#L549)
+### `Set.new` · [L551](https://github.com/egoist/grace/blob/master/std/collections.grace#L551)
 
 ```grace
 pub fn new() -> Set[T]
@@ -802,7 +804,7 @@ pub fn new() -> Set[T]
 
 Creates an empty `Set[T]`.
 
-### `Set.with_capacity` · [L554](https://github.com/egoist/grace/blob/master/std/collections.grace#L554)
+### `Set.with_capacity` · [L556](https://github.com/egoist/grace/blob/master/std/collections.grace#L556)
 
 ```grace
 pub fn with_capacity(min_cap: i64) -> Set[T]
@@ -810,7 +812,7 @@ pub fn with_capacity(min_cap: i64) -> Set[T]
 
 Creates an empty `Set[T]` pre-sized for at least `min_cap` elements.
 
-### `Set.len` · [L568](https://github.com/egoist/grace/blob/master/std/collections.grace#L568)
+### `Set.len` · [L570](https://github.com/egoist/grace/blob/master/std/collections.grace#L570)
 
 ```grace
 pub fn len(self) -> i64
@@ -818,7 +820,7 @@ pub fn len(self) -> i64
 
 Returns the number of elements in the set.
 
-### `Set.is_empty` · [L573](https://github.com/egoist/grace/blob/master/std/collections.grace#L573)
+### `Set.is_empty` · [L575](https://github.com/egoist/grace/blob/master/std/collections.grace#L575)
 
 ```grace
 pub fn is_empty(self) -> bool
@@ -826,7 +828,7 @@ pub fn is_empty(self) -> bool
 
 Returns `true` if the set has zero elements.
 
-### `Set.insert` · [L636](https://github.com/egoist/grace/blob/master/std/collections.grace#L636)
+### `Set.insert` · [L638](https://github.com/egoist/grace/blob/master/std/collections.grace#L638)
 
 ```grace
 pub fn insert(mut self, elem: T) -> bool
@@ -834,7 +836,7 @@ pub fn insert(mut self, elem: T) -> bool
 
 Inserts `elem`. Returns `true` if newly inserted, `false` if already present.
 
-### `Set.contains` · [L674](https://github.com/egoist/grace/blob/master/std/collections.grace#L674)
+### `Set.contains` · [L676](https://github.com/egoist/grace/blob/master/std/collections.grace#L676)
 
 ```grace
 pub fn contains(self, elem: T) -> bool
@@ -842,7 +844,7 @@ pub fn contains(self, elem: T) -> bool
 
 Returns `true` if `elem` is in the set.
 
-### `Set.remove` · [L679](https://github.com/egoist/grace/blob/master/std/collections.grace#L679)
+### `Set.remove` · [L681](https://github.com/egoist/grace/blob/master/std/collections.grace#L681)
 
 ```grace
 pub fn remove(mut self, elem: T) -> bool
@@ -850,7 +852,7 @@ pub fn remove(mut self, elem: T) -> bool
 
 Removes `elem`; returns `true` if it was present.
 
-### `Set.for_each` · [L693](https://github.com/egoist/grace/blob/master/std/collections.grace#L693)
+### `Set.for_each` · [L695](https://github.com/egoist/grace/blob/master/std/collections.grace#L695)
 
 ```grace
 pub fn for_each(self, f: fn(T))
@@ -858,7 +860,7 @@ pub fn for_each(self, f: fn(T))
 
 Invokes `f(elem)` for every live element in the set.
 
-### `Set.fold` · [L707](https://github.com/egoist/grace/blob/master/std/collections.grace#L707)
+### `Set.fold` · [L709](https://github.com/egoist/grace/blob/master/std/collections.grace#L709)
 
 ```grace
 pub fn fold[A](self, take init: A, f: fn(A, T) -> A) -> A
@@ -866,7 +868,7 @@ pub fn fold[A](self, take init: A, f: fn(A, T) -> A) -> A
 
 Folds all live elements into an accumulator starting from `init`.
 
-### `Set.clear` · [L723](https://github.com/egoist/grace/blob/master/std/collections.grace#L723)
+### `Set.clear` · [L725](https://github.com/egoist/grace/blob/master/std/collections.grace#L725)
 
 ```grace
 pub fn clear(mut self)
@@ -874,7 +876,7 @@ pub fn clear(mut self)
 
 Drops and removes all elements while keeping allocated capacity.
 
-### `IndexMap.new` · [L766](https://github.com/egoist/grace/blob/master/std/collections.grace#L766)
+### `IndexMap.new` · [L768](https://github.com/egoist/grace/blob/master/std/collections.grace#L768)
 
 ```grace
 pub fn new() -> IndexMap[K, V]
@@ -882,7 +884,7 @@ pub fn new() -> IndexMap[K, V]
 
 Creates an empty `IndexMap[K, V]`.
 
-### `IndexMap.with_capacity` · [L771](https://github.com/egoist/grace/blob/master/std/collections.grace#L771)
+### `IndexMap.with_capacity` · [L773](https://github.com/egoist/grace/blob/master/std/collections.grace#L773)
 
 ```grace
 pub fn with_capacity(min_cap: i64) -> IndexMap[K, V]
@@ -890,19 +892,19 @@ pub fn with_capacity(min_cap: i64) -> IndexMap[K, V]
 
 Creates an empty `IndexMap[K, V]` pre-sized for `min_cap` entries.
 
-### `IndexMap.len` · [L786](https://github.com/egoist/grace/blob/master/std/collections.grace#L786)
+### `IndexMap.len` · [L788](https://github.com/egoist/grace/blob/master/std/collections.grace#L788)
 
 ```grace
 pub fn len(self) -> i64
 ```
 
-### `IndexMap.is_empty` · [L787](https://github.com/egoist/grace/blob/master/std/collections.grace#L787)
+### `IndexMap.is_empty` · [L789](https://github.com/egoist/grace/blob/master/std/collections.grace#L789)
 
 ```grace
 pub fn is_empty(self) -> bool
 ```
 
-### `IndexMap.insert` · [L843](https://github.com/egoist/grace/blob/master/std/collections.grace#L843)
+### `IndexMap.insert` · [L845](https://github.com/egoist/grace/blob/master/std/collections.grace#L845)
 
 ```grace
 pub fn insert(mut self, key: K, take val: V)
@@ -910,7 +912,7 @@ pub fn insert(mut self, key: K, take val: V)
 
 Inserts or updates `key -> val`, preserving insertion order of existing keys.
 
-### `IndexMap.contains` · [L896](https://github.com/egoist/grace/blob/master/std/collections.grace#L896)
+### `IndexMap.contains` · [L898](https://github.com/egoist/grace/blob/master/std/collections.grace#L898)
 
 ```grace
 pub fn contains(self, key: K) -> bool
@@ -918,7 +920,7 @@ pub fn contains(self, key: K) -> bool
 
 Returns `true` if `key` is present.
 
-### `IndexMap.get_index` · [L901](https://github.com/egoist/grace/blob/master/std/collections.grace#L901)
+### `IndexMap.get_index` · [L903](https://github.com/egoist/grace/blob/master/std/collections.grace#L903)
 
 ```grace
 pub fn get_index(self, key: K) -> i64
@@ -926,31 +928,50 @@ pub fn get_index(self, key: K) -> i64
 
 Returns the 0-based insertion index of `key`, or `-1` if absent.
 
-### `IndexMap.get` · [L909](https://github.com/egoist/grace/blob/master/std/collections.grace#L909)
+### `IndexMap.get` · [L913](https://github.com/egoist/grace/blob/master/std/collections.grace#L913)
 
 ```grace
 pub fn get(self, key: K) -> Option[V]
 ```
 
-Returns `Option.Some(val)` if present, else `Option.None`.
+Returns `Option.Some(val)` if present, else `Option.None`. Values that own memory (`Vec`,
+structs with `__drop`) cannot be copied out (`error[cannot_move_borrowed]`): use `with_get`,
+`with_get_mut`, or `remove`.
 
-### `IndexMap.key_at` · [L918](https://github.com/egoist/grace/blob/master/std/collections.grace#L918)
+### `IndexMap.with_get` · [L923](https://github.com/egoist/grace/blob/master/std/collections.grace#L923)
+
+```grace
+pub fn with_get[R](self, key: K, f: fn(V) -> R) -> Option[R]
+```
+
+Borrows the value for `key` (read-only) and returns `Option.Some(f(val))`,
+or `Option.None` if absent.
+
+### `IndexMap.with_get_mut` · [L932](https://github.com/egoist/grace/blob/master/std/collections.grace#L932)
+
+```grace
+pub fn with_get_mut(mut self, key: K, f: fn(mut V)) -> bool
+```
+
+Borrows the value for `key` mutably and runs `f(mut val)`. Returns `true` if found.
+
+### `IndexMap.key_at` · [L942](https://github.com/egoist/grace/blob/master/std/collections.grace#L942)
 
 ```grace
 pub fn key_at(self, idx: i64) -> K
 ```
 
-Returns the key at insertion index `idx`.
+Returns the key at insertion index `idx`. For keys that own memory, use `for_each`.
 
-### `IndexMap.val_at` · [L926](https://github.com/egoist/grace/blob/master/std/collections.grace#L926)
+### `IndexMap.val_at` · [L950](https://github.com/egoist/grace/blob/master/std/collections.grace#L950)
 
 ```grace
 pub fn val_at(self, idx: i64) -> V
 ```
 
-Returns the value at insertion index `idx`.
+Returns the value at insertion index `idx`. For values that own memory, use `for_each`.
 
-### `IndexMap.shift_remove` · [L934](https://github.com/egoist/grace/blob/master/std/collections.grace#L934)
+### `IndexMap.shift_remove` · [L958](https://github.com/egoist/grace/blob/master/std/collections.grace#L958)
 
 ```grace
 pub fn shift_remove(mut self, key: K) -> Option[V]
@@ -958,7 +979,7 @@ pub fn shift_remove(mut self, key: K) -> Option[V]
 
 Removes `key` while preserving the relative order of all remaining entries.
 
-### `IndexMap.remove` · [L959](https://github.com/egoist/grace/blob/master/std/collections.grace#L959)
+### `IndexMap.remove` · [L983](https://github.com/egoist/grace/blob/master/std/collections.grace#L983)
 
 ```grace
 pub fn remove(mut self, key: K) -> Option[V]
@@ -966,7 +987,7 @@ pub fn remove(mut self, key: K) -> Option[V]
 
 Alias for `shift_remove(key)` (preserves insertion order).
 
-### `IndexMap.for_each` · [L964](https://github.com/egoist/grace/blob/master/std/collections.grace#L964)
+### `IndexMap.for_each` · [L988](https://github.com/egoist/grace/blob/master/std/collections.grace#L988)
 
 ```grace
 pub fn for_each(self, f: fn(K, V))
@@ -974,7 +995,7 @@ pub fn for_each(self, f: fn(K, V))
 
 Invokes `f(key, val)` in deterministic insertion order.
 
-### `IndexMap.fold` · [L977](https://github.com/egoist/grace/blob/master/std/collections.grace#L977)
+### `IndexMap.fold` · [L1001](https://github.com/egoist/grace/blob/master/std/collections.grace#L1001)
 
 ```grace
 pub fn fold[A](self, take init: A, f: fn(A, K, V) -> A) -> A
@@ -982,7 +1003,7 @@ pub fn fold[A](self, take init: A, f: fn(A, K, V) -> A) -> A
 
 Folds entries in deterministic insertion order.
 
-### `IndexMap.clear` · [L992](https://github.com/egoist/grace/blob/master/std/collections.grace#L992)
+### `IndexMap.clear` · [L1016](https://github.com/egoist/grace/blob/master/std/collections.grace#L1016)
 
 ```grace
 pub fn clear(mut self)
@@ -990,67 +1011,67 @@ pub fn clear(mut self)
 
 Drops all entries while keeping table capacity.
 
-### `IndexSet.new` · [L1030](https://github.com/egoist/grace/blob/master/std/collections.grace#L1030)
+### `IndexSet.new` · [L1054](https://github.com/egoist/grace/blob/master/std/collections.grace#L1054)
 
 ```grace
 pub fn new() -> IndexSet[T]
 ```
 
-### `IndexSet.with_capacity` · [L1034](https://github.com/egoist/grace/blob/master/std/collections.grace#L1034)
+### `IndexSet.with_capacity` · [L1058](https://github.com/egoist/grace/blob/master/std/collections.grace#L1058)
 
 ```grace
 pub fn with_capacity(min_cap: i64) -> IndexSet[T]
 ```
 
-### `IndexSet.len` · [L1038](https://github.com/egoist/grace/blob/master/std/collections.grace#L1038)
+### `IndexSet.len` · [L1062](https://github.com/egoist/grace/blob/master/std/collections.grace#L1062)
 
 ```grace
 pub fn len(self) -> i64
 ```
 
-### `IndexSet.is_empty` · [L1039](https://github.com/egoist/grace/blob/master/std/collections.grace#L1039)
+### `IndexSet.is_empty` · [L1063](https://github.com/egoist/grace/blob/master/std/collections.grace#L1063)
 
 ```grace
 pub fn is_empty(self) -> bool
 ```
 
-### `IndexSet.insert` · [L1041](https://github.com/egoist/grace/blob/master/std/collections.grace#L1041)
+### `IndexSet.insert` · [L1065](https://github.com/egoist/grace/blob/master/std/collections.grace#L1065)
 
 ```grace
 pub fn insert(mut self, elem: T) -> bool
 ```
 
-### `IndexSet.contains` · [L1047](https://github.com/egoist/grace/blob/master/std/collections.grace#L1047)
+### `IndexSet.contains` · [L1071](https://github.com/egoist/grace/blob/master/std/collections.grace#L1071)
 
 ```grace
 pub fn contains(self, elem: T) -> bool
 ```
 
-### `IndexSet.get_index` · [L1048](https://github.com/egoist/grace/blob/master/std/collections.grace#L1048)
+### `IndexSet.get_index` · [L1072](https://github.com/egoist/grace/blob/master/std/collections.grace#L1072)
 
 ```grace
 pub fn get_index(self, elem: T) -> i64
 ```
 
-### `IndexSet.at` · [L1049](https://github.com/egoist/grace/blob/master/std/collections.grace#L1049)
+### `IndexSet.at` · [L1073](https://github.com/egoist/grace/blob/master/std/collections.grace#L1073)
 
 ```grace
 pub fn at(self, idx: i64) -> T
 ```
 
-### `IndexSet.remove` · [L1051](https://github.com/egoist/grace/blob/master/std/collections.grace#L1051)
+### `IndexSet.remove` · [L1075](https://github.com/egoist/grace/blob/master/std/collections.grace#L1075)
 
 ```grace
 pub fn remove(mut self, elem: T) -> bool
 ```
 
-### `IndexSet.for_each` · [L1055](https://github.com/egoist/grace/blob/master/std/collections.grace#L1055)
+### `IndexSet.for_each` · [L1079](https://github.com/egoist/grace/blob/master/std/collections.grace#L1079)
 
 ```grace
 pub fn for_each(self, f: fn(T))
 ```
 
-### `IndexSet.clear` · [L1064](https://github.com/egoist/grace/blob/master/std/collections.grace#L1064)
+### `IndexSet.clear` · [L1088](https://github.com/egoist/grace/blob/master/std/collections.grace#L1088)
 
 ```grace
 pub fn clear(mut self)
