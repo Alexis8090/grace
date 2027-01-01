@@ -2394,8 +2394,6 @@ impl IvfPqIndex {
         }
         self.csr_codes = take c_codes
         self.csr_ids = take c_ids
-        __rt.bytes_free(old_codes)
-        __rt.bytes_free(old_ids)
         __rt.bytes_drop_buf(self.raw_codes)
         __rt.bytes_drop_buf(self.raw_ids)
         __rt.bytes_drop_buf(self.raw_list)
@@ -2648,13 +2646,11 @@ impl IvfPqIndex {
         __rt.bytes_drop_buf(idx.raw_codes)
         __rt.bytes_drop_buf(idx.raw_ids)
         __rt.bytes_drop_buf(idx.raw_list)
-        let old_csr = idx.csr_codes
         idx.count = count
         idx.trained = trained
         idx.dirty = 0
         idx.csr_ids.resize_zeroed(count)
         idx.csr_codes = Bytes.zeroed(count * pq_m)
-        __rt.bytes_free(old_csr)
         var p: i64 = 40
         var i: i64 = 0
         while i < idx.coarse.len() { idx.coarse[i] = buf.read_f32_le(p); p += 4; i += 1 }

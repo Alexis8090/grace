@@ -1,0 +1,424 @@
+// What a `Vec` holds: elements keep their type through indexing, loops, `pop`, tuples, closures
+// and branches, and an array literal is laid out the way its destination expects.
+// `tests/vec_element_tests.grace` turns every row into a program. Shared helpers come first, then
+// one row per case, columns separated by ` ## `:
+//   want ## name ## statements ## extra declarations (optional)
+// `want` is what the statements print, lines joined by `|`, or `error[code]` when the program must
+// be rejected. `\n` is a line break.
+use std.str
+use std.prelude.{Option, Result}
+use std.collections.{Map, HashMap}
+struct P { name: str, n: i64 }
+struct Q { tags: Vec[str], ps: Vec[P], fs: Vec[f64], vv: Vec[Vec[str]] }
+struct F { f: f64, b: bool, u: u8 }
+enum E { A, B(i64), C(str) }
+impl P { fn hi(self) -> str { "hi " + self.name } }
+fn s(i: i64) -> str { "s" + str.from_i64(i) }
+fn ms() -> Vec[str] { var o: Vec[str] = Vec.new(); o.push(s(1)); o.push(s(2)); o }
+fn mp() -> Vec[P] { var o: Vec[P] = Vec.new(); o.push(P { name: s(1), n: 1 }); o.push(P { name: s(2), n: 2 }); o }
+// ---
+eq ## eq_local ## var q = ms(); println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_local ## var q = ms(); println(q[0])
+<s1> ## ip_local ## var q = ms(); println("<${q[0]}>")
+s1x ## cat_local ## var q = ms(); println(q[0] + "x")
+2 ## len_local ## var q = ms(); println("${q[0].len()}")
+eq ## eq_new ## var q: Vec[str] = Vec.new(); q.push(s(1)); println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_new ## var q: Vec[str] = Vec.new(); q.push(s(1)); println(q[0])
+<s1> ## ip_new ## var q: Vec[str] = Vec.new(); q.push(s(1)); println("<${q[0]}>")
+s1x ## cat_new ## var q: Vec[str] = Vec.new(); q.push(s(1)); println(q[0] + "x")
+2 ## len_new ## var q: Vec[str] = Vec.new(); q.push(s(1)); println("${q[0].len()}")
+eq ## eq_ctor ## var q = Vec[str].new(); q.push(s(1)); println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_ctor ## var q = Vec[str].new(); q.push(s(1)); println(q[0])
+<s1> ## ip_ctor ## var q = Vec[str].new(); q.push(s(1)); println("<${q[0]}>")
+s1x ## cat_ctor ## var q = Vec[str].new(); q.push(s(1)); println(q[0] + "x")
+2 ## len_ctor ## var q = Vec[str].new(); q.push(s(1)); println("${q[0].len()}")
+eq ## eq_infer ## var q = Vec.new(); q.push(s(1)); println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_infer ## var q = Vec.new(); q.push(s(1)); println(q[0])
+<s1> ## ip_infer ## var q = Vec.new(); q.push(s(1)); println("<${q[0]}>")
+s1x ## cat_infer ## var q = Vec.new(); q.push(s(1)); println(q[0] + "x")
+2 ## len_infer ## var q = Vec.new(); q.push(s(1)); println("${q[0].len()}")
+eq ## eq_lit ## let q: Vec[str] = [s(1)]; println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_lit ## let q: Vec[str] = [s(1)]; println(q[0])
+<s1> ## ip_lit ## let q: Vec[str] = [s(1)]; println("<${q[0]}>")
+s1x ## cat_lit ## let q: Vec[str] = [s(1)]; println(q[0] + "x")
+2 ## len_lit ## let q: Vec[str] = [s(1)]; println("${q[0].len()}")
+eq ## eq_litc ## let q: Vec[str] = ["s1"]; println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_litc ## let q: Vec[str] = ["s1"]; println(q[0])
+<s1> ## ip_litc ## let q: Vec[str] = ["s1"]; println("<${q[0]}>")
+s1x ## cat_litc ## let q: Vec[str] = ["s1"]; println(q[0] + "x")
+2 ## len_litc ## let q: Vec[str] = ["s1"]; println("${q[0].len()}")
+eq ## eq_field ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println(if q.tags[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_field ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println(q.tags[0])
+<s1> ## ip_field ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println("<${q.tags[0]}>")
+s1x ## cat_field ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println(q.tags[0] + "x")
+2 ## len_field ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println("${q.tags[0].len()}")
+eq ## eq_call ## ; println(if ms()[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_call ## ; println(ms()[0])
+<s1> ## ip_call ## ; println("<${ms()[0]}>")
+s1x ## cat_call ## ; println(ms()[0] + "x")
+2 ## len_call ## ; println("${ms()[0].len()}")
+eq ## eq_nest ## var v: Vec[Vec[str]] = Vec.new(); v.push(ms()); println(if v[0][0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_nest ## var v: Vec[Vec[str]] = Vec.new(); v.push(ms()); println(v[0][0])
+<s1> ## ip_nest ## var v: Vec[Vec[str]] = Vec.new(); v.push(ms()); println("<${v[0][0]}>")
+s1x ## cat_nest ## var v: Vec[Vec[str]] = Vec.new(); v.push(ms()); println(v[0][0] + "x")
+2 ## len_nest ## var v: Vec[Vec[str]] = Vec.new(); v.push(ms()); println("${v[0][0].len()}")
+eq ## eq_nestlit ## let v: Vec[Vec[str]] = [ms()]; println(if v[0][0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_nestlit ## let v: Vec[Vec[str]] = [ms()]; println(v[0][0])
+<s1> ## ip_nestlit ## let v: Vec[Vec[str]] = [ms()]; println("<${v[0][0]}>")
+s1x ## cat_nestlit ## let v: Vec[Vec[str]] = [ms()]; println(v[0][0] + "x")
+2 ## len_nestlit ## let v: Vec[Vec[str]] = [ms()]; println("${v[0][0].len()}")
+eq ## eq_fnest ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println(if q.vv[0][0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_fnest ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println(q.vv[0][0])
+<s1> ## ip_fnest ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println("<${q.vv[0][0]}>")
+s1x ## cat_fnest ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println(q.vv[0][0] + "x")
+2 ## len_fnest ## let q = Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }; println("${q.vv[0][0].len()}")
+eq ## eq_tup ## var v: Vec[(str, i64)] = Vec.new(); v.push((s(1), 7)); println(if v[0].0 == "s1" { "eq" } else { "ne" })
+s1 ## pr_tup ## var v: Vec[(str, i64)] = Vec.new(); v.push((s(1), 7)); println(v[0].0)
+<s1> ## ip_tup ## var v: Vec[(str, i64)] = Vec.new(); v.push((s(1), 7)); println("<${v[0].0}>")
+s1x ## cat_tup ## var v: Vec[(str, i64)] = Vec.new(); v.push((s(1), 7)); println(v[0].0 + "x")
+2 ## len_tup ## var v: Vec[(str, i64)] = Vec.new(); v.push((s(1), 7)); println("${v[0].0.len()}")
+eq ## eq_tuplit ## let v: Vec[(str, i64)] = [(s(1), 7)]; println(if v[0].0 == "s1" { "eq" } else { "ne" })
+s1 ## pr_tuplit ## let v: Vec[(str, i64)] = [(s(1), 7)]; println(v[0].0)
+<s1> ## ip_tuplit ## let v: Vec[(str, i64)] = [(s(1), 7)]; println("<${v[0].0}>")
+s1x ## cat_tuplit ## let v: Vec[(str, i64)] = [(s(1), 7)]; println(v[0].0 + "x")
+2 ## len_tuplit ## let v: Vec[(str, i64)] = [(s(1), 7)]; println("${v[0].0.len()}")
+eq ## eq_let ## var q = ms(); let z = q[0]; println(if z == "s1" { "eq" } else { "ne" })
+s1 ## pr_let ## var q = ms(); let z = q[0]; println(z)
+<s1> ## ip_let ## var q = ms(); let z = q[0]; println("<${z}>")
+s1x ## cat_let ## var q = ms(); let z = q[0]; println(z + "x")
+2 ## len_let ## var q = ms(); let z = q[0]; println("${z.len()}")
+eq ## eq_pop ## var q = ms(); let _ = q.pop(); let z = q.pop(); println(if z == "s1" { "eq" } else { "ne" })
+s1 ## pr_pop ## var q = ms(); let _ = q.pop(); let z = q.pop(); println(z)
+<s1> ## ip_pop ## var q = ms(); let _ = q.pop(); let z = q.pop(); println("<${z}>")
+s1x ## cat_pop ## var q = ms(); let _ = q.pop(); let z = q.pop(); println(z + "x")
+2 ## len_pop ## var q = ms(); let _ = q.pop(); let z = q.pop(); println("${z.len()}")
+eq ## eq_popx ## var q = ms(); let _ = q.pop(); println(if q.pop() == "s1" { "eq" } else { "ne" })
+s1 ## pr_popx ## var q = ms(); let _ = q.pop(); println(q.pop())
+<s1> ## ip_popx ## var q = ms(); let _ = q.pop(); println("<${q.pop()}>")
+s1x ## cat_popx ## var q = ms(); let _ = q.pop(); println(q.pop() + "x")
+2 ## len_popx ## var q = ms(); let _ = q.pop(); println("${q.pop().len()}")
+eq ## eq_st ## let v = mp(); println(if v[0].name == "s1" { "eq" } else { "ne" })
+s1 ## pr_st ## let v = mp(); println(v[0].name)
+<s1> ## ip_st ## let v = mp(); println("<${v[0].name}>")
+s1x ## cat_st ## let v = mp(); println(v[0].name + "x")
+2 ## len_st ## let v = mp(); println("${v[0].name.len()}")
+eq ## eq_stlit ## let v: Vec[P] = [P { name: s(1), n: 1 }]; println(if v[0].name == "s1" { "eq" } else { "ne" })
+s1 ## pr_stlit ## let v: Vec[P] = [P { name: s(1), n: 1 }]; println(v[0].name)
+<s1> ## ip_stlit ## let v: Vec[P] = [P { name: s(1), n: 1 }]; println("<${v[0].name}>")
+s1x ## cat_stlit ## let v: Vec[P] = [P { name: s(1), n: 1 }]; println(v[0].name + "x")
+2 ## len_stlit ## let v: Vec[P] = [P { name: s(1), n: 1 }]; println("${v[0].name.len()}")
+eq ## eq_stinf ## let v = [P { name: s(1), n: 1 }]; println(if v[0].name == "s1" { "eq" } else { "ne" })
+s1 ## pr_stinf ## let v = [P { name: s(1), n: 1 }]; println(v[0].name)
+<s1> ## ip_stinf ## let v = [P { name: s(1), n: 1 }]; println("<${v[0].name}>")
+s1x ## cat_stinf ## let v = [P { name: s(1), n: 1 }]; println(v[0].name + "x")
+2 ## len_stinf ## let v = [P { name: s(1), n: 1 }]; println("${v[0].name.len()}")
+eq ## eq_take ## var q = ms(); let r = take q; println(if r[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_take ## var q = ms(); let r = take q; println(r[0])
+<s1> ## ip_take ## var q = ms(); let r = take q; println("<${r[0]}>")
+s1x ## cat_take ## var q = ms(); let r = take q; println(r[0] + "x")
+2 ## len_take ## var q = ms(); let r = take q; println("${r[0].len()}")
+eq ## eq_alias ## var q = ms(); let r = q; println(if r[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_alias ## var q = ms(); let r = q; println(r[0])
+<s1> ## ip_alias ## var q = ms(); let r = q; println("<${r[0]}>")
+s1x ## cat_alias ## var q = ms(); let r = q; println(r[0] + "x")
+2 ## len_alias ## var q = ms(); let r = q; println("${r[0].len()}")
+eq ## eq_if ## let q = if true { ms() } else { ms() }; println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_if ## let q = if true { ms() } else { ms() }; println(q[0])
+<s1> ## ip_if ## let q = if true { ms() } else { ms() }; println("<${q[0]}>")
+s1x ## cat_if ## let q = if true { ms() } else { ms() }; println(q[0] + "x")
+2 ## len_if ## let q = if true { ms() } else { ms() }; println("${q[0].len()}")
+eq ## eq_match ## let q = match 1 { 1 => ms(), _ => ms() }; println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_match ## let q = match 1 { 1 => ms(), _ => ms() }; println(q[0])
+<s1> ## ip_match ## let q = match 1 { 1 => ms(), _ => ms() }; println("<${q[0]}>")
+s1x ## cat_match ## let q = match 1 { 1 => ms(), _ => ms() }; println(q[0] + "x")
+2 ## len_match ## let q = match 1 { 1 => ms(), _ => ms() }; println("${q[0].len()}")
+eq ## eq_opt ## let o: Option[Vec[str]] = .Some(ms()); let q = o ?? ms(); println(if q[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_opt ## let o: Option[Vec[str]] = .Some(ms()); let q = o ?? ms(); println(q[0])
+<s1> ## ip_opt ## let o: Option[Vec[str]] = .Some(ms()); let q = o ?? ms(); println("<${q[0]}>")
+s1x ## cat_opt ## let o: Option[Vec[str]] = .Some(ms()); let q = o ?? ms(); println(q[0] + "x")
+2 ## len_opt ## let o: Option[Vec[str]] = .Some(ms()); let q = o ?? ms(); println("${q[0].len()}")
+eq ## eq_tupf ## let t = (ms(), 1); println(if t.0[0] == "s1" { "eq" } else { "ne" })
+s1 ## pr_tupf ## let t = (ms(), 1); println(t.0[0])
+<s1> ## ip_tupf ## let t = (ms(), 1); println("<${t.0[0]}>")
+s1x ## cat_tupf ## let t = (ms(), 1); println(t.0[0] + "x")
+2 ## len_tupf ## let t = (ms(), 1); println("${t.0[0].len()}")
+eq ## eq_fnest2 ## let t = [Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }]; println(if t[0].ps[0].name == "s1" { "eq" } else { "ne" })
+s1 ## pr_fnest2 ## let t = [Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }]; println(t[0].ps[0].name)
+<s1> ## ip_fnest2 ## let t = [Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }]; println("<${t[0].ps[0].name}>")
+s1x ## cat_fnest2 ## let t = [Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }]; println(t[0].ps[0].name + "x")
+2 ## len_fnest2 ## let t = [Q { tags: ms(), ps: mp(), fs: [1.5], vv: [ms()] }]; println("${t[0].ps[0].name.len()}")
+eq|ne ## for ## for z in ms() { println(if z == "s1" { "eq" } else { "ne" }) }
+s1|s2 ## forp ## for z in ms() { println(z) }
+s1!|s2! ## forl ## let q = ms(); for z in q { println(z + "!") }
+s1|s2 ## forn ## let v: Vec[Vec[str]] = [ms()]; for r in v { for z in r { println(z) } }
+s1 7 ## fort ## var v: Vec[(str, i64)] = Vec.new(); v.push((s(1), 7)); for t in v { println("${t.0} ${t.1}") }
+a|b ## forlit ## for z in ["a", "b"] { println(z) }
+a ## forst ## for z in [P { name: "a", n: 1 }] { println(z.name) }
+1.5|2.5 ## forfl ## for z in [1.5, 2.5] { println("$z") }
+s1 true ## param ## f_param(ms()) ## fn f_param(v: Vec[str]) { println(v[0] + " " + (if v[0] == "s1" { "true" } else { "false" })) }
+s1 true ## paramlit ## f_paramlit([s(1)]) ## fn f_paramlit(v: Vec[str]) { println(v[0] + " " + (if v[0] == "s1" { "true" } else { "false" })) }
+3.5 ## paramf ## println("${f_paramf([1.5, 2.0])}") ## fn f_paramf(v: Vec[f64]) -> f64 { v[0] + v[1] }
+b ## paramst ## println(f_paramst([P { name: "a", n: 1 }, P { name: "b", n: 2 }])) ## fn f_paramst(v: Vec[P]) -> str { v[1].name }
+3 ## paramu8 ## println("${f_paramu8([1, 2, 3])}") ## fn f_paramu8(v: Vec[u8]) -> i64 { v[2] as i64 }
+true ## parambool ## println("${f_parambool([false, true])}") ## fn f_parambool(v: Vec[bool]) -> bool { v[1] }
+2.5 ## retlitf ## println("${f_retlitf()[1]}") ## fn f_retlitf() -> Vec[f64] { [1.5, 2.5] }
+2.5 ## retlitf2 ## println("${f_retlitf2()[1]}") ## fn f_retlitf2() -> Vec[f64] { return [1.5, 2.5] }
+b ## retlitst ## println(f_retlitst()[1].name) ## fn f_retlitst() -> Vec[P] { [P { name: "a", n: 1 }, P { name: "b", n: 2 }] }
+200 ## retlitu8 ## println("${f_retlitu8()[1]}") ## fn f_retlitu8() -> Vec[u8] { [1, 200] }
+a x 2.5 z ## fieldlitf ## let q = Q { tags: ["a"], ps: [P { name: "x", n: 3 }], fs: [1.5, 2.5], vv: [["z"]] }; println("${q.tags[0]} ${q.ps[0].name} ${q.fs[1]} ${q.vv[0][0]}")
+3.5 3 1 ## asgfield ## var q = Q { tags: ["a"], ps: [], fs: [], vv: [] }; q.fs = [3.5]; q.ps = [P { name: "x", n: 3 }]; println("${q.fs[0]} ${q.ps[0].n} ${q.ps.len()}")
+3.5 2 ## asgvar ## var v: Vec[f64] = Vec.new(); v = [3.5, 1.0]; println("${v[0]} ${v.len()}")
+3.5 ## letf ## let v: Vec[f64] = [1.5, 2.0]; println("${v[0] + v[1]}")
+3.5 ## letfi ## let v = [1.5, 2.0]; println("${v[0] + v[1]}")
+true false ## letb ## let v: Vec[bool] = [true, false]; println("${v[0]} ${v[1]}")
+true false ## letbi ## let v = [true, false]; println("${v[0]} ${v[1]}")
+255 ## letu8 ## let v: Vec[u8] = [1, 255]; println("${v[1]}")
+2.5 ## letf32 ## let v: Vec[f32] = [1.5, 2.5]; println("${v[1]}")
+a b 2 2 ## letst2 ## let v: Vec[P] = [P { name: "a", n: 1 }, P { name: "b", n: 2 }]; println("${v[0].name} ${v[1].name} ${v[1].n} ${v.len()}")
+a b ## letstpush ## var v: Vec[P] = [P { name: "a", n: 1 }]; v.push(P { name: "b", n: 2 }); println("${v[0].name} ${v[1].name}")
+1.5 true 200 2.5 ## mixst ## var v: Vec[F] = [F { f: 1.5, b: true, u: 200 }]; v.push(F { f: 2.5, b: false, u: 3 }); println("${v[0].f} ${v[0].b} ${v[0].u} ${v[1].f}")
+1.5 1 ## emptylit ## var v: Vec[f64] = []; v.push(1.5); println("${v[0]} ${v.len()}")
+a ## emptyst ## var v: Vec[P] = []; v.push(P { name: "a", n: 1 }); println("${v[0].name}")
+a ## litst_let ## let p = P { name: "a", n: 1 }; let v: Vec[P] = [p]; println("${v[0].name}")
+hi s2 ## meth ## let v: Vec[P] = mp(); println(v[1].hi())
+z ## enum ## var v: Vec[E] = Vec.new(); v.push(E.B(4)); v.push(E.C("z")); match v[1] { .C(x) => println(x), _ => println("no") }
+4|z ## enumlit ## let v: Vec[E] = [E.B(4), E.C("z")]; for e in v { match e { .C(x) => println(x), .B(n) => println("$n"), .A => {} } }
+z ## enumlet ## let v: Vec[E] = [E.B(4), E.C("z")]; let e = v[1]; if e is .C(x) { println(x) }
+4 ## optel ## var v: Vec[Option[i64]] = Vec.new(); v.push(.Some(4)); println("${v[0] ?? 9}")
+5 ## fnel ## var v: Vec[fn(i64) -> i64] = Vec.new(); v.push(|x| x + 1); let f = v[0]; println("${f(4)}")
+s1! ## clos ## let q = ms(); let f = || { q[0] + "!" }; println(f())
+ab ## strlit ## let q = ["a", "b"]; println(q[0] + q[1])
+a ## strvecp ## f_strvecp(["a", "b"]) ## fn f_strvecp(v: StrVec) { println(v[0]) }
+new|s2 ## asg ## var q = ms(); q[0] = "new"; println(q[0]); q[0] = q[1]; println(q[0])
+s1x ## addasg ## var q = ms(); q[0] += "x"; println(q[0])
+s1! ## static ## g_v_static = ms(); println(g_v_static[0] + "!") ## static mut g_v_static: Vec[str] = 0
+y ## generic2 ## println(if same_generic2(ms(), 0, 0) { "y" } else { "n" }) ## fn same_generic2[T](v: Vec[T], a: i64, b: i64) -> bool { v[a] == v[b] }
+2 3 ## nestlen ## let v: Vec[Vec[i64]] = [[1, 2], [3]]; println("${v[0].len()} ${v[1][0]}")
+2.5 3.5 ## nestf ## let v: Vec[Vec[f64]] = [[1.5, 2.5], [3.5]]; println("${v[0][1]} ${v[1][0]}")
+2.5 3.5 ## nestfi ## let v = [[1.5, 2.5], [3.5]]; println("${v[0][1]} ${v[1][0]}")
+s2 ## nestst ## let v: Vec[Vec[P]] = [mp()]; println(v[0][1].name)
+3.5 ## nestpush ## var v: Vec[Vec[f64]] = Vec.new(); v.push([1.5]); v.push([2.5, 3.5]); println("${v[1][1]}")
+a ## pushlitst ## var v: Vec[Vec[P]] = Vec.new(); v.push([P { name: "a", n: 1 }]); println(v[0][0].name)
+1.5 ## optlit ## let o: Option[Vec[f64]] = .Some([1.5]); match o { .Some(x) => println("${x[0]}"), .None => {} }
+1.5 ## tuplit2 ## let t: (Vec[f64], i64) = ([1.5], 2); println("${t.0[0]}")
+s2z ## vecin ## var q = ms(); let n = q.pop(); q.push(n + "z"); println(q[1])
+y ## cmp2 ## let q = ms(); println(if q[0] != q[1] && q[0] == q[0] { "y" } else { "n" })
+one ## matchstr ## let q = ms(); println(match q[0] { "s1" => "one", _ => "other" })
+one|other ## matchfor ## for z in ms() { println(match z { "s1" => "one", _ => "other" }) }
+5 ## mapkey ## var m = Map[str, i64].new(); let q = ms(); m.insert("s1", 5); println("${m.get(q[0]) ?? 0}")
+s1,s2, ## join ## var b = ""; for z in ms() { b = b + z + "," }; println(b)
+1.5 2.5 ## x_alias ## let v: V_x_alias = [1.5]; var w: V_x_alias = Vec.new(); w.push(2.5); println("${v[0]} ${w[0]}") ## type V_x_alias = Vec[f64]
+eq ## x_aliass ## let v: V_x_aliass = ms(); println(if v[0] == "s1" { "eq" } else { "ne" }) ## type V_x_aliass = Vec[str]
+s1! ## x_aliaselt ## let v: Vec[N_x_aliaselt] = [s(1)]; println(v[0] + "!") ## type N_x_aliaselt = str
+1.5 ## x_aliaself ## let v: Vec[N_x_aliaself] = [1.5]; println("${v[0]}") ## type N_x_aliaself = f64
+1.5 ## x_aliasret ## println("${f_x_aliasret()[0]}") ## type V_x_aliasret = Vec[f64]\nfn f_x_aliasret() -> V_x_aliasret { [1.5] }
+s1! ## x_block ## let q = { let a = ms(); a }; println(q[0] + "!")
+1.5 ## x_blockf ## let q = { let a: Vec[f64] = [1.5]; a }; println("${q[0]}")
+a 1 ## x_blockpush ## let q = { var a: Vec[P] = Vec.new(); a.push(P { name: "a", n: 1 }); a }; println("${q[0].name} ${q.len()}")
+s1! ## x_blockel ## let q = { let a = ms(); a[0] }; println(q + "!")
+s1! ## x_ifloc ## let q = if true { let a = ms(); a } else { ms() }; println(q[0] + "!")
+s1! ## x_matchb ## let o: Option[Vec[str]] = .Some(ms()); let q = match o { .Some(x) => x, .None => ms() }; println(q[0] + "!")
+1.5 ## x_matchbf ## let o: Option[Vec[f64]] = .Some([1.5]); let q = match o { .Some(x) => x, .None => [2.5] }; println("${q[0]}")
+2.5 ## x_matchbn ## let o: Option[Vec[f64]] = .None; let q = match o { .Some(x) => x, .None => [2.5] }; println("${q[0]}")
+2.5 ## x_coallit ## let o: Option[Vec[f64]] = .None; let q = o ?? [2.5]; println("${q[0]}")
+4.5 ## x_coalemp ## let o: Option[Vec[f64]] = .None; var q = o ?? []; q.push(4.5); println("${q[0]}")
+1.5 1 ## x_wcap ## var q = f_x_wcap(); q.push(1.5); println("${q[0]} ${q.len()}") ## fn f_x_wcap() -> Vec[f64] { Vec.with_capacity(4) }
+4 1 ## x_wcaps ## var q = f_x_wcaps(); q.push(P { name: "a", n: 4 }); println("${q[0].n} ${q.len()}") ## fn f_x_wcaps() -> Vec[P] { return Vec.with_capacity(4) }
+1.5 1 ## x_wcapif ## var q = f_x_wcapif(true); q.push(1.5); println("${q[0]} ${q.len()}") ## fn f_x_wcapif(c: bool) -> Vec[f64] { if c { Vec.with_capacity(4) } else { [] } }
+1.5 1 ## x_wcaparg ## println("${f_x_wcaparg(Vec.new())}") ## fn f_x_wcaparg(mut v: Vec[f64]) -> str { v.push(1.5); "${v[0]} ${v.len()}" }
+1.5 4 s1 s2 ## x_wcapfield ## var q = Q { tags: Vec.new(), ps: Vec.new(), fs: Vec.new(), vv: Vec.new() }; q.fs.push(1.5); q.ps.push(P { name: "a", n: 4 }); q.tags.push(s(1)); q.vv.push(ms()); println("${q.fs[0]} ${q.ps[0].n} ${q.tags[0]} ${q.vv[0][1]}")
+s1! ## x_closret ## let f = || ms(); println(f()[0] + "!")
+1.5 ## x_closretf ## let f = || { let a: Vec[f64] = [1.5]; a }; println("${f()[0]}")
+2.5 ## x_closrett ## let f = |n: i64| -> Vec[f64] { [1.5, 2.5] }; println("${f(1)[1]}")
+s1! ## x_closarg ## let f = |v: Vec[str]| v[0] + "!"; println(f(ms()))
+1.5 ## x_closargf ## let f = |v: Vec[f64]| v[0]; println("${f([1.5])}")
+s1! ## x_hof ## println(ap_x_hof(|v| v[0] + "!")) ## fn ap_x_hof(f: fn(Vec[str]) -> str) -> str { f(ms()) }
+2.5 ## x_hoff ## println("${ap_x_hoff(|v| v[0] + 1.0)}") ## fn ap_x_hoff(f: fn(Vec[f64]) -> f64) -> f64 { f([1.5]) }
+s1! ## x_hofr ## println(ap_x_hofr(|| ms())) ## fn ap_x_hofr(f: fn() -> Vec[str]) -> str { f()[0] + "!" }
+1.5 ## x_hofrl ## println("${ap_x_hofrl(|| [1.5])}") ## fn ap_x_hofrl(f: fn() -> Vec[f64]) -> f64 { f()[0] }
+3.5 ## x_hofe ## println("${ap_x_hofe(|| [])}") ## fn ap_x_hofe(f: fn() -> Vec[f64]) -> f64 { var v = f(); v.push(3.5); v[0] }
+s1! ## x_gstruct ## var b: Bx_x_gstruct[str] = Bx_x_gstruct { xs: Vec.new() }; b.xs.push(s(1)); println(b.xs[0] + "!") ## struct Bx_x_gstruct[T] { xs: Vec[T] }
+1.5 ## x_gstructf ## var b: Bx_x_gstructf[f64] = Bx_x_gstructf { xs: Vec.new() }; b.xs.push(1.5); println("${b.xs[0]}") ## struct Bx_x_gstructf[T] { xs: Vec[T] }
+1.5 ## x_gstructm ## var b: Bx_x_gstructm[f64] = Bx_x_gstructm { xs: Vec.new() }; b.add(1.5); println("${b.at(0)}") ## struct Bx_x_gstructm[T] { xs: Vec[T] }\nimpl[T] Bx_x_gstructm[T] { fn add(mut self, x: T) { self.xs.push(x) }\n fn at(self, i: i64) -> T { self.xs[i] } }
+2.5 ## x_gmk ## let v = mk_x_gmk(1.5, 2.5); println("${v[1]}") ## fn mk_x_gmk[T](a: T, b: T) -> Vec[T] { [a, b] }
+1.5 ## x_gnew ## let v = mk_x_gnew(1.5); println("${v[0]}") ## fn mk_x_gnew[T](a: T) -> Vec[T] { var o: Vec[T] = Vec.new(); o.push(a); o }
+2 1 1 ## x_glen ## println("${n_x_glen([1.5, 2.5])} ${n_x_glen(["a"])} ${n_x_glen([1])}") ## fn n_x_glen[T](v: Vec[T]) -> i64 { v.len() }
+3 ## x_methlit ## let p = T1_x_methlit { k: 2.0 }; println("${p.f([1.5])}") ## struct T1_x_methlit { k: f64 }\nimpl T1_x_methlit { fn f(self, v: Vec[f64]) -> f64 { v[0] * self.k } }
+202 ## x_methint ## let p = T1_x_methint { k: 2 }; println("${p.f([7, 200])}") ## struct T1_x_methint { k: i64 }\nimpl T1_x_methint { fn f(self, v: Vec[u8]) -> i64 { (v[1] as i64) + self.k } }
+1.5 ## x_statlit ## println("${T1_x_statlit.f([1.5])}") ## struct T1_x_statlit { k: f64 }\nimpl T1_x_statlit { fn f(v: Vec[f64]) -> f64 { v[0] } }
+9 ## x_traitlit ## let p = T1_x_traitlit { k: 2 }; println("${p.f([1, 9])}") ## struct T1_x_traitlit { k: i64 }\ntrait Tr_x_traitlit { fn f(self, v: Vec[u8]) -> i64 }\nimpl Tr_x_traitlit for T1_x_traitlit { fn f(self, v: Vec[u8]) -> i64 { v[1] as i64 } }
+9 ## x_dynlit ## let p: dyn Tr_x_dynlit = T1_x_dynlit { k: 2 }; println("${p.f([1, 9])}") ## struct T1_x_dynlit { k: i64 }\ntrait Tr_x_dynlit { fn f(self, v: Vec[u8]) -> i64 }\nimpl Tr_x_dynlit for T1_x_dynlit { fn f(self, v: Vec[u8]) -> i64 { v[1] as i64 } }
+9 ## x_fnvarlit ## let g = f_x_fnvarlit; println("${g([1, 9])}") ## fn f_x_fnvarlit(v: Vec[u8]) -> i64 { v[1] as i64 }
+k! ## x_nasg ## var v: Vec[Vec[str]] = [ms()]; v[0][1] = "k"; println(v[0][1] + "!")
+9.5 2.5 ## x_nasgf ## var v: Vec[Vec[f64]] = [[1.5, 2.5]]; v[0][1] = 9.5; v[0][0] += 1.0; println("${v[0][1]} ${v[0][0]}")
+2.5 2 ## x_npush ## var v: Vec[Vec[f64]] = [[1.5]]; v[0].push(2.5); println("${v[0][1]} ${v[0].len()}")
+k 3 ## x_npushp ## var v: Vec[Vec[P]] = [mp()]; v[0].push(P { name: "k", n: 3 }); println("${v[0][2].name} ${v[0].len()}")
+5.5 ## x_nidx ## var v: Vec[Vec[f64]] = [[1.5]]; v[0] = [4.5, 5.5]; println("${v[0][1]}")
+5.5 ## x_nidxe ## var v: Vec[Vec[f64]] = [[1.5]]; v[0] = []; v[0].push(5.5); println("${v[0][0]}")
+2.5 ## x_npop ## var v: Vec[Vec[f64]] = [[1.5, 2.5]]; let x = v[0].pop(); println("$x")
+2.5 ## x_popf ## var v = [1.5, 2.5]; println("${v.pop()}")
+s2 ## x_popp ## var v = mp(); let p = v.pop(); println(p.name)
+2.5 ## x_popv ## var v: Vec[Vec[f64]] = [[1.5, 2.5]]; let p = v.pop(); println("${p[1]}")
+s1! ## x_popt ## var v: Vec[(str, i64)] = [(s(1), 4)]; let p = v.pop(); println(p.0 + "!")
+s1! ## x_popt2 ## var v: Vec[(str, i64)] = [(s(1), 4)]; let (a, b) = v.pop(); println(a + "!")
+z! ## x_elfield ## var v: Vec[P] = mp(); v[0].name = "z"; println(v[0].name + "!")
+s2 ## x_fortv ## let v: Vec[(Vec[str], f64)] = [(ms(), 1.5)]; for t in v { println(t.0[1]) }
+s1! ## x_matcht ## let v: Vec[(str, i64)] = [(s(1), 4)]; match v[0] { (a, 4) => println(a + "!"), _ => println("no") }
+4 ## x_matchts ## let v: Vec[(str, i64)] = [(s(1), 4)]; match v[0] { ("s1", n) => println("$n"), _ => println("no") }
+s1! ## x_destr ## let (a, b) = (ms(), 1); println(a[0] + "!")
+2.5 x ## x_destrf ## let (a, b) = f_x_destrf(); println("${a[1]} ${b.name}") ## fn f_x_destrf() -> (Vec[f64], P) { ([1.5, 2.5], P { name: "x", n: 1 }) }
+x ## x_tupst ## let t = (P { name: "x", n: 1 }, 2); println(t.0.name)
+xs2 ## x_tupstr ## println(f_x_tupstr().0.name + f_x_tupstr().1[1]) ## fn f_x_tupstr() -> (P, Vec[str]) { (P { name: "x", n: 1 }, ms()) }
+1.5 q ## x_tupnest ## let t: ((Vec[f64], i64), str) = (([1.5], 1), "q"); println("${t.0.0[0]} ${t.1}")
+z ## x_tupen ## let t = (E.C("z"), 1); match t.0 { .C(x) => println(x), _ => println("no") }
+z ## x_tuppat ## let t = (E.C("z"), 1); match t { (.C(x), 1) => println(x), _ => println("no") }
+hi x ## x_tupmeth ## let t = (P { name: "x", n: 1 }, 2); println(t.0.hi())
+2.5 ## x_staticasg ## g_t_x_staticasg = [1.5, 2.5]; println("${g_t_x_staticasg[1]}") ## static mut g_t_x_staticasg: Vec[f64] = 0
+a ## x_staticp ## g_t_x_staticp = [P { name: "a", n: 1 }]; println("${g_t_x_staticp[0].name}") ## static mut g_t_x_staticp: Vec[P] = 0
+a 1 ## x_iflit ## let v: Vec[P] = if true { [P { name: "a", n: 1 }] } else { [] }; println("${v[0].name} ${v.len()}")
+b 1 ## x_ifempty ## var v: Vec[P] = if false { [P { name: "a", n: 1 }] } else { [] }; v.push(P { name: "b", n: 1 }); println("${v[0].name} ${v.len()}")
+1.5 ## x_ifunann ## let v = if true { [1.5] } else { [2.5] }; println("${v[0]}")
+-5 7 ## x_i32 ## let v: Vec[i32] = [-5, 7]; println("${v[0]} ${v[1]}")
+4294967295 7 ## x_u32 ## let v: Vec[u32] = [4294967295, 7]; println("${v[0]} ${v[1]}")
+1 7 ## x_u64 ## let v: Vec[u64] = [1, 7]; println("${v[0]} ${v[1]}")
+a ## x_optst ## let v: Vec[Option[P]] = [.Some(P { name: "a", n: 1 }), .None]; match v[0] { .Some(p) => println(p.name), .None => println("no") }
+s1d ## x_optstr ## let v: Vec[Option[str]] = [.Some(s(1)), .None]; println((v[0] ?? "d") + (v[1] ?? "d"))
+1.5 ## x_optvec ## let v: Vec[Option[Vec[f64]]] = [.Some([1.5])]; match v[0] { .Some(p) => println("${p[0]}"), .None => println("no") }
+5 ## x_hmap ## var v: Vec[HashMap] = Vec.new(); v.push(HashMap.new()); v[0].insert(4, 5); println("${v[0].get_or(4, 0)}")
+hey ## x_sb ## var v: Vec[StringBuilder] = Vec.new(); v.push(StringBuilder.new()); v[0].push_str("hey"); println(v[0].finish())
+s1! ## x_genst ## let v: Vec[Bx_x_genst[str]] = [Bx_x_genst { xs: ms() }]; println(v[0].xs[0] + "!") ## struct Bx_x_genst[T] { xs: Vec[T] }
+2|3 ## x_dynel ## let v: Vec[dyn Tr_x_dynel] = [T1_x_dynel { k: 2 }, T1_x_dynel { k: 3 }]; for x in v { println("${x.f()}") } ## struct T1_x_dynel { k: i64 }\ntrait Tr_x_dynel { fn f(self) -> i64 }\nimpl Tr_x_dynel for T1_x_dynel { fn f(self) -> i64 { self.k } }
+5 12 ## x_fnlit ## let v: Vec[fn(i64) -> i64] = [|x| x + 1, |x| x * 3]; println("${v[0](4)} ${v[1](4)}")
+a! ## x_fnstr ## let v: Vec[fn(str) -> str] = [|x| x + "!"]; for f in v { println(f("a")) }
+1.5 ## x_enlit ## println(match E2_x_enlit.V([1.5]) { .V(x) => "${x[0]}", .N => "no" }) ## enum E2_x_enlit { V(Vec[f64]), N }
+aq ## x_enlitst ## println(match E2_x_enlitst.V([P { name: "a", n: 1 }], ["q"]) { .V(x, y) => x[0].name + y[0], .N => "no" }) ## enum E2_x_enlitst { V(Vec[P], Vec[str]), N }
+1.5 ## x_reslit ## match f_x_reslit(true) { .Ok(x) => println("${x[0]}"), .Err(e) => println(e) } ## fn f_x_reslit(c: bool) -> Result[Vec[f64], str] { if c { return .Ok([1.5]) }\n .Err("bad") }
+1.5 9.5 ## x_throws ## println("${(f_x_throws(1) catch [9.5])[0]} ${(f_x_throws(0) catch [9.5])[0]}") ## struct Bad_x_throws {}\nfn f_x_throws(n: i64) -> Vec[f64] throws Bad_x_throws { if n == 0 { throw Bad_x_throws {} }\n [1.5] }
+s1|s2 ## x_wloop ## let q = ms(); var i = 0; while i < q.len() { let z = q[i]; println(z); i += 1 }
+s1! ## x_refp ## println(f_x_refp(ms())) ## fn f_x_refp(v: &Vec[str]) -> str { v[0] + "!" }
+4.5 ## x_mutp ## var v: Vec[f64] = []; f_x_mutp(mut v); println("${v[0]}") ## fn f_x_mutp(mut v: Vec[f64]) { v.push(4.5) }
+s1s21.5 ## x_selfield ## let h = H_x_selfield { q: Q { tags: ms(), ps: mp(), fs: [1.5], vv: [] } }; println(h.g() + "${h.q.fs[0]}") ## struct H_x_selfield { q: Q }\nimpl H_x_selfield { fn g(self) -> str { self.q.tags[0] + self.q.ps[1].name } }
+s1s2 ## x_elcall ## let v = [s(1), s(2)]; println(v[0] + v[1])
+a ## x_infst ## var v = Vec.new(); v.push(P { name: "a", n: 1 }); println(v[0].name)
+1.5 ## x_inff ## var v = Vec.new(); v.push(1.5); println("${v[0]}")
+s1! ## x_infv ## var v = Vec.new(); v.push(ms()); println(v[0][0] + "!")
+s1! ## x_inft ## var v = Vec.new(); v.push((s(1), 2)); println(v[0].0 + "!")
+z ## x_infen ## var v = Vec.new(); v.push(E.C("z")); match v[0] { .C(x) => println(x), _ => println("no") }
+s1! ## x_infloop ## var v = Vec.new(); for i in 0..2 { v.push(s(i)) }; println(v[1] + "!")
+s1! ## x_infvar ## var v = Vec.new(); let a = s(1); v.push(a); println(v[0] + "!")
+s1! ## x_infemp ## var v = []; v.push(s(1)); println(v[0] + "!")
+1.5 ## x_infempf ## var v = []; v.push(1.5); println("${v[0]}")
+a ## x_infempp ## var v = []; v.push(P { name: "a", n: 1 }); println(v[0].name)
+2.5 ## x_tplvec ## let v = [(1, 1.5), (2, 2.5)]; println("${v[1].1}")
+15 e ## x_longlit ## let v: Vec[P] = [P { name: "a", n: 1 }, P { name: "b", n: 2 }, P { name: "c", n: 3 }, P { name: "d", n: 4 }, P { name: "e", n: 5 }]; var t = 0; for p in v { t += p.n }; println("$t ${v[4].name}")
+1 ## x_stcopy ## var p = P { name: "a", n: 1 }; let v: Vec[P] = [p]; p.n = 5; println("${v[0].n}")
+b ## x_strvecann ## let v: StrVec = ["a", "b"]; println(v[1])
+b ## x_strvecret ## println(f_x_strvecret()[1]) ## fn f_x_strvecret() -> StrVec { ["a", "b"] }
+200 ## x_bytesann ## let v: Bytes = [1, 2, 200]; println("${v[2]}")
+y ## x_isvec ## let v: Vec[str] = ms(); if v[0] is "s1" { println("y") } else { println("n") }
+2 true ## x_len_el ## let q = ms(); println("${str.len(q[0])} ${q[0].starts_with("s")}")
+s1! ## x_strct ## let q = ms(); let p = P { name: q[0], n: 1 }; println(p.name + "!")
+6 3 ## x_ints ## let v = [1, 2, 3]; var t = 0; for x in v { t += x }; println("$t ${v[2]}")
+-1.5 ## x_negf ## let v = [-1.5, 2.5]; println("${v[0]}")
+3 1.5 ## x_exprf ## let a = 1.5; let v = [a * 2.0, a]; println("${v[0]} ${v[1]}")
+true false ## x_cmpb ## let v = [1 < 2, 3 < 2]; println("${v[0]} ${v[1]}")
+200 ## x_u8sum ## let a: u8 = 200; let v = [a, a]; println("${v[0]}")
+2.5 ## x_cap ## let v: Vec[f64] = [1.5]; let f = || v[0] + 1.0; println("${f()}")
+s2! ## x_capst ## let v = mp(); let f = || v[1].name + "!"; println(f())
+s2! ## x_capmove ## let v: Vec[Vec[str]] = [ms()]; let f = move || v[0][1] + "!"; println(f())
+s2! ## x_nest3 ## let v: Vec[Vec[Vec[str]]] = [[ms()]]; println(v[0][0][1] + "!")
+s2! ## x_nest3i ## let v = [[ms()]]; println(v[0][0][1] + "!")
+s1 2.5 ## x_vvtup ## let v: Vec[Vec[(str, f64)]] = [[(s(1), 2.5)]]; println("${v[0][0].0} ${v[0][0].1}")
+s1-s2s1s2 ## x_cat ## let q = ms(); println(q[0] + "-" + q[1] + "${q[0]}${q[1]}")
+s2 ## x_parr ## println(f_x_parr(1)) ## fn f_x_parr(n: i64) -> str { let q = ms(); return q[n] }
+0 ## x_unlit ## let v: Vec[str] = []; println("${v.len()}")
+s2! ## x_ifloc2 ## let c = false; let q = if c { let a = ms(); a } else { let b = ms(); b }; println(q[1] + "!")
+xs1 ## x_blktup ## let t = { let a = ("x", ms()); a }; println(t.0 + t.1[0])
+s1! ## x_blkpat ## let t = { let (a, b) = ("x", ms()); b }; println(t[0] + "!")
+s2k! ## x_blkchain ## let t = { let a = ms(); let b = a[1]; let c = b + "k"; c }; println(t + "!")
+200 ## x_blku8 ## let t = { let a: u8 = 200; a }; println("${t}")
+s1! ## x_blkopt ## let o = { let a: Option[str] = .Some(s(1)); a }; println((o ?? "d") + "!")
+s1! ## x_blknest ## let t = { let a = { let b = { let c = ms(); c }; b }; a }; println(t[0] + "!")
+x5 ## x_blkshadow ## let a = 5; let t = { let a = "x"; a }; println(t + "${a}")
+s1! ## x_matchloc ## let t = match 1 { 1 => { let a = ms(); a }, _ => ms() }; println(t[0] + "!")
+s1! ## x_fnlocal ## println(f_x_fnlocal()[0] + "!") ## fn f_x_fnlocal() -> Vec[str] { let q = { let a = ms(); a }; q }
+s1! ## x_pushloc ## var v = Vec.new(); let t = (s(1), 2); v.push(t); println(v[0].0 + "!")
+s2! ## x_pushlocv ## var v = Vec.new(); let t = ms(); v.push(t); println(v[0][1] + "!")
+2.5 ## x_pushlocf ## var v = Vec.new(); let t = f_x_pushlocf(); v.push(t); println("${v[0] + 1.0}") ## fn f_x_pushlocf() -> f64 { 1.5 }
+s2 ## x_pushlocp ## var v = Vec.new(); let t = mp(); for p in t { v.push(p) }; println(v[1].name)
+x! ## x_retnew ## var v = f_x_retnew(); v.push("x"); println(v[0] + "!") ## fn f_x_retnew() -> Vec[str] { let v = Vec.new(); v }
+2.5 ## x_fieldfn ## let h = H_x_fieldfn { f: |v| v[0] + 1.0 }; println("${h.f([1.5])}") ## struct H_x_fieldfn { f: fn(Vec[f64]) -> f64 }
+200 ## x_fieldfn2 ## let h = H_x_fieldfn2 { f: |v| v[1] as i64 }; println("${h.f([1, 200])}") ## struct H_x_fieldfn2 { f: fn(Vec[u8]) -> i64 }
+200 ## x_clarg8 ## let g = |v: Vec[u8]| v[1] as i64; println("${g([1, 200])}")
+2.5 ## x_fnel2 ## let fs: Vec[fn(Vec[f64]) -> f64] = [|v| v[0], |v| v[1]]; println("${fs[1]([1.5, 2.5])}")
+5 ## x_tupfn ## let t = (|x: i64| x + 1, 2); println("${t.0(4)}")
+1.5 ## x_genmeth ## var b: Bx_x_genmeth[Vec[f64]] = Bx_x_genmeth { xs: Vec.new() }; b.add([1.5]); println("${b.xs[0][0]}") ## struct Bx_x_genmeth[T] { xs: Vec[T] }\nimpl[T] Bx_x_genmeth[T] { fn add(mut self, take x: T) { self.xs.push(x) } }
+2.5 ## x_optret ## match f_x_optret() { .Some(v) => println("${v[1]}"), .None => println("no") } ## fn f_x_optret() -> Option[Vec[f64]] { .Some([1.5, 2.5]) }
+2.5 ## x_optretif ## match f_x_optretif(true) { .Some(v) => println("${v[1]}"), .None => println("no") } ## fn f_x_optretif(c: bool) -> Option[Vec[f64]] { if c { .Some([1.5, 2.5]) } else { .None } }
+s1! ## x_optvs ## let o: Option[Vec[str]] = .Some([s(1)]); if o is .Some(v) { println(v[0] + "!") }
+s2! ## x_whilelet ## var v: Vec[Option[Vec[str]]] = [.Some(ms()), .None]; if v[0] is .Some(x) { println(x[1] + "!") }
+x ## x_aliasopt ## let v: V_x_aliasopt = [.Some("x")]; println(v[0] ?? "d") ## type V_x_aliasopt = Vec[Option[str]]
+xd ## x_structopt ## let w = W_x_structopt { v: [.Some("x"), .None] }; println((w.v[0] ?? "d") + (w.v[1] ?? "d")) ## struct W_x_structopt { v: Vec[Option[str]] }
+x ## x_retopt ## println(f_x_retopt()[0] ?? "d") ## fn f_x_retopt() -> Vec[Option[str]] { [.Some("x")] }
+5 ## x_dynpar ## println("${f_x_dynpar([T1_x_dynpar { k: 2 }, T1_x_dynpar { k: 3 }])}") ## struct T1_x_dynpar { k: i64 }\ntrait Tr_x_dynpar { fn f(self) -> i64 }\nimpl Tr_x_dynpar for T1_x_dynpar { fn f(self) -> i64 { self.k } }\nfn f_x_dynpar(v: Vec[dyn Tr_x_dynpar]) -> i64 { var t = 0; for x in v { t += x.f() }; t }
+2 ## x_enumvec ## let v: Vec[E3_x_enumvec] = [E3_x_enumvec.L([E3_x_enumvec.N(1), E3_x_enumvec.N(2)])]; match v[0] { .L(xs) => println("${xs.len()}"), .N(n) => println("$n") } ## enum E3_x_enumvec { N(i64), L(Vec[E3_x_enumvec]) }
+4 ## x_f32vec ## let v: Vec[f32] = [1.5, 2.5]; var t: f32 = 0.0; for x in v { t += x }; println("$t")
+1.5 ## x_f32elem ## let a: f32 = 1.5; let v = [a]; println("${v[0]}")
+s2s1 ## x_swap ## var v = ms(); let t = v[0]; v[0] = v[1]; v[1] = t; println(v[0] + v[1])
+3 ## x_intvecf ## var v: Vec[f64] = []; let n = 3; v.push(n as f64); println("${v[0]}")
+2 2.5 ## x_mutalias ## var a: Vec[f64] = [1.5]; var b = take a; b.push(2.5); println("${b.len()} ${b[1]}")
+s1 1.5 ## x_fldpush ## var w = W_x_fldpush { v: [] }; w.v.push((s(1), 1.5)); println("${w.v[0].0} ${w.v[0].1}") ## struct W_x_fldpush { v: Vec[(str, f64)] }
+s2! ## x_selfret ## let b = B_x_selfret { v: ms() }; println(b.g()[1] + "!") ## struct B_x_selfret { v: Vec[str] }\nimpl B_x_selfret { fn g(self) -> Vec[str] { var o: Vec[str] = []; for x in self.v { o.push(x) }; o } }
+true true ## x_cmpel ## let q = ms(); let w = ms(); println("${q[0] == w[0]} ${q[0] < q[1]}")
+98 ## x_hashel ## let v: Vec[char] = ['a', 'b']; println("${v[1]}")
+1 2 ## x_glit ## println("${f_x_glit([1.5])} ${f_x_glit([1, 2])}") ## fn f_x_glit[T](v: Vec[T]) -> i64 { v.len() }
+2.5 ## x_gfirst ## println("${f_x_gfirst([1.5]) + 1.0}") ## fn f_x_gfirst[T](v: Vec[T]) -> T { v[0] }
+a|b|2 ## x_strv2 ## let q = ["a", "b"]; for x in q { println(x) }; println("${q.len()}")
+x 2.5 1 7 ## x_tup3 ## let t = ((1, ("x", 2.5)), 7); println("${t.0.1.0} ${t.0.1.1} ${t.0.0} ${t.1}")
+98 99 ## x_bstr ## println("${f_x_bstr(b"abc")} ${b"abc"[2]}") ## fn f_x_bstr(v: Bytes) -> i64 { v[1] as i64 }
+abC 3 ## x_bstrlet ## var v = b"ab"; v.push(67); println("${v.to_str()} ${v.len()}")
+97|98 ## x_bstrfor ## for x in b"ab" { println("$x") }
+121 122 3|xyzA ## x_constb ## println("${f_x_constb(KB_x_constb)} ${KB_x_constb[2]} ${KB_x_constb.len()}"); var v = KB_x_constb; v.push(65); println(v.to_str()) ## const KB_x_constb = b"xyz"\nfn f_x_constb(v: Bytes) -> i64 { v[1] as i64 }
+2.5 1.5|2.5|1.5|2.5 ## x_constf ## println("${f_x_constf(KF_x_constf)} ${KF_x_constf[0]}"); let v = KF_x_constf; println("${v[1]}"); for x in v { println("$x") } ## const KF_x_constf: [f64; 2] = [1.5, 2.5]\nfn f_x_constf(v: Vec[f64]) -> f64 { v[1] }
+200|200 ## x_constu ## println("${f_x_constu(KU_x_constu)}"); let v = KU_x_constu; println("${v[1]}") ## const KU_x_constu: [u8; 3] = [1, 200, 3]\nfn f_x_constu(v: Vec[u8]) -> i64 { v[1] as i64 }
+false true ## x_constbo ## let v = KO_x_constbo; println("${v[0]} ${v[1]}") ## const KO_x_constbo: [bool; 2] = [false, true]
+2|1 ## x_consti ## println("${f_x_consti(KI_x_consti)}"); let v = KI_x_consti; println("${v[0]}") ## const KI_x_consti = [1, 2]\nfn f_x_consti(v: Vec[i64]) -> i64 { v[1] }
+error[type_mismatch] ## no_lit_str_f64 ## let v: Vec[f64] = ["a"]
+error[type_mismatch] ## no_lit_int_f64 ## let v: Vec[f64] = [1, 2]
+error[type_mismatch] ## no_lit_int_str ## let v: Vec[str] = [1]
+error[type_mismatch] ## no_lit_int_struct ## let v: Vec[P] = [1]
+error[type_mismatch] ## no_lit_str_struct ## let v: Vec[P] = ["a"]
+error[type_mismatch] ## no_lit_str_int ## let v: Vec[i64] = ["a", "b"]
+error[type_mismatch] ## no_lit_f64_int ## let v: Vec[i64] = [1.5]
+error[type_mismatch] ## no_lit_late ## let v: Vec[i64] = [1, 2, "a"]
+error[type_mismatch] ## no_lit_nested ## let v: Vec[Vec[f64]] = [[1.5], ["a"]]
+error[type_mismatch] ## no_lit_if ## let v: Vec[str] = if true { ["a"] } else { [1] }
+error[type_mismatch] ## no_lit_struct ## let p: P = [1]
+error[type_mismatch] ## no_mixed_str ## let v = ["a", 1]
+error[type_mismatch] ## no_mixed_int ## let v = [1, "a"]
+error[type_mismatch] ## no_mixed_float ## let v = [1, 1.5]
+error[type_mismatch] ## no_arg_lit ## let _ = f([1]) ## fn f(v: Vec[str]) -> str { v[0] + "x" }
+error[type_mismatch] ## no_field_lit ## let w = W { v: [1] } ## struct W { v: Vec[str] }
+error[type_mismatch] ## no_payload_lit ## let w = W.A([1]) ## enum W { A(Vec[str]), B }
+error[type_mismatch] ## no_ret_lit ## let _ = f() ## fn f() -> Vec[str] { [1, 2] }
+error[type_mismatch] ## no_ret_lit2 ## let _ = f() ## fn f() -> Vec[str] { return [1, 2] }
+error[type_mismatch] ## no_assign_lit ## var v: Vec[str] = []; v = [1]
+error[type_mismatch] ## no_arg_int ## let w: Vec[i64] = [1, 2]; let _ = f(w) ## fn f(v: Vec[f64]) -> f64 { v[0] }
+error[type_mismatch] ## no_arg_infer ## let w = [1, 2]; let _ = f(w) ## fn f(v: Vec[u8]) -> i64 { v[0] as i64 }
+error[type_mismatch] ## no_arg_nested ## let w = [[1, 2]]; let _ = f(w) ## fn f(v: Vec[Vec[f64]]) -> f64 { v[0][0] }
+error[type_mismatch] ## no_arg_call ## let _ = f(ms()) ## fn f(v: Vec[f64]) -> f64 { v[0] }
+error[type_mismatch] ## no_ret_local ## let _ = f() ## fn f() -> Vec[f64] { let q = [1, 2]; q }
+error[type_mismatch] ## no_let_local ## let q = [1, 2]; let w: Vec[f64] = q
+error[type_mismatch] ## no_push_str ## var w: Vec[str] = Vec.new(); w.push(5)
+error[type_mismatch] ## no_push_struct ## var w: Vec[P] = Vec.new(); w.push(5)
+error[type_mismatch] ## no_push_enum ## var w: Vec[P] = Vec.new(); w.push(E.A)
+error[type_mismatch] ## no_push_infer ## var w = Vec.new(); w.push("a"); w.push(5)
+error[type_mismatch] ## no_push_field ## var w = W { v: [] }; w.v.push(5) ## struct W { v: Vec[str] }
+error[type_mismatch] ## no_set_elem ## var w: Vec[f64] = [1.5]; w[0] = "a"
+error[type_mismatch] ## no_set_field ## var w = W { v: ["a"] }; w.v[0] = 5 ## struct W { v: Vec[str] }
+error[type_mismatch] ## no_const_kind ## let _ = f(KF) ## const KF: [f64; 2] = [1.5, 2.5]\nfn f(v: Vec[i64]) -> i64 { v[0] }
+error[type_mismatch] ## no_index_int ## let n = 5; let x = n[0]
+error[type_mismatch] ## no_index_struct ## let p = P { name: "a", n: 1 }; let x = p[0]
+error[type_mismatch] ## no_index_by_float ## let v = [1, 2]; let x = v[1.5]
+error[type_mismatch] ## no_index_by_str ## let v: Vec[i64] = [1, 2]; let x = v["a"]
+error[int_literal_overflow] ## no_range ## let w: Vec[u8] = [300]

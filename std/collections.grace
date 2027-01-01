@@ -409,8 +409,9 @@ impl[K, V] Map[K, V] {
     }
 
     /// Returns `Option.Some(val)` for `key`, or `Option.None` if absent.
-    /// Duplicates owned `str` values automatically; for other droppable value types
-    /// (`Vec`, structs with `__drop`), prefer `with_get`, `with_get_mut`, or `remove`.
+    /// Duplicates owned `str` values automatically. Values that own memory (`Vec`, structs with
+    /// `__drop`) cannot be copied out (`error[cannot_move_borrowed]`): use `with_get`,
+    /// `with_get_mut`, or `remove`.
     pub fn get(self, key: K) -> Option[V] {
         let idx = self.find_slot(key, __mem.hash_val(key))
         if idx < 0 { return Option[V].None }
@@ -419,7 +420,8 @@ impl[K, V] Map[K, V] {
         Option[V].Some(__mem.dup_if_str(vs.val))
     }
 
-    /// Returns the stored value for `key`, or `default_val` if absent.
+    /// Returns the stored value for `key`, or `default_val` if absent. Like `get`, not for values
+    /// that own memory.
     pub fn get_or(self, key: K, take default_val: V) -> V {
         let idx = self.find_slot(key, __mem.hash_val(key))
         if idx < 0 { return default_val }
@@ -457,7 +459,7 @@ impl[K, V] Map[K, V] {
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
         let ks = (kp + idx * 8) as __MapKeySlot[K]
         let vs = (vp + idx * 8) as __MapValSlot[V]
-        let out = vs.val
+        let out = take vs.val
         __mem.drop_if_str(ks.key)
         __mem.store_i64(kp, idx * 8, 0)
         __mem.store_i64(vp, idx * 8, 0)
@@ -905,7 +907,9 @@ impl[K, V] IndexMap[K, V] {
         __mem.load_i64(sp, slot * 8)
     }
 
-    /// Returns `Option.Some(val)` if present, else `Option.None`.
+    /// Returns `Option.Some(val)` if present, else `Option.None`. Values that own memory (`Vec`,
+    /// structs with `__drop`) cannot be copied out (`error[cannot_move_borrowed]`): use `with_get`,
+    /// `with_get_mut`, or `remove`.
     pub fn get(self, key: K) -> Option[V] {
         let ei = self.get_index(key)
         if ei < 0 { return Option[V].None }
@@ -914,7 +918,27 @@ impl[K, V] IndexMap[K, V] {
         Option[V].Some(vs.val)
     }
 
-    /// Returns the key at insertion index `idx`.
+    /// Borrows the value for `key` (read-only) and returns `Option.Some(f(val))`,
+    /// or `Option.None` if absent.
+    pub fn with_get[R](self, key: K, f: fn(V) -> R) -> Option[R] {
+        let ei = self.get_index(key)
+        if ei < 0 { return Option[R].None }
+        let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
+        let vs = (vp + ei * 8) as __MapValSlot[V]
+        Option[R].Some(f(vs.val))
+    }
+
+    /// Borrows the value for `key` mutably and runs `f(mut val)`. Returns `true` if found.
+    pub fn with_get_mut(mut self, key: K, f: fn(mut V)) -> bool {
+        let ei = self.get_index(key)
+        if ei < 0 { return false }
+        let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
+        var vs = (vp + ei * 8) as __MapValSlot[V]
+        f(mut vs.val)
+        true
+    }
+
+    /// Returns the key at insertion index `idx`. For keys that own memory, use `for_each`.
     pub fn key_at(self, idx: i64) -> K {
         assert idx >= 0 && idx < self.count, "IndexMap.key_at index out of bounds"
         let kp = __mem.load_i64(__mem.ptr_of(self.keys_buf), 0)
@@ -922,7 +946,7 @@ impl[K, V] IndexMap[K, V] {
         ks.key
     }
 
-    /// Returns the value at insertion index `idx`.
+    /// Returns the value at insertion index `idx`. For values that own memory, use `for_each`.
     pub fn val_at(self, idx: i64) -> V {
         assert idx >= 0 && idx < self.count, "IndexMap.val_at index out of bounds"
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
@@ -940,7 +964,7 @@ impl[K, V] IndexMap[K, V] {
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
         let ks = (kp + ei * 8) as __MapKeySlot[K]
         let vs = (vp + ei * 8) as __MapValSlot[V]
-        let out_val = vs.val
+        let out_val = take vs.val
         __mem.drop_if_str(ks.key)
         var j = ei
         while j + 1 < self.count {

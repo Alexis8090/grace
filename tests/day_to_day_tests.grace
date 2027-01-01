@@ -1438,3 +1438,12 @@ test "soundness: DBM bounds and div0 proofs are invalidated on mutation, branche
 }
 
 
+test "assert reads a condition that starts with parentheses" {
+    let a = 3
+    assert (a + 1) == 4
+    assert (a * 2) == 6, "with a message"
+    assert (a == 3) && a != 4
+    assert (a == 3), "only parentheses"
+    assert(a == 3, "call form")
+    assert(a == 3)
+}

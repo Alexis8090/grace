@@ -88,7 +88,8 @@ impl HttpServer {
         h2.warmup()
         let scfg = TlsServerConfig.from_pem(cert_pem, key_pem, "h2,http/1.1")
         if !scfg.is_valid() { return false }
-        __rt.http_set_tls_hook(self, __http_tls_conn_entry, scfg)
+        // The server keeps it: a type that addresses are cast to has no destructor
+        __rt.http_set_tls_hook(self, __http_tls_conn_entry, __mem.ptr_of(scfg) as TlsServerConfig)
         true
     }
 

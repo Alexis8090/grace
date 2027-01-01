@@ -344,6 +344,22 @@ pub fn grace_buf_reserve(v: i64, extra: i64, elem_sz: i64) {
     __mem.store_i64(v, 16, new_cap)
 }
 
+/// Takes element `i` out of the buffer. The elements after it move down by one.
+pub fn grace_buf_close(v: i64, i: i64, elem_sz: i64) {
+    let last = __mem.load_i64(v, 8) - 1
+    let p = __mem.load_i64(v, 0) + i * elem_sz
+    if i < last { __mem.memmove(p, p + elem_sz, (last - i) * elem_sz) }
+    __mem.store_i64(v, 8, last)
+}
+
+/// Takes element `i` out of the buffer. The last element takes its place.
+pub fn grace_buf_swap_close(v: i64, i: i64, elem_sz: i64) {
+    let last = __mem.load_i64(v, 8) - 1
+    let data = __mem.load_i64(v, 0)
+    if i < last { __mem.memcpy(data + i * elem_sz, data + last * elem_sz, elem_sz) }
+    __mem.store_i64(v, 8, last)
+}
+
 pub fn grace_buf_resize_zeroed(v: i64, new_len: i64, elem_sz: i64) {
     if v == 0 || new_len < 0 { return }
     var esz: i64 = elem_sz

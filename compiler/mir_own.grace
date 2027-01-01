@@ -979,6 +979,20 @@ fn own_bb_nulls_slot_after(
     is_exit_bb
 }
 
+// Whether load `iid` takes the value out of its slot, which is cleared right after
+fn own_moves_out(m: MirMod, iid: i64) -> bool {
+    var zero: i64 = -2
+    var cur = m.in_next[iid]
+    while cur >= 0 {
+        let op = m.in_op[cur]
+        if op == MOP_CONST_I64 && m.in_imm[cur] == 0 { zero = m.in_dst[cur] }
+        else if op == MOP_COPY && m.in_a[cur] == zero { zero = m.in_dst[cur] }
+        else if op != MOP_CONST_I64 { return op == MOP_STORE && m.in_imm[cur] == 0 && m.in_a[cur] == m.in_a[iid] && m.in_b[cur] == zero }
+        cur = m.in_next[cur]
+    }
+    false
+}
+
 fn own_check_uaf_double_free(
     m: MirMod,
     fname: str,
@@ -3379,7 +3393,7 @@ fn own_check_fn(
                 } else if has_free && op == MOP_LOAD && m.in_imm[iid] == 0 {
                     let la = if m.in_a[iid] >= 0 { v2l[m.in_a[iid]] } else { -1 }
                     if la >= 0 && lv_alloca[la] >= 0 && lv_alloca_off[la] == 0 {
-                        lv_from_slot[ldst] = lv_alloca[la]
+                        lv_from_slot[ldst] = if own_moves_out(m, iid) { -1 } else { lv_alloca[la] }
                     }
                 }
             }

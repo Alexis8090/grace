@@ -20,8 +20,6 @@ use compiler.derive.{expand_derives_and_comptime, expand_comptime_for_post_mono}
 use compiler.mono.*
 use compiler.effects_lower.*
 use compiler.checker.*
-use compiler.wasm_codegen.*
-use compiler.mir_wasm.{wasm_wrap_component}
 use compiler.incr_cache.*
 use compiler.native.*
 use compiler.native_cache.{CheckStats, check_cache_path, check_cache_restore, check_cache_store, check_cache_fast_restore, check_cache_fast_store}
@@ -1027,40 +1025,17 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
 
     // Standalone Wasm exports have no browser host or UI startup.
     if is_wasm {
-        let src = fs.read_text(path)
-        let mod_node = parse_program(path, src)
-        expand_derives_and_comptime(mod_node)
-        let mono_errs = mono_module(mod_node)
-        expand_comptime_for_post_mono(mod_node)
-        effects_lower_module(mod_node)
-        chk_apply_pkg_ast(pkg_ast)
-        let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
-        let rendered = diag_render_all(src, path)
-        if str.len(rendered) > 0 { io.eprint(rendered) }
-        if errs > 0 { return 1 }
-        effects_finalize_for_codegen()
-        let core_wasm = wasm_emit_module(mod_node)
-        let werr = wasm_last_error()
-        if str.len(werr) > 0 {
-            io.eprintln(werr)
-            return 1
-        }
-        let wasm = if emit_component { wasm_wrap_component(core_wasm, mod_node, fs.path_stem(path)) } else { core_wasm }
+        let world = fs.path_stem(path)
         if str.len(out_path) == 0 {
-            out_path = str.concat(fs.path_stem(path), if emit_component { ".component.wasm" } else { ".wasm" })
+            out_path = str.concat(world, if emit_component { ".component.wasm" } else { ".wasm" })
         }
-        let parent = fs.path_parent(out_path)
-        if str.len(parent) > 0 { let _ = fs.mkdir_all(parent) }
-        if !fs.write_bytes(out_path, wasm) {
-            io.eprintln(str.concat("error: cannot write ", out_path))
-            return 1
-        }
+        if !wasm_compile(path, fs.read_text(path), out_path, opt_level, checked_arith, if emit_component { world } else { "" }) { return 1 }
         let dt = time.now_ns() - t0
         var sb = StringBuilder.with_capacity(96)
         sb.push_str(if emit_component { "built wasm32-component -> " } else { "built wasm32 -> " })
         sb.push_str(out_path)
         sb.push_str(" (")
-        sb.push_i64(wasm.len())
+        sb.push_i64(fs.file_size(out_path))
         sb.push_str(" B in ")
         sb.push_str(format_ms_tenths(dt))
         sb.push_str(")")
@@ -1253,7 +1228,7 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
         }
     }
 
-    // 2. Compile any Wasm32 browser islands with direct pure-Grace Wasm emitter (zero clang/wasm-ld!)
+    // 2. Compile any Wasm32 browser islands with the standalone target
     let islands_src = fs.path_join(site_dir, "islands")
     let islands_out = fs.path_join(out_dir, "islands")
     var island_count: i64 = 0
@@ -1266,42 +1241,21 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
             let fname = files.get(i)
             if str.ends_with(fname, ".grace") {
                 let ipath = fs.path_join(islands_src, fname)
-                let isrc = fs.read_text(ipath)
-                let imod = parse_program(ipath, isrc)
-                expand_derives_and_comptime(imod)
-                let imono_errs = mono_module(imod)
-                expand_comptime_for_post_mono(imod)
-                effects_lower_module(imod)
-                if !chk_apply_pkg_policy(pkg_find_root(ipath)) { return 1 }
-                let ierrs = if imono_errs > 0 { diag_error_count() } else { check_module(imod) }
-                if ierrs > 0 {
-                    io.eprint(diag_render_all(isrc, ipath))
-                    return 1
-                }
-                effects_finalize_for_codegen()
-                let wbytes = wasm_emit_module(imod)
-                let werr = wasm_last_error()
-                if str.len(werr) > 0 {
-                    io.eprintln(str.concat("wasm island error in ", str.concat(ipath, str.concat(": ", werr))))
-                    return 1
-                }
                 let stem = fs.path_stem(fname)
                 let dest = fs.path_join(islands_out, str.concat(stem, ".wasm"))
-                if !fs.write_bytes(dest, wbytes) {
-                    io.eprintln(str.concat("error writing ", dest))
-                    return 1
-                }
+                if !wasm_compile(ipath, fs.read_text(ipath), dest, 1, false, "") { return 1 }
+                let wbytes = fs.file_size(dest)
                 var ln = StringBuilder.with_capacity(96)
                 ln.push_str("  island  ")
                 ln.push_str(ipath)
                 ln.push_str(" -> ")
                 ln.push_str(dest)
                 ln.push_str(" (")
-                ln.push_i64(wbytes.len())
+                ln.push_i64(wbytes)
                 ln.push_str(" B)")
                 println(ln.finish())
                 island_count += 1
-                island_bytes += wbytes.len()
+                island_bytes += wbytes
             }
             i += 1
         }

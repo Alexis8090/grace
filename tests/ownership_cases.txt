@@ -1,0 +1,373 @@
+// Who owns what, and when it is dropped: one program per row. `tests/ownership_tests.grace` runs them.
+// `D` counts how many were made and dropped, and complains when one that is gone is read. Every accepted
+// program has to drop each exactly once. Shared helpers come first, then the rows, columns separated by ` ## `:
+//   ok, or the error ## statements (`pb`, `mut ps` and `pw` are parameters) ## declarations (optional)
+use std.str
+use std.prelude.{Option}
+struct D { id: i64, p: i64 }
+static mut g_made: i64 = 0
+static mut g_n: i64 = 0
+static mut acc: i64 = 0
+impl D { fn __drop(mut self) { ck(self); g_n += 1; self.p = 1 } }
+@noinline fn ck(d: D) { if d.p != d.id * 7 + 3 { println("BAD " + str.from_i64(d.id) + " " + str.from_i64(d.p)); } }
+struct S { d: D, k: i64 }
+struct H { e: E }
+struct W { v: Vec[D] }
+struct G[T] { x: T }
+enum E { None0, One(D), Two(D, Vec[D]) }
+@noinline fn mk(id: i64) -> D { g_made += 1; D { id: id, p: id * 7 + 3 } }
+@noinline fn rd(d: D) { ck(d); acc += d.id }
+@noinline fn rdv(v: Vec[D]) { for x in v { rd(x) } }
+@noinline fn rds(s: S) { rd(s.d) }
+@noinline fn rdw(w: W) { rdv(w.v) }
+@noinline fn rdt(t: (D, i64)) { rd(t.0) }
+@noinline fn rde(e: E) { match e { .One(d) => rd(d), .Two(d, v) => { rd(d); rdv(v) }, .None0 => {} } }
+@noinline fn rdo(o: Option[D]) { match o { .Some(d) => rd(d), .None => {} } }
+@noinline fn rdg(g: G[D]) { rd(g.x) }
+@noinline fn rdx(x: Vec[Vec[D]]) { for v in x { rdv(v) } }
+@noinline fn tk(take d: D) -> D { d }
+@noinline fn eat(take d: D) { rd(d) }
+@noinline fn eatv(take v: Vec[D]) { rdv(v) }
+@noinline fn wrap(take d: D) -> S { S { d: d, k: 2 } }
+@noinline fn unwrap(take s: S) -> D { s.d }
+@noinline fn seto(mut o: Option[D]) { o = Option.Some(mk(44)) }
+@noinline fn sete(mut e: E) { e = E.One(mk(45)) }
+@noinline fn eato(take o: Option[D]) { rdo(o) }
+@noinline fn setd(mut s: S) { s.d = mk(40) }
+@noinline fn swp(mut s: S, take d: D) -> D { let old = s.d; s.d = d; old }
+@noinline fn clr(mut v: Vec[D]) { v.clear() }
+@noinline fn add(mut v: Vec[D]) { for i in 0..9 { v.push(mk(50 + i)) } }
+@noinline fn popd(mut v: Vec[D]) -> D { if v.len() > 0 { v.pop() } else { mk(60) } }
+@noinline fn mkv(n: i64) -> Vec[D] { var v: Vec[D] = Vec.new(); for i in 0..n { v.push(mk(70 + i)) }; v }
+@noinline fn take1(take o: Option[D]) -> D { match o { .Some(d) => d, .None => mk(80) } }
+@noinline fn fa(f: fn() -> D) -> D { f() }
+struct V { d: D, e: D }
+@noinline fn rdh(h: H) { rde(h.e) }
+@noinline fn rdv2(v: V) { rd(v.d); rd(v.e) }
+@noinline fn pd(s: S) -> D of(s) { s.d }
+@noinline fn fst(v: Vec[D]) -> D of(v) { v[0] }
+@noinline fn pv(w: W) -> Vec[D] of(w) { w.v }
+@noinline fn ph(h: H) -> E of(h) { h.e }
+@noinline fn vw(s: S) -> V of(s) { V { d: s.d, e: mk(90) } }
+@noinline fn seth(mut h: H) { h.e = E.One(mk(91)) }
+@noinline fn c(i: i64) -> bool { (acc + i) % 2 == 0 }
+// ---
+error[cannot_move_borrowed] ## let x2 = if c(27) { mkv(0) } else { [mk(1)] }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = [mk(1)]\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = mkv(3)\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x1 = mk(1)\nlet x2 = [x1]\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x1 = mk(1)\nlet x2 = if c(27) { mkv(1) } else { [x1] }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x1 = mk(1)\nlet x2 = if c(27) { mkv(1) } else { [mk(2)] }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = if c(27) { mkv(1) } else { mkv(2) }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = { mkv(2) }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = match c(1) { true => mkv(1), _ => [mk(2)] }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = if c(27) { [mk(1)] } else { [mk(2)] }\nps.d = x2[0]
+error[cannot_move_borrowed] ## let x2 = if c(27) { [mk(1)] } else { [mk(2)] }\nlet q = S { d: x2[0], k: 1 }\neat(q.d)
+error[cannot_move_borrowed] ## let x1 = [mk(2)]\nlet x8 = V { d: mk(1), e: if c(172) { mk(173) } else { x1[0] } }
+error[cannot_move_borrowed] ## let x1 = { let x2 = [mk(2)]; x2 }\nlet x8 = V { d: mk(1), e: if c(172) { mk(173) } else { x1[0] } }
+error[cannot_move_borrowed] ## let x1 = mkv(1)\nlet x8 = V { d: mk(1), e: if c(172) { mk(173) } else { x1[0] } }
+error[cannot_move_borrowed] ## let x1 = { [mk(2)] }\nlet x8 = V { d: mk(1), e: x1[0] }
+error[cannot_move_borrowed] ## let x1 = { let x2 = [mk(2)]; x2 }\nlet x8 = V { d: mk(1), e: x1[0] }
+error[cannot_move_borrowed] ## let x1 = { let x2 = [mk(2)]; x2 }\nps.d = x1[0]
+error[cannot_move_borrowed] ## let x1 = { let x2: Vec[D] = [mk(2)]; x2 }\nps.d = x1[0]
+error[borrowed_value_escape] ## let x2 = [mk(2)]\nlet x1 = x2\nps.d = x1[0]
+error[cannot_move_borrowed] ## let x1 = Option.Some([mk(2)])\nmatch x1 { .Some(v) => { ps.d = v[0] }, .None => {} }
+error[cannot_move_borrowed] ## let x1 = ([mk(2)], 1)\nps.d = x1.0[0]
+error[cannot_move_borrowed] ## let (v, n) = ([mk(2)], 1)\nps.d = v[0]
+error[cannot_move_borrowed] ## let f = || [mk(2)]\nlet v = f()\nps.d = v[0]
+error[cannot_move_borrowed] ## let x1: (Vec[D], i64) = ([mk(2)], 1)\nps.d = x1.0[0]
+error[cannot_move_borrowed] ## let x1: (Vec[D], i64) = ([mk(2)], 1)\nlet y = x1.0\nps.d = y[0]
+error[cannot_move_borrowed] ## let (v, n): (Vec[D], i64) = ([mk(2)], 1)\nps.d = v[0]
+error[cannot_move_borrowed] ## let x1 = (mkv(1), 1)\nlet y = x1.0\nps.d = y[0]
+error[cannot_move_borrowed] ## let x1 = (mkv(1), 1)\nps.d = x1.0[0]
+error[cannot_move_borrowed] ## let (v, n) = (mkv(1), 1)\nps.d = v[0]
+error[cannot_move_borrowed] ## let f = || mkv(1)\nlet v = f()\nps.d = v[0]
+error[cannot_move_borrowed] ## let f = || -> Vec[D] { mkv(1) }\nlet v = f()\nps.d = v[0]
+error[cannot_move_borrowed] ## let f = || mkv(1)\nps.d = f()[0]
+error[cannot_move_borrowed] ## let m = [[mk(1)], [mk(2)]]\nps.d = m[0][0]
+error[cannot_move_borrowed] ## let m = [[mk(1)], [mk(2)]]\nfor r in m { ps.d = r[0] }
+error[cannot_move_borrowed] ## let m = [([mk(1)], 2)]\nps.d = m[0].0[0]
+error[cannot_move_borrowed] ## let m = [([mk(1)], 2)]\nlet (v, n) = m[0]\nps.d = v[0]
+ok ## let x = mk(1)\nlet f = move || rd(x)\nf()
+ok ## let x = mk(1)\nlet f = move || rd(x)\nlet g = f\ng()
+ok ## let x = mk(1)\nrun_39(move || x.id) ## @noinline fn run_39(f: fn() -> i64) { acc += f() }
+ok ## let x = mk(1)\nrun_40(|| x.id) ## @noinline fn run_40(f: fn() -> i64) { acc += f() }
+ok ## for i in 0..3 { let x = mk(i); let f = move || x.id; acc += f() }
+ok ## var x = mk(1)\nlet f = move || rd(x)\nx = mk(2)\nf()\nrd(x)
+ok ## var x = mk(1)\nlet f = move || rd(x)\nf()\nx = mk(2)\nrd(x)
+error[use_after_move] ## let x = mk(1)\nrun2_44(move || x.id)\nfor i in 0..3 { let y = mk(i); run2_44(move || y.id); run2_44(|| y.id) } ## @noinline fn run_44(f: fn() -> i64) { acc += f() }\n@noinline fn run2_44(f: fn() -> i64) { run_44(f); let g = f; acc += g() }
+ok ## let x = mk(1)\nlet f = move || x.id\nif acc == 0 { run_45(f) }\nrun_45(f)\nacc += f() ## @noinline fn run_45(f: fn() -> i64) { acc += f() }
+ok ## let x = mk(1)\nif acc == 0 { run_46(move || x.id) } ## @noinline fn run_46(f: fn() -> i64) { acc += f() }
+ok ## let x2 = if c(97) { W { v: [mk(1)] } } else { W { v: pv(pw) } }\nrdw(x2)
+ok ## let x2 = if c(97) { W { v: mkv(1) } } else { W { v: pv(pw) } }\nrdw(x2)
+ok ## let x2 = if c(97) { S { d: mk(1), k: 2 } } else { S { d: pb, k: 1 } }\nrds(x2)
+ok ## let x2 = match c(97) { true => W { v: [mk(1)] }, _ => W { v: pv(pw) } }\nrdw(x2)
+ok ## let x2 = if c(97) { if c(98) { S { d: mk(1), k: 2 } } else { S { d: pb, k: 1 } } } else { let y = mk(3); S { d: y, k: 1 } }\nrds(x2)
+ok ## var x2 = if c(97) { S { d: mk(1), k: 2 } } else { S { d: pb, k: 1 } }\nrds(x2)\nx2 = if c(96) { S { d: pb, k: 2 } } else { S { d: mk(5), k: 1 } }\nrds(x2)
+ok ## rds(if c(97) { S { d: mk(1), k: 2 } } else { S { d: pb, k: 1 } })\nfor i in 0..3 { let q = if c(i) { V { d: mk(1), e: pb } } else { V { d: pb, e: mk(4) } }; rdv2(q) }
+ok ## rds(if c(97) { S { d: mk(1), k: 2 } } else { S { d: pb, k: 1 } })
+ok ## for i in 0..3 { let q = if c(i) { V { d: mk(1), e: pb } } else { V { d: pb, e: mk(4) } }; rdv2(q) }
+ok ## let q = if c(1) { V { d: mk(1), e: pb } } else { V { d: pb, e: mk(4) } }\nrdv2(q)
+ok ## for i in 0..3 { let q = if c(i) { V { d: mk(1), e: pb } } else { V { d: mk(4), e: pb } }; rdv2(q) }
+ok ## for i in 0..3 { let q = V { d: mk(1), e: pb }; rdv2(q) }
+ok ## for i in 0..3 { rdv2(V { d: mk(1), e: pb }) }
+ok ## rds(S { d: pb, k: 1 })
+ok ## rds(if c(97) { S { d: mk(1), k: 2 } } else { S { d: mk(3), k: 1 } })
+ok ## let x5 = { let x6 = E.One(mk(74)); { let x7 = take x6; take x7 } }
+ok ## let x5 = { let x6 = E.One(mk(74)); { let x7 = take x6; x7 } }
+ok ## let x5 = { let x6 = E.One(mk(74)); take x6 }
+ok ## let x5 = { let x6 = E.One(mk(74)); { take x6 } }
+ok ## let x5 = { let x6 = E.One(mk(74)); { x6 } }
+ok ## let x5 = { let x6 = mk(74); { let x7 = x6; x7 } }
+ok ## let x5 = { { let x7 = mk(3); take x7 } }
+ok ## let x5 = { { let x7 = E.One(mk(3)); take x7 } }
+ok ## let x5 = { { let x7 = E.One(mk(3)); x7 } }
+ok ## let x5 = { let y = 1; { let x7 = E.One(mk(3)); take x7 } }\nrde(x5)
+ok ## let x5 = { let x6 = mk(74); { let x7 = take x6; x7 } }
+ok ## let x5 = { let x6 = mk(74); let x7 = take x6; x7 }
+ok ## let x5 = { let x6 = mk(74); let x7 = x6; x7 }
+ok ## let x6 = mk(74)\nlet x5 = { let x7 = take x6; x7 }
+ok ## let x5 = { let x6 = mk(74); if c(1) { let x7 = take x6; x7 } else { x6 } }
+ok ## let x6 = mk(74)\n{ let x7 = take x6; rd(x7) }
+ok ## let x5 = { let x6 = mk(74); { let x7 = tk(x6); x7 } }
+ok ## var x3: S = S { d: mk(1), k: 1 }\nlet x5: S = S { d: mk(1), k: 1 }\nx3.d = x5.d
+ok ## var x3: S = S { d: mk(1), k: 1 }\nlet x5: S = S { d: mk(1), k: 1 }\nx3.d = x5.d\nrds(x3)
+ok ## let x3: S = S { d: mk(1), k: 1 }\nlet x6 = if c(82) { x3.d } else { mk(3) }
+ok ## let x3: S = S { d: mk(1), k: 1 }\nlet x1: Vec[D] = [mk(1)]\nlet x6 = if c(82) { x3.d } else { x1[0] }
+ok ## let x3: S = S { d: mk(1), k: 1 }\nlet x6 = if c(82) { x3.d } else { if c(88) { mk(2) } else { x3.d } }
+ok ## var x3: D = mk(22)\nx3 = x3
+ok ## var x3: D = mk(22)\nx3 = x3\nlet x5 = || x3.id; acc += x5()
+ok ## var x1: D = mk(1)\nx1 = x1\nlet x4: G[D] = G[D] { x: x1 }
+ok ## var x2 = G[D] { x: mk(8) }\nx2 = G[D] { x: if c(114) { mk(115) } else { x2.x } }
+ok ## var x2 = G[D] { x: mk(8) }\nx2 = G[D] { x: x2.x }
+ok ## let x3: D = mk(12)\ntake x3
+ok ## let x3: D = mk(12)\ntake x3\nrd(mk(2))
+ok ## var x1: W = W { v: [mk(1)] }\nlet x2: Vec[Vec[D]] = [if c(7) { x1.v } else { x1.v }]
+ok ## var x1: W = W { v: [mk(1)] }\nx1 = W { v: [mk(4)] }\nlet x2: Vec[Vec[D]] = [x1.v]
+ok ## let x3 = { let x4 = mk(3); mk(39) }\nlet _ = take x3
+ok ## let x3 = mk(39)\nlet _ = take x3
+ok ## let x3 = mk(39)\nlet _ = x3
+ok ## let x2: E = E.None0\nlet x3 = { let x5 = match x2 { .One(q) => q, .Two(q, w) => q, .None0 => mk(38) }; mk(39) }
+ok ## var x3: D = mk(22)\nx3 = mk(3)\nlet x5 = || x3.id; acc += x5()
+ok ## var x3: D = mk(22)\nlet x5 = || x3.id; acc += x5()\nx3 = mk(3)\nrd(x3)
+error[use_after_move] ## var x3: D = mk(22)\nlet x5 = || x3.id\nx3 = mk(3)\nacc += x5()
+ok ## var x1: D = mk(1)\nx1 = mk(3)\nlet x4: G[D] = G[D] { x: x1 }
+ok ## var x1: D = mk(1)\nx1 = x1\neat(x1)
+error[use_after_move] ## let x3 = mkv(2)\nlet x5 = || x3.len()\neatv(x3)\nacc += x5()
+error[use_after_move] ## var x3 = mkv(2)\nlet x5 = || x3.len()\nx3 = mkv(3)\nacc += x5()
+error[use_after_move] ## var w = W { v: mkv(2) }\nfor x in w.v { rd(x); w.v = mkv(1) }
+ok ## var w = W { v: mkv(2) }\nfor x in w.v { rd(x) }\nw.v = mkv(1)
+error[use_after_move] ## var v = mkv(2)\nfor x in v { rd(x); v = mkv(1) }
+error[use_after_move] ## var v = mkv(2)\nfor x in v { rd(x); v.clear() }
+ok ## var w = W { v: mkv(2) }\nmatch w.v.len() { 0 => {}, _ => { w.v = mkv(1) } }
+ok ## var w = H { e: E.One(mk(1)) }\nmatch w.e { .One(d) => rd(d), _ => {} }\nw.e = E.None0
+error[use_after_move] ## var w = H { e: E.One(mk(1)) }\nmatch w.e { .One(d) => { w.e = E.None0; rd(d) }, _ => {} }
+error[cannot_move_borrowed] ## var w = H { e: E.One(mk(1)) }\nw.e = match w.e { .One(d) => E.Two(d, mkv(1)), _ => E.None0 }
+ok ## var w = H { e: E.One(mk(1)) }\nw.e = match w.e { .One(d) => E.One(mk(3)), _ => E.None0 }
+ok ## var w = H { e: E.One(mk(1)) }\nrde(w.e)\nw.e = E.None0
+ok ## let w = H { e: E.None0 }\nlet w2 = H { e: E.One(mk(2)) }
+ok ## var w = H { e: E.One(mk(1)) }\nmatch w.e { .One(d) => { w.e = E.None0 }, _ => {} }
+ok ## let w = H { e: E.One(mk(3)) }\nlet w2 = H { e: E.One(mk(2)) }
+ok ## var w = H { e: E.One(mk(3)) }\nw.e = E.One(mk(2))
+ok ## let w = Hh_118 { eee: E.None0 }\nlet w2 = Hh_118 { eee: E.One(mk(2)) } ## struct Hh_118 { eee: E }
+ok ## let x1 = (mk(1), 1)\nlet x6 = take x1
+ok ## let x1: (D, i64) = (mk(1), 1)\nlet x6: (D, i64) = take x1
+ok ## let x1 = (mk(1), 1)\nlet x6 = x1
+ok ## let x1 = (mk(1), 1)\nrdt(take x1)
+ok ## let x1 = G[D] { x: mk(3) }\nvar x3 = x1.x\nx3 = x3
+ok ## let x1 = G[D] { x: mk(3) }\nvar x3 = x1.x
+ok ## let x1 = S { d: mk(3), k: 1 }\nvar x3 = x1.d\nx3 = x3
+ok ## let x1 = S { d: mk(3), k: 1 }\nvar x3 = x1.d\nx3 = mk(4)
+ok ## let x1: D = mk(1)\nlet x2: D = x1\nlet x4: (D, i64) = (x2, 1)\nif c(77) {\nrd(x2)\n}
+ok ## let x1: D = mk(1)\nlet x2: D = x1\nlet x4: (D, i64) = (x2, 1)
+ok ## let x1: D = mk(1)\nlet x2: D = x1\nlet x4: S = S { d: x2, k: 1 }
+ok ## let x1: D = mk(1)\nlet x2: D = x1\nlet x4: S = S { d: x2, k: 1 }\nrd(x2)
+ok ## let x1: D = mk(1)\nlet x2: D = x1\nlet x4: S = S { d: x2, k: 1 }\nrd(x1)
+ok ## let x1 = G[D] { x: mk(2) }\nvar x3 = x1.x\nx3 = x3
+ok ## let x1 = G[D] { x: { let x2 = mk(1); mk(2) } }
+ok ## let x1 = S { d: { let x2 = mk(1); mk(2) }, k: 1 }
+ok ## rd(g_135()) ## @noinline fn g_135() -> D { let s = wrap(mk(1)); s.d }
+ok ## let b = g_136()\nrdv(b.v) ## struct B_136 { n: bool, v: Vec[D] }\nstruct R_136 { q: B_136, r: B_136 }\n@noinline fn mkr_136() -> R_136 { var q = B_136 { n: true, v: Vec.with_capacity(3) }; var r = B_136 { n: true, v: mkv(1) }; var ql = q.v; ql.push(mk(3)); if ql.len() == 0 { q.n = false }; R_136 { q: q, r: r } }\n@noinline fn g_136() -> B_136 { let s = mkr_136(); s.q }
+ok ## let b = mkr_137()\nrdv(b.q.v) ## struct B_137 { n: bool, v: Vec[D] }\nstruct R_137 { q: B_137, r: B_137 }\n@noinline fn mkr_137() -> R_137 { var q = B_137 { n: true, v: Vec.with_capacity(3) }; var r = B_137 { n: true, v: mkv(1) }; var ql = q.v; ql.push(mk(3)); if ql.len() == 0 { q.n = false }; R_137 { q: q, r: r } }
+ok ## let b = mkr_138()\nrdv(b.v) ## struct B_138 { n: bool, v: Vec[D] }\n@noinline fn mkr_138() -> B_138 { var q = B_138 { n: true, v: Vec.with_capacity(3) }; var ql = q.v; ql.push(mk(3)); q }
+ok ## var x = mk(1)\nfor i in 0..3 { let s = wrap(mk(2)); x = s.d }\nrd(x)
+error[cannot_move_borrowed] ## var x = mk(1)\nfor i in 0..3 { let s = wrap(mk(2)); let q = s.d; x = q }\nrd(x)
+ok ## var x = mk(1)\nfor i in 0..3 { let s = wrap(mk(2)); x = if c(i) { s.d } else { mk(4) } }\nrd(x)
+ok ## var x = mk(1)\nfor i in 0..3 { let s = (mk(2), 3); x = s.0 }\nrd(x)
+error[use_after_move] ## var x = mk(1)\nlet s = wrap(mk(2))\nx = s.d\nrd(x)\nrds(s)
+ok ## let s = wrap(mk(2))\nvar x = mk(1)\nx = s.d\nrd(x)\nrds(s)
+error[cannot_move_borrowed] ## var x = mk(1)\nfor i in 0..3 { let v = mkv(2); x = v[0] }\nrd(x)
+error[cannot_move_borrowed] ## var x = mk(1)\nfor i in 0..3 { let v = mkv(2); for y in v { x = y } }\nrd(x)
+ok ## var x = mk(1)\nfor i in 0..3 { let v = Option.Some(mk(3)); match v { .Some(y) => { x = y }, .None => {} } }\nrd(x)
+ok ## var x = mk(1)\nfor i in 0..3 { let v = Option.Some(mk(3)); if v is .Some(y) { x = y } }\nrd(x)
+error[dangling_ref_escape] ## var x = mk(1)\nfor i in 0..3 { let s = wrap(mk(2)); x = pick_149(s) }\nrd(x) ## @noinline fn pick_149(s: S) -> D of(s) { s.d }
+error[cannot_move_borrowed] ## var x = mk(1)\nfor i in 0..3 { let s = wrap(mk(2)); let q = s; x = q.d }\nrd(x)
+ok ## var x: Vec[D] = mkv(1)\nfor i in 0..3 { let s = W { v: mkv(2) }; x = s.v }\nrdv(x)
+ok ## let o = Option.Some(S { d: mk(1), k: 2 })\nmatch o { .Some(y) => eat(y.d), .None => {} }
+ok ## let o = Option.Some(S { d: mk(1), k: 2 })\nmatch o { .Some(y) => { let t = (y.d, 1); rd(t.0) }, .None => {} }
+ok ## let o = Option.Some(mk(1))\nmatch o { .Some(y) => { let t = [y]; rdv(t) }, .None => {} }
+ok ## let o = Option.Some(mk(1))\nmatch o { .Some(y) => { let f = move || eat(y); f() }, .None => {} }
+ok ## let o = Option.Some(mk(1))\nvar w = mk(3)\nmatch o { .Some(y) => { w = y }, .None => {} }\nrd(w)
+error[use_after_move] ## let o = Option.Some(mk(1))\nvar w = mk(3)\nmatch o { .Some(y) => { w = y }, .None => {} }\nrd(w)\nrdo(o)
+ok ## var t = (mk(1), 2)\nt.0 = mk(3)\nrd(t.0)
+ok ## let d = mk(1)\ng_159(d) ## @noinline fn g_159(d: D) { let t = (d, mk(4)); rd(t.1) }
+ok ## let d = mk(1)\ng_160(d) ## @noinline fn g_160(d: D) { let t = (if c(1) { d } else { mk(6) }, mk(4)); rd(t.1); rd(t.0) }
+ok ## let d = mk(1)\ng_161(d) ## @noinline fn g_161(d: D) { let (a, b) = (d, mk(4)); rd(a); rd(b) }
+ok ## let d = mk(1)\ng_162(d) ## @noinline fn g_162(d: D) { rdt((d, 4)) }
+ok ## let x1: D = mk(1)\nlet x2: D = x1\nlet x4: (D, i64) = (x2, 1)\nrd(x2)\nrd(x1)
+error[not_iterable] ## let x = S { d: mk(1), k: 1 }\nfor y in x { println("a") }
+error[not_iterable] ## for y in 5 { println("a") }
+error[not_iterable] ## let o: Option[i64] = Option.Some(3)\nfor y in o { println("a") }
+ok ## var s = wrap(mk(1))\ng_167(mut s) ## @noinline fn g_167(mut s: S) { eat(take s.d); s.d = mk(5) }
+error[partial_move_hole] ## var s = wrap(mk(1))\ng_168(mut s) ## @noinline fn g_168(mut s: S) { eat(take s.d) }
+error[partial_move_hole] ## var s = wrap(mk(1))\ng_169(mut s) ## @noinline fn g_169(mut s: S) { eat(s.d) }
+error[cannot_move_borrowed] ## var s = wrap(mk(1))\ng_170(s) ## @noinline fn g_170(s: S) { eat(take s.d) }
+error[partial_move_hole] ## var s = wrap(mk(1))\ng_171(mut s) ## @noinline fn g_171(mut s: S) { if c(1) { eat(s.d); return }; rd(s.d) }
+error[partial_move_hole] ## var s = wrap(mk(1))\ng_172(mut s) ## @noinline fn g_172(mut s: S) { let x = take s.d; if c(1) { return }; s.d = x }
+ok ## var s = wrap(mk(1))\ng_173(mut s) ## @noinline fn g_173(mut s: S) { let t = (s.d, 1); rd(t.0) }
+ok ## var s = wrap(mk(1))\nrd(g_174(mut s)) ## @noinline fn g_174(mut s: S) -> D { let t = s.d; s.d = mk(3); t }
+ok ## let d = mk(1)\nlet q = g_175(d)\nrd(q.e)\nlet p = P_175 { d: mk(2), e: mk(4) } ## struct P_175 { d: D, e: D }\n@noinline fn g_175(d: D) -> P_175 of(d) { P_175 { d: d, e: mk(3) } }
+ok ## let d = mk(1)\nlet q = g_176(d)\nrd(q.e)\nlet p = P_176 { d: mk(2), e: mk(4) } ## struct P_176 { d: D, e: D }\n@noinline fn g_176(d: D) -> P_176 of(d) { let s = P_176 { d: d, e: mk(3) }; s }
+ok ## let d = mk(1)\nfor i in 0..3 { let q = g_177(d); rd(q.e) }\nrd(g_177(d).d)\ng_177(d)\nlet p = P_177 { d: mk(2), e: mk(4) } ## struct P_177 { d: D, e: D }\n@noinline fn g_177(d: D) -> P_177 of(d) { var s = P_177 { d: d, e: mk(3) }; if c(1) { return P_177 { d: d, e: mk(7) } }; s.e = mk(8); s }
+ok ## let d = mk(1)\nlet q = h_178(d)\nrd(q.e)\nlet p = P_178 { d: mk(2), e: mk(4) } ## struct P_178 { d: D, e: D }\n@noinline fn g_178(d: D) -> P_178 of(d) { P_178 { d: d, e: mk(3) } }\n@noinline fn h_178(d: D) -> P_178 of(d) { let q = g_178(d); rd(q.e); if c(2) { return g_178(d) }; q }
+error[mixed_ownership] ## let d = mk(1)\nlet q = g_179(d)\nrd(q.e) ## struct P_179 { d: D, e: D }\n@noinline fn g_179(d: D) -> P_179 of(d) { if c(1) { return P_179 { d: d, e: d } }; P_179 { d: d, e: mk(3) } }
+ok ## let d = mk(1)\nvar q = P_180 { d: mk(5), e: mk(6) }\nfor i in 0..3 { q = g_180(d); rd(q.e) }\nq = P_180 { d: mk(5), e: mk(6) } ## struct P_180 { d: D, e: D }\n@noinline fn g_180(d: D) -> P_180 of(d) { P_180 { d: d, e: mk(3) } }
+ok ## let d = mk(1)\nlet q = if c(1) { g_181(d) } else { P_181 { d: mk(5), e: mk(6) } }\nrd(q.e) ## struct P_181 { d: D, e: D }\n@noinline fn g_181(d: D) -> P_181 of(d) { P_181 { d: d, e: mk(3) } }
+ok ## let d = mk(1)\nvar q = g_182(d)\nst_182(mut q)\nq.e = mk(9)\nrd(q.e) ## struct P_182 { d: D, e: D }\n@noinline fn g_182(d: D) -> P_182 of(d) { P_182 { d: d, e: mk(3) } }\n@noinline fn st_182(mut p: P_182) { p.e = mk(8) }
+error[cannot_replace_borrowed] ## let d = mk(1)\nvar q = g_183(d)\nst_183(mut q)\nrd(q.d) ## struct P_183 { d: D, e: D }\n@noinline fn g_183(d: D) -> P_183 of(d) { P_183 { d: d, e: mk(3) } }\n@noinline fn st_183(mut p: P_183) { p.d = mk(8) }
+ok ## var v = V { d: mk(1), e: mk(2) }\ng_184(mut v)\nrdv2(v) ## @noinline fn g_184(mut s: V) { let t = s.d; s.d = s.e; s.e = t }
+ok ## let q = { let s = V { d: mk(1), e: mk(2) }; s }\nrd(q.d)
+ok ## let d = mk(1)\ng_186(d) ## struct P_186 { d: D, e: D }\n@noinline fn g_186(d: D) { let q = { let s = P_186 { d: d, e: mk(3) }; s }; rd(q.e) }
+error[cannot_move_borrowed] ## var x3: S = S { d: mk(1), k: 1 }\nx3 = S { d: pd(x3), k: 1 }\nrds(x3)
+error[cannot_move_borrowed] ## var x3: S = S { d: mk(1), k: 1 }\nx3 = same_188(x3)\nrds(x3) ## @noinline fn same_188(s: S) -> S of(s) { s }
+error[cannot_move_borrowed] ## let d = mk(1)\ng_189(d) ## @noinline fn g_189(d: D) { var s = V { d: d, e: mk(7) }; for i in 0..3 { s = V { d: d, e: s.e } }; rd(s.e) }
+ok ## let d = mk(1)\ng_190(d) ## @noinline fn g_190(d: D) { var s = S { d: mk(7), k: 1 }; if c(1) { s = S { d: d, k: 2 } }; rd(s.d) }
+ok ## let d = mk(1)\ng_191(d) ## @noinline fn g_191(d: D) { var s = V { d: d, e: mk(7) }; for i in 0..3 { s = V { d: d, e: mk(i) }; rd(s.e) }; rd(s.e) }
+ok ## let d = mk(1)\ng_192(d) ## @noinline fn g_192(d: D) { var s = V { d: d, e: mk(7) }; for i in 0..3 { if c(i) { s = V { d: d, e: mk(i) } } else { s = V { d: mk(3), e: mk(i) } }; rd(s.e) }; rd(s.e) }
+ok ## let d = wrap(mk(1))\ng_193(d) ## struct Z_193 { d: D, nx_193: Option[D] }\n@noinline fn nx_193(s: S) -> S of(s) { s }\n@noinline fn g_193(s: S) { var cur = s; for i in 0..3 { cur = nx_193(cur) }; rds(cur) }
+ok ## var x1: V = V { d: mk(2), e: mk(1) }\nx1 = V { d: fa(|| mk(28)), e: pb }
+ok ## var x1: V = V { d: mk(2), e: mk(1) }\nx1 = V { d: mk(28), e: pb }
+ok ## var x1: V = V { d: mk(2), e: mk(1) }\nx1 = V { d: mk(28), e: pd(ps) }
+ok ## var x3: W = W { v: [mk(97)] }\nx3 = W { v: if c(111) { x3.v } else { pw.v } }
+ok ## var x3: W = W { v: [mk(97)] }\nx3 = W { v: x3.v }
+ok ## let x1: Vec[D] = [mk(18)]\nvar x2 = W { v: { let x3 = [mk(1)]; x1 } }\nx2 = pw
+ok ## let x1: Vec[D] = [mk(18)]\nvar x2 = W { v: x1 }\nx2 = pw
+ok ## var x2 = W { v: [mk(3)] }\nx2 = pw
+ok ## var x2 = mk(3)\nx2 = pb
+error[cannot_replace_borrowed] ## var x1: (D, i64) = if c(1) { (pd(ps), 1) } else { (swp(mut ps, mk(9)), 1) }\nx1.0 = mk(37)
+error[cannot_move_borrowed] ## var x2 = mk(3)\nlet q = x2\nx2 = q\nrd(x2)\nrd(q)
+ok ## var x2 = mk(3)\nlet q = x2\nx2 = pb\nrd(x2)\nrd(q)
+error[cannot_move_borrowed] ## g_206() ## struct N_206 { d: D, nx: Option[D] }\nstruct L_206 { n: V, k: i64 }\n@noinline fn g_206() { var a = V { d: mk(1), e: mk(2) }; let q = a.d; a = V { d: mk(4), e: q }; rd(a.e) }
+error[cannot_move_borrowed] ## var n = N_207 { d: mk(1), nx: Option.Some(N_207 { d: mk(2), nx: Option.Some(N_207 { d: mk(3), nx: Option.None }) }) }\nfor i in 0..2 { match n.nx { .Some(x) => { n = x }, .None => {} } }\nrd(n.d) ## struct N_207 { d: D, nx: Option[N_207] }
+ok ## var n = N_208 { d: mk(1), nx: N_208 { d: mk(2), nx: N_208 { d: mk(3), nx: 0 as N_208 } } }\nfor i in 0..2 { n = n.nx }\nrd(n.d) ## struct N_208 { d: D, nx: N_208 }
+ok ## var a = mk(1)\nvar b = mk(2)\nlet t = a\na = b\nb = t\nrd(a)\nrd(b)
+ok ## var a = mk(1)\nfor i in 0..3 { let t = a; a = mk(i); rd(t) }\nrd(a)
+ok ## let w = Q_211 { d: mk(1), n: 1 } ## static mut g_q_211: i64 = 0\nstruct Q_211 { d: D, n: i64 }\nimpl Q_211 { fn __drop(mut self) { g_q_211 += 1; rd(self.d) } }
+ok ## let w = mk(1)\nlet q = Q_212 { d: w, n: 1 } ## static mut g_q_212: i64 = 0\nstruct Q_212 { d: D, n: i64 }\nimpl Q_212 { fn __drop(mut self) { g_q_212 += 1; rd(self.d) } }
+ok ## rq_213(Q_213 { d: pb, n: 1 })\nrq_213(Q_213 { d: pb, n: 2 }) ## struct Q_213 { d: D, n: i64 }\nimpl Q_213 { fn __drop(mut self) { if self.n == 1 { return }; rd(self.d) } }\n@noinline fn rq_213(q: Q_213) { rd(q.d) }
+ok ## let w = [Q_214 { d: mk(1), n: 1 }, Q_214 { d: mk(3), n: 1 }] ## struct Q_214 { d: D, n: i64 }\nimpl Q_214 { fn __drop(mut self) { let old = take self.d } }
+ok ## let w = [Q_215 { d: mk(1), n: 1 }, Q_215 { d: mk(3), n: 1 }] ## struct Q_215 { d: D, n: i64 }\nimpl Q_215 { fn __drop(take self) { rd(self.d) } }
+ok ## let w = R_216 { q: Q_216 { d: mk(1), v: [mk(2)] }, o: Option.Some(Q_216 { d: mk(4), v: [] }) }\nvar z = Q_216 { d: mk(6), v: [mk(7)] }\nz.d = mk(8)\nz = Q_216 { d: mk(9), v: [mk(10)] } ## struct Q_216 { d: D, v: Vec[D] }\nimpl Q_216 { fn __drop(mut self) { rdv(self.v) } }\nstruct R_216 { q: Q_216, o: Option[Q_216] }
+ok ## let q = vq_217(pb)\nrd(q.d) ## struct Q_217 { d: D, v: Vec[D] }\nimpl Q_217 { fn __drop(mut self) { rdv(self.v) } }\n@noinline fn vq_217(d: D) -> Q_217 of(d) { Q_217 { d: d, v: [mk(5)] } }
+error[cannot_move_borrowed] ## let x1 = mk(1)\nlet x2 = if c(27) { [mk(1)] } else { [x1] }\neat(x2[0])
+error[cannot_move_borrowed] ## var z = S { d: mk(3), k: 1 }\nlet x2: Vec[D] = [mk(1)]\nz.d = x2[0]
+ok ## var h = Option.Some(N_220 { d: mk(1), nx: Option.Some(N_220 { d: mk(2), nx: Option.None }) })\nacc += len_220(h)\nrd(pop_220(mut h))\nacc += len_220(h) ## struct N_220 { d: D, nx: Option[N_220] }\n@noinline fn len_220(n: Option[N_220]) -> i64 { match n { .Some(x) => 1 + len_220(x.nx), .None => 0 } }\n@noinline fn pop_220(mut h: Option[N_220]) -> D { match h { .Some(n) => { h = Option.None; n.d }, .None => mk(9) } }
+ok ## var h = Option.Some(N_221 { d: mk(1), nx: Option.Some(N_221 { d: mk(2), nx: Option.None }) })\nfor i in 0..3 { match h { .Some(n) => { rd(n.d); h = n.nx }, .None => {} } } ## struct N_221 { d: D, nx: Option[N_221] }
+ok ## var h = Option.Some(N_222 { d: mk(1), nx: Option.Some(N_222 { d: mk(2), nx: Option.None }) })\nfor i in 0..3 { match h { .Some(n) => { h = n.nx; eat(n.d) }, .None => {} } } ## struct N_222 { d: D, nx: Option[N_222] }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { x = Option.None; rd(y) }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { x = Option.None; rd(y); eat(y) }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { rdo(x); x = Option.None; eat(y) }, .None => {} }
+ok ## rd(g_226(Option.Some(mk(3)))) ## @noinline fn g_226(take x: Option[D]) -> D { match x { .Some(y) => { rdo(x); y }, .None => mk(4) } }
+ok ## rd(g_227(Option.Some(mk(3)))) ## @noinline fn g_227(take x: Option[D]) -> D { match x { .Some(y) => { rd(y); return y }, .None => mk(4) } }
+error[cannot_move_borrowed] ## let x2 = [mk(10)]\nlet x11 = S { d: unwrap(S { d: x2[0], k: 1 }), k: 1 }
+error[cannot_move_borrowed] ## let x2 = [mk(10)]\nlet x11 = unwrap(S { d: x2[0], k: 1 })
+error[use_after_move] ## let x2 = mk(3)\nlet x11 = S { d: unwrap(S { d: x2, k: 1 }), k: 1 }\nrd(x2)
+ok ## let d = mk(1)\ng_231(d)\nlet p = P_231 { d: mk(2) } ## struct P_231 { d: D }\n@noinline fn g_231(d: D) { let s = P_231 { d: d }; rd(s.d) }
+ok ## let d = mk(1)\ng_232(d)\nlet p = P_232 { d: mk(2), e: mk(4) } ## struct P_232 { d: D, e: D }\n@noinline fn g_232(d: D) { let s = P_232 { d: d, e: mk(3) }; rd(s.d); rd(s.e) }
+ok ## let d = mk(1)\ng_233(d)\nlet p = P_233 { d: mk(2), e: mk(4) } ## struct P_233 { d: D, e: D }\n@noinline fn g_233(d: D) { let s = P_233 { d: if c(3) { d } else { mk(7) }, e: mk(3) }; rd(s.d); rd(s.e) }
+ok ## let d = mk(1)\ng_234(d)\nlet p = P_234 { d: mk(2), e: mk(4) } ## struct P_234 { d: D, e: D }\n@noinline fn g_234(d: D) { var s = P_234 { d: d, e: mk(3) }; s.e = mk(4); rd(s.d); rd(s.e) }
+ok ## let d = mk(1)\ng_235(d)\nlet p = P_235 { d: mk(2), e: mk(4) } ## struct P_235 { d: D, e: D }\n@noinline fn rp_235(p: P_235) { rd(p.d); rd(p.e) }\n@noinline fn g_235(d: D) { rp_235(P_235 { d: d, e: mk(3) }) }
+ok ## let d = mk(1)\ng_236(d)\nlet q = Q_236 { p: P_236 { d: mk(2), e: mk(3) }, v: mkv(2) } ## struct P_236 { d: D, e: D }\nstruct Q_236 { p: P_236, v: Vec[D] }\n@noinline fn rp_236(p: Q_236) { rd(p.p.d); rd(p.p.e); rdv(p.v) }\n@noinline fn g_236(d: D) { rp_236(Q_236 { p: P_236 { d: d, e: mk(3) }, v: mkv(2) }); let q = Q_236 { p: P_236 { d: d, e: mk(3) }, v: mkv(2) }; rp_236(q) }
+ok ## let d = mk(1)\ng_237(d)\nlet p = P_237 { d: mk(2), e: mk(4) } ## struct P_237 { d: D, e: D }\n@noinline fn g_237(d: D) { for i in 0..3 { let s = P_237 { d: d, e: mk(3) }; if c(i) { continue }; rd(s.d); rd(s.e) } }
+ok ## let d = mk(1)\ng_238(d)\nlet p = P_238 { d: mk(2), e: mk(4) } ## struct P_238 { d: D, e: D }\n@noinline fn g_238(d: D) { let s = P_238 { d: d, e: mk(3) }; let t = s; rd(t.d) }
+ok ## let d = mk(1)\ng_239(d)\nlet p = P_239 { d: mk(2), e: mk(4) } ## struct P_239 { d: D, e: D }\n@noinline fn g_239(d: D) { var s = P_239 { d: d, e: mk(3) }; rd(s.e); s = P_239 { d: mk(8), e: mk(9) }; rd(s.d) }
+error[mixed_ownership] ## let d = mk(1)\nlet q = g_240(d)\nrd(q.p.e)\nlet p = P_240 { d: mk(2), e: mk(4) } ## struct P_240 { d: D, e: D }\nstruct Q_240 { p: P_240, v: Vec[D] }\n@noinline fn g_240(d: D) -> Q_240 of(d) { let s = P_240 { d: d, e: mk(3) }; Q_240 { p: s, v: mkv(1) } }
+error[dangling_ref_escape] ## let x1 = { let x2 = S { d: mk(9), k: 1 }; S { d: pd(x2), k: 1 } }\nrds(x1)
+error[dangling_ref_escape] ## let x1 = { let x2 = S { d: mk(9), k: 1 }; pd(x2) }\nrd(x1)
+error[dangling_ref_escape] ## let x1 = { let x2 = S { d: mk(9), k: 1 }; (pd(x2), 1) }\nrdt(x1)
+error[dangling_ref_escape] ## let x1 = { let x2 = S { d: mk(9), k: 1 }; let y = S { d: pd(x2), k: 1 }; y }\nrds(x1)
+ok ## let x1 = { let x2 = S { d: mk(9), k: 1 }; S { d: x2.d, k: 1 } }\nrds(x1)
+error[dangling_ref_escape] ## let x1 = { let x2 = S { d: mk(9), k: 1 }; vw(x2) }\nrdv2(x1)
+error[mixed_ownership] ## rds(f_247()) ## @noinline fn f_247() -> S { let x2 = S { d: mk(9), k: 1 }; S { d: pd(x2), k: 1 } }
+error[dangling_ref_escape] ## let x1 = if acc == 0 { let x2 = S { d: mk(9), k: 1 }; S { d: pd(x2), k: 1 } } else { S { d: mk(1), k: 1 } }\nrds(x1)
+error[dangling_ref_escape] ## var x1 = S { d: mk(8), k: 1 }\n{ let x2 = S { d: mk(9), k: 1 }; x1 = S { d: pd(x2), k: 1 } }\nrds(x1)
+ok ## var x = Option.Some(mk(1))\nfor i in 0..2 { match x { .Some(y) => { if acc == 0 { acc += 1; continue }; eat(y); break }, .None => {} } }
+error[use_after_move] ## var x = Option.Some(mk(1))\nfor i in 0..1 { match x { .Some(y) => { if acc == 0 { break }; eat(y); break }, .None => {} } }\nrdo(x)
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { if acc == 0 { eat(y); x = Option.None } }, .None => {} }\nrdo(x)
+error[use_after_move] ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { if acc == 1 { x = Option.None; eat(y) } }, .None => {} }\nrdo(x)
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { if acc == 1 { x = Option.None; eat(y) } else { rdo(x) } }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { x = Option.None; rdo(x); eat(y) }, .None => {} }\nrdo(x)
+error[use_after_move] ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { seto(mut x); rd(y) }, .None => {} }
+error[use_after_move] ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { seto(mut x); eat(y) }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { for i in 0..2 { rd(y); x = Option.None } }, .None => {} }
+ok ## let z = match Option.Some(S { d: mk(3), k: 1 }) { .Some(s) => pd(s), .None => mk(1) }\nrd(z)
+ok ## var x = S { d: mk(3), k: 1 }\nmatch x { s => { x = S { d: mk(4), k: 1 }; rds(s) } }
+ok ## var x = (mk(3), 1)\nmatch x { (s, n) => { x = (mk(4), 1); rd(s) } }
+ok ## var x = Option.Some(mk(1))\nif x is .Some(y) { x = Option.None; rd(y) }
+ok ## var x = Option.Some(mk(1))\nif x is .Some(y) { x = Option.None; eat(y) }
+ok ## var x = Option.Some(mk(1))\nwhile x is .Some(y) { if y.id > 3 { x = Option.None } else { x = Option.Some(mk(y.id + 1)) } ; rd(y) }
+ok ## var x = Option.Some(Option.Some(mk(1)))\nmatch x { .Some(y) => match y { .Some(z) => eat(z), .None => {} }, .None => {} }
+ok ## var x = Option.Some(E.One(mk(1)))\nmatch x { .Some(y) => match y { .One(z) => eat(z), _ => {} }, .None => {} }
+ok ## var x = Option.Some(E.One(mk(1)))\nmatch x { .Some(y) => { if acc == 1 { match y { .One(z) => eat(z), _ => {} } } }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { let z = y; x = Option.None; rd(z) }, .None => {} }
+ok ## var x = Option.Some(S { d: mk(1), k: 1 })\nmatch x { .Some(y) => { let z = y.d; x = Option.None; rd(z) }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(mut y) => { y = mk(2); rd(y) }, .None => {} }\nrdo(x)
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(mut y) => { y = mk(2); eat(y) }, .None => {} }
+error[use_after_move] ## var x = L_272 { o: Option.Some(mk(1)) }\nmatch x.o { .Some(y) => { x.o = Option.None; rd(y) }, .None => {} } ## struct L_272 { o: Option[D] }
+error[use_after_move] ## var x = L_273 { o: Option.Some(mk(1)) }\nmatch x.o { .Some(y) => { x.o = Option.None; eat(y) }, .None => {} } ## struct L_273 { o: Option[D] }
+error[use_after_move] ## var x = L_274 { o: Option.Some(mk(1)) }\nrd(g_274(mut x)) ## struct L_274 { o: Option[D] }\n@noinline fn g_274(mut x: L_274) -> D { match x.o { .Some(y) => { x.o = Option.None; y }, .None => mk(3) } }
+ok ## var x = Option.Some(mk(1))\nrd(g_275(mut x)) ## @noinline fn g_275(mut x: Option[D]) -> D { match x { .Some(y) => { x = Option.None; y }, .None => mk(3) } }
+ok ## var x = Option.Some(mk(1))\ng_276(mut x) ## @noinline fn g_276(mut x: Option[D]) { match x { .Some(y) => { x = Option.None; rd(y) }, .None => {} } }
+error[use_after_move] ## var w = P_277 { d: mk(1) }\nlet x = pick_277(w)\nw.d = mk(2)\nrd(x) ## struct P_277 { d: D }\n@noinline fn pick_277(s: P_277) -> D of(s) { s.d }\n@noinline fn setp_277(mut s: P_277) { s.d = mk(40) }\nstruct Q_277 { d: D, n: i64 }\nimpl Q_277 { fn __drop(mut self) { acc += 1 } }
+error[use_after_move] ## var w = P_278 { d: mk(1) }\nlet x = pick_278(w)\nsetp_278(mut w)\nrd(x) ## struct P_278 { d: D }\n@noinline fn pick_278(s: P_278) -> D of(s) { s.d }\n@noinline fn setp_278(mut s: P_278) { s.d = mk(40) }\nstruct Q_278 { d: D, n: i64 }\nimpl Q_278 { fn __drop(mut self) { acc += 1 } }
+error[use_after_move] ## var w = P_279 { d: mk(1) }\nlet x = pick_279(w)\nw = P_279 { d: mk(2) }\nrd(x) ## struct P_279 { d: D }\n@noinline fn pick_279(s: P_279) -> D of(s) { s.d }\n@noinline fn setp_279(mut s: P_279) { s.d = mk(40) }\nstruct Q_279 { d: D, n: i64 }\nimpl Q_279 { fn __drop(mut self) { acc += 1 } }
+ok ## var w = P_280 { d: mk(1) }\nlet x = S { d: w.d, k: 1 }\nw.d = mk(2)\nrd(x.d) ## struct P_280 { d: D }\n@noinline fn pick_280(s: P_280) -> D of(s) { s.d }\n@noinline fn setp_280(mut s: P_280) { s.d = mk(40) }\nstruct Q_280 { d: D, n: i64 }\nimpl Q_280 { fn __drop(mut self) { acc += 1 } }
+ok ## var w = P_281 { d: mk(1) }\nlet x = (w.d, 1)\nw.d = mk(2)\nrd(x.0) ## struct P_281 { d: D }\n@noinline fn pick_281(s: P_281) -> D of(s) { s.d }\n@noinline fn setp_281(mut s: P_281) { s.d = mk(40) }\nstruct Q_281 { d: D, n: i64 }\nimpl Q_281 { fn __drop(mut self) { acc += 1 } }
+ok ## let w = Q_282 { d: mk(1), n: 1 } ## struct P_282 { d: D }\n@noinline fn pick_282(s: P_282) -> D of(s) { s.d }\n@noinline fn setp_282(mut s: P_282) { s.d = mk(40) }\nstruct Q_282 { d: D, n: i64 }\nimpl Q_282 { fn __drop(mut self) { acc += 1 } }
+ok ## let w = mk(1)\nlet q = Q_283 { d: w, n: 1 } ## struct P_283 { d: D }\n@noinline fn pick_283(s: P_283) -> D of(s) { s.d }\n@noinline fn setp_283(mut s: P_283) { s.d = mk(40) }\nstruct Q_283 { d: D, n: i64 }\nimpl Q_283 { fn __drop(mut self) { acc += 1 } }
+error[cannot_move_borrowed] ## var v = [mk(1), mk(2)]\nfor x in v { let s = S { d: x, k: 1 }; rd(s.d) } ## struct P_284 { d: D }\n@noinline fn pick_284(s: P_284) -> D of(s) { s.d }\n@noinline fn setp_284(mut s: P_284) { s.d = mk(40) }\nstruct Q_284 { d: D, n: i64 }\nimpl Q_284 { fn __drop(mut self) { acc += 1 } }
+error[use_after_move] ## var s = P_285 { d: mk(1) }\ng_285(mut s) ## struct P_285 { d: D }\nstruct P2_285 { d: D }\n@noinline fn setp_285(mut s: P_285) { s.d = mk(40) }\n@noinline fn g_285(mut w: P_285) { let s = P2_285 { d: w.d }; w.d = mk(2); rd(s.d) }
+error[use_after_move] ## var s = P_286 { d: mk(1) }\ng_286(mut s) ## struct P_286 { d: D }\nstruct P2_286 { d: D }\n@noinline fn setp_286(mut s: P_286) { s.d = mk(40) }\n@noinline fn g_286(mut w: P_286) { let s = P2_286 { d: w.d }; setp_286(mut w); rd(s.d) }
+error[use_after_move] ## var s = P_287 { d: mk(1) }\nlet x = mkp_287(s)\nsetp_287(mut s)\nrd(x.d) ## struct P_287 { d: D }\nstruct P2_287 { d: D }\n@noinline fn setp_287(mut s: P_287) { s.d = mk(40) }\n@noinline fn mkp_287(w: P_287) -> P2_287 of(w) { P2_287 { d: w.d } }
+ok ## var s = P_288 { d: mk(1), e: mk(2) }\nlet x = mkp_288(s)\nsetp_288(mut s)\nrd(x.d) ## struct P_288 { d: D, e: D }\nstruct P2_288 { d: D }\n@noinline fn setp_288(mut s: P_288) { s.e = mk(40) }\n@noinline fn mkp_288(w: P_288) -> P2_288 of(w) { P2_288 { d: w.d } }
+error[use_after_move] ## var s = P_289 { v: [mk(1)] }\nlet x = first_289(s)\ns.v.clear()\nrd(x) ## struct P_289 { v: Vec[D] }\n@noinline fn first_289(w: P_289) -> D of(w) { w.v[0] }
+error[use_after_move] ## var s = [mk(1)]\nlet x = first_290(s)\nclr(mut s)\nrd(x) ## @noinline fn first_290(w: Vec[D]) -> D of(w) { w[0] }
+error[use_after_move] ## var s = [mk(1)]\nlet x = first_291(s)\ns.push(mk(2))\nrd(x) ## @noinline fn first_291(w: Vec[D]) -> D of(w) { w[0] }
+error[cannot_rebind_mut_handle] ## var x = S { d: mk(1), k: 1 }\ng_292(mut x)\nrds(x) ## @noinline fn g_292(mut x: S) { x = S { d: mk(2), k: 1 } }
+ok ## var x = Option.Some(mk(1))\nseto(mut x)\nrdo(x)
+error[cannot_rebind_mut_handle] ## var x = [mk(1)]\ng_294(mut x)\nrdv(x) ## @noinline fn g_294(mut x: Vec[D]) { x = [mk(4)] }
+error[cannot_rebind_mut_handle] ## var x = (mk(1), 1)\ng_295(mut x)\nrdt(x) ## @noinline fn g_295(mut x: (D, i64)) { x = (mk(4), 1) }
+error[cannot_rebind_mut_handle] ## var x = S { d: mk(1), k: 1 }\ng_296(mut x) ## @noinline fn g_296(mut x: S) { let z = x; x = S { d: mk(2), k: 1 }; rds(z) }
+error[cannot_rebind_mut_handle] ## var x = S { d: mk(1), k: 1 }\ng_297(mut x) ## @noinline fn g_297(mut x: S) { let z = x.d; x = S { d: mk(2), k: 1 }; rd(z) }
+ok ## var x = E.One(mk(1))\ng_298(mut x) ## @noinline fn g_298(mut x: E) { match x { .One(y) => { x = E.None0; eat(y) }, _ => {} } }
+error[cannot_move_borrowed] ## var x = E.One(mk(1))\ng_299(mut x)\nrde(x) ## @noinline fn g_299(mut x: E) { match x { .One(y) => { x = E.Two(y, [mk(3)]) }, _ => {} } }
+ok ## var x = Option.Some(E.One(mk(1)))\nmatch x { .Some(y) => { x = Option.None; match y { .One(z) => eat(z), _ => {} } }, .None => {} }
+ok ## var x = Option.Some(E.One(mk(1)))\nmatch x { .Some(y) => { match y { .One(z) => { x = Option.None; rd(z); eat(z) }, _ => {} } }, .None => {} }
+ok ## var x = Option.Some(E.Two(mk(1), [mk(2)]))\nmatch x { .Some(.Two(y, v)) => { x = Option.None; rd(y); eatv(v) }, _ => {} }
+ok ## var x = Option.Some(E.Two(mk(1), [mk(2)]))\nmatch x { .Some(.Two(y, v)) => { rd(y); if acc == 1 { x = Option.None; rd(y) }; eatv(v) }, _ => {} }
+ok ## var x = Option.Some(Option.Some(mk(1)))\nmatch x { .Some(.Some(y)) => { x = Option.None; rd(y) }, _ => {} }
+ok ## var x = Option.Some(Option.Some(mk(1)))\nmatch x { .Some(mut y) => { match y { .Some(z) => { y = Option.None; rd(z) }, _ => {} } }, _ => {} }\nmatch x { .Some(o) => rdo(o), .None => {} }
+ok ## var x = Option.Some(mk(1))\nlet .Some(y) = x else { return }\nrdo(x); rd(y)
+ok ## var x = Option.Some(mk(1))\nlet .Some(y) = x else { return }\neat(y)
+ok ## var x = Option.Some(mk(1))\nlet .Some(y) = x else { return }\nx = Option.None\nrd(y)
+ok ## let .Some(y) = Option.Some(mk(1)) else { return }\neat(y)
+ok ## let .Some(y) = Option.Some(mk(1)) else { return }\nrd(y)
+ok ## var x: Option[D] = Option.None\nmatch x { .Some(y) => { x = Option.None; rd(y) }, .None => {} }
+ok ## for i in 0..3 { var x = Option.Some(mk(1)); while x is .Some(y) && y.id < 4 { x = Option.Some(mk(y.id + 1)); rd(y) } }
+ok ## let b = mk(7)\nvar x = E.One(mk(1))\nlet f = match x { .One(y) => { x = E.None0; y }, _ => b }\nrd(f)
+ok ## var x = E.Two(mk(1), [mk(3)])\nmatch x { .Two(y, v) => { x = E.Two(mk(2), v); rd(y) }, _ => {} }\nrde(x)
+ok ## var x = E.Two(mk(1), [mk(3)])\nmatch x { .Two(y, v) => { x = E.One(y); rdv(v) }, _ => {} }\nrde(x)
+ok ## var x = E.Two(mk(1), [mk(3)])\ng_316(mut x); g_316(mut x)\nrde(x) ## @noinline fn g_316(mut x: E) { match x { .Two(y, v) => { x = E.One(mk(5)); eat(y); rdv(v) }, .One(y) => { x = E.Two(mk(6), []); rd(y) }, _ => {} } }
+ok ## var x = (mk(1), E.One(mk(2)))\nmatch x { (a, .One(b)) => { x = (mk(3), E.None0); rd(a); eat(b) }, _ => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { let f = || rd(y); x = Option.None; f() }, .None => {} }
+ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) if y.id == 1 => { x = Option.None; rd(y) }, .Some(y) => eat(y), .None => {} }

@@ -1151,6 +1151,12 @@ fn sql_sdup(s: str) -> str {
     str.concat(s, "")
 }
 
+fn sql_ints_clone(v: Vec[i64]) -> Vec[i64] {
+    var out = Vec[i64].with_capacity(v.len())
+    for x in v { out.push(x) }
+    out
+}
+
 fn sql_strvec_clone(v: StrVec) -> StrVec {
     var out = StrVec.with_capacity(v.len())
     var i: i64 = 0
@@ -1249,6 +1255,14 @@ struct SqlForeignKey {
     deferred: bool,
 }
 
+fn sql_fk_clone(src: SqlForeignKey) -> SqlForeignKey {
+    SqlForeignKey {
+        child_cols: sql_ints_clone(src.child_cols), keys: sql_strvec_clone(src.keys), child_col: src.child_col,
+        parent: sql_sdup(src.parent), parent_lower: sql_sdup(src.parent_lower), keys_lower: sql_strvec_clone(src.keys_lower),
+        on_delete: src.on_delete, on_update: src.on_update, deferred: src.deferred,
+    }
+}
+
 // A reverse link from the parent key to one referencing column. Rebuilt
 // lazily after schema changes, so unrelated writes do not scan the catalog.
 struct SqlFkAction {
@@ -1257,6 +1271,10 @@ struct SqlFkAction {
     fk: SqlForeignKey,
     target: i64,
     next: i64,
+}
+
+fn sql_fk_action_copy(a: SqlFkAction) -> SqlFkAction {
+    SqlFkAction { child: a.child, child_index: a.child_index, fk: (__mem.ptr_of(a.fk) as SqlForeignKey), target: a.target, next: a.next }
 }
 
 struct SqlIndexKey {
@@ -1268,6 +1286,15 @@ struct SqlIndexKey {
     ep: ExprPool,         // non-zero only for partial or expression indexes
     has_expr: bool,
     primary: bool,
+}
+
+// The expression pool is shared
+fn sql_index_key_clone(src: SqlIndexKey) -> SqlIndexKey {
+    SqlIndexKey {
+        cols: sql_ints_clone(src.cols), desc: sql_ints_clone(src.desc), coll: sql_ints_clone(src.coll),
+        exprs: sql_ints_clone(src.exprs), where_expr: src.where_expr, ep: (__mem.ptr_of(src.ep) as ExprPool),
+        has_expr: src.has_expr, primary: src.primary,
+    }
 }
 
 fn sql_index_key(primary: bool) -> SqlIndexKey {
@@ -2376,8 +2403,9 @@ fn sp_references(mut p: SqlParser, mut plan: SqlPlan, take columns: Vec[i64]) {
         if sp_eat_kw(mut p, "DEFERRED") { deferred = !nondef }
         else if !sp_eat_kw(mut p, "IMMEDIATE") { sp_err(mut p, "expected INITIALLY IMMEDIATE or DEFERRED"); return }
     }
+    let first = columns[0]
     plan.ddl_fks.push(SqlForeignKey {
-        child_cols: columns, keys: keys, child_col: columns[0], parent: parent, parent_lower: str.to_lower(parent),
+        child_cols: columns, keys: keys, child_col: first, parent: parent, parent_lower: str.to_lower(parent),
         keys_lower: lower, on_delete: on_delete, on_update: on_update, deferred: deferred,
     })
 }
@@ -2622,10 +2650,7 @@ fn sp_parse_table(mut p: SqlParser, mut plan: SqlPlan) {
                     if equal {
                         duplicate = true
                         if pk {
-                            plan.ddl_index_cols[j] = SqlIndexKey {
-                                cols: old.cols, desc: old.desc, coll: old.coll,
-                                exprs: old.exprs, where_expr: old.where_expr, ep: old.ep, has_expr: old.has_expr, primary: true,
-                            }
+                            plan.ddl_index_cols[j].primary = true
                         }
                         break
                     }
@@ -2708,7 +2733,7 @@ fn sp_parse_table(mut p: SqlParser, mut plan: SqlPlan) {
             pk_key.coll.push(if cc == 0 { COLL_BINARY } else { cc })
             var reordered = Vec[SqlIndexKey].with_capacity(plan.ddl_index_cols.len() + 1)
             reordered.push(pk_key)
-            for j in 0..plan.ddl_index_cols.len() { reordered.push(plan.ddl_index_cols[j]) }
+            for take key in plan.ddl_index_cols { reordered.push(key) }
             plan.ddl_index_cols = take reordered
         }
     }
@@ -2920,11 +2945,11 @@ fn sp_window_call(mut p: SqlParser, mut ep: ExprPool, name: str, code: i64, flag
 }
 
 fn sp_named_windows(mut p: SqlParser, mut ep: ExprPool) {
-    var windows = sp_windows(mut ep)
     while p.err == "" {
         let name = str.to_lower(sp_expect_ident(mut p))
         if !sp_eat_kw(mut p, "AS") { sp_err(mut p, "expected AS in WINDOW clause"); break }
         let spec = sp_window_spec(mut p, mut ep, true)
+        var windows = sp_windows(mut ep)
         windows.names.insert(name, windows.definitions.len())
         windows.definitions.push(SqlWindowSlot { spec: spec, expr: -1, filter: -1 })
         if !sp_eat(mut p, ST_COMMA) { break }
@@ -2943,12 +2968,12 @@ fn sp_resolve_window(mut p: SqlParser, windows: SqlWindows, mut spec: SqlWindowS
             sp_err(mut p, "cannot override inherited window specification")
             return
         }
-        spec.partition = base.partition
-        if spec.order.len() == 0 { spec.order = base.order; spec.desc = base.desc }
+        spec.partition = sql_ints_clone(base.partition)
+        if spec.order.len() == 0 { spec.order = sql_ints_clone(base.order); spec.desc = sql_ints_clone(base.desc) }
         if spec.direct {
             spec.unit = base.unit
-            spec.first = base.first
-            spec.last = base.last
+            spec.first = SqlWindowBound { direction: base.first.direction, expr: base.first.expr }
+            spec.last = SqlWindowBound { direction: base.last.direction, expr: base.last.expr }
             spec.exclude = base.exclude
         }
         spec.base = ""
@@ -3373,7 +3398,7 @@ fn sp_parse_trigger(mut p: SqlParser, mut plan: SqlPlan) {
     plan.trigger = SqlTrigger {
         name: name, name_lower: str.to_lower(name), table: table, table_lower: plan.table_name,
         sql: plan.sql, timing: timing, event: event, update_of: columns,
-        when_expr: predicate, ep: plan.ep, query_count: p.query_count, steps: steps,
+        when_expr: predicate, ep: (__mem.ptr_of(plan.ep) as ExprPool), query_count: p.query_count, steps: steps,
     }
 }
 
@@ -3502,11 +3527,12 @@ fn sp_parse_scoped(sql: str, internal: bool, trigger_scope: bool, edit: SqlRenam
                 }
                 if sp_eat_kw(mut p, "WHERE") { predicate = sp_parse_expr(mut p, mut plan.ep) }
             }
+            let untargeted = target.len() == 0
             plan.upserts.push(SqlUpsert {
                 target: target, target_exprs: target_exprs, target_coll: target_coll, target_where: target_where,
                 start: start, count: plan.upsert_set_cols.len() - start, predicate: predicate,
             })
-            if target.len() == 0 { break }
+            if untargeted { break }
         }
         plan.upsert_queries_end = plan.ep.queries.len()
         if sp_eat_kw(mut p, "RETURNING") {
@@ -4099,7 +4125,7 @@ fn db_new_empty(path: str, is_mem: bool, readonly: bool, auto_flush: bool) -> Sq
     }
 }
 
-fn db_get_or_parse_plan(mut db: Sqlite, sql: str) -> SqlPlan {
+fn db_get_or_parse_plan(mut db: Sqlite, sql: str) -> SqlPlan of(db) {
     let idx = db.stmt_cache_map.get_or(sql, -1)
     if hint.likely(idx >= 0 && idx < db.stmt_cache_plans.len()) {
         return db.stmt_cache_plans[idx].plan
@@ -4109,7 +4135,7 @@ fn db_get_or_parse_plan(mut db: Sqlite, sql: str) -> SqlPlan {
         plan_compile_fast_paths(db, mut plan)
         if db.stmt_cache_plans.len() < 512 {
             let nid = db.stmt_cache_plans.len()
-            db.stmt_cache_plans.push(SqlPlanSlot { plan: plan })
+            db.stmt_cache_plans.push(SqlPlanSlot { plan: (__mem.ptr_of(plan) as SqlPlan) })
             db.stmt_cache_map.insert(sql, nid)
         }
     }
@@ -4441,15 +4467,15 @@ fn db_loc_base(db: Sqlite, loc: i64) -> i64 {
     db.blk_cell_base[loc >> BLK_SHIFT] + (loc & BLK_MASK)
 }
 
-fn db_idx_make_check_row(db: Sqlite, tid: i64, base: i64, tags: Vec, vals: Vec) -> SqlCheckRow of(tags, vals) {
-    if base < 0 { return SqlCheckRow { tags: tags, vals: vals } }
-    let nc = db.tbl_col_count[tid]
+// The row that an index expression reads: the stored one at `base`, or the given values when there is none yet
+fn db_idx_make_check_row(db: Sqlite, tid: i64, base: i64, tags: Vec, vals: Vec) -> SqlCheckRow {
+    let nc = if base < 0 { tags.len() } else { db.tbl_col_count[tid] }
     var rtags = Vec.with_capacity(nc)
     var rvals = Vec.with_capacity(nc)
     for c in 0..nc {
         let at = base + c * BLK_SIZE
-        rtags.push(db.cell_tags[at])
-        rvals.push(db.cell_vals[at])
+        rtags.push(if base < 0 { tags[c] } else { db.cell_tags[at] })
+        rvals.push(if base < 0 { vals[c] } else { db.cell_vals[at] })
     }
     SqlCheckRow { tags: rtags, vals: rvals }
 }
@@ -4880,10 +4906,12 @@ fn db_compile_checks(mut db: Sqlite, plan: SqlPlan) -> i64 {
     var gen_roots = Vec.with_capacity(plan.ddl_gen_order.len())
     for c in plan.ddl_gen_order { gen_roots.push(plan.ddl_gen_exprs[c]) }
     let id = db.checks.len()
-    db.checks.push(SqlChecks {
+    let checks = SqlChecks {
         roots: plan.ddl_checks, labels: plan.ddl_check_names,
         gen_cols: plan.ddl_gen_order, gen_roots: gen_roots, ctx: ctx,
-    })
+    }
+    // The plan is kept as long as the database
+    db.checks.push(__mem.ptr_of(checks) as SqlChecks)
     id
 }
 
@@ -4909,7 +4937,7 @@ fn db_eval_generated(mut db: Sqlite, tid: i64, rid: i64, mut tags: Vec[i64], mut
     for i in 0..n { row.tags[i] = tags[i]; row.vals[i] = vals[i] }
     row.tags[n] = SQLITE_INT; row.vals[n] = rid
     if pkc >= 0 { row.tags[pkc] = SQLITE_INT; row.vals[pkc] = rid }
-    ctx.db = db
+    ctx.db = (__mem.ptr_of(db) as Sqlite)
     var out_t = Vec.zeroed(1)
     var ok = true
     for gi in 0..ng {
@@ -4973,7 +5001,7 @@ fn db_expand_generated_update(
 fn db_check_candidate(mut db: Sqlite, tid: i64, mode: i64) -> i64 {
     let checks = db.checks[db.tbl_checks[tid]]
     var ctx = checks.ctx
-    ctx.db = db
+    ctx.db = (__mem.ptr_of(db) as Sqlite)
     var status: i64 = 0
     var i: i64 = 0
     while i < checks.roots.len() {
@@ -5011,7 +5039,7 @@ fn db_check_insert(mut db: Sqlite, tid: i64, rid: i64, tags: Vec, vals: Vec, mod
 
 // UPDATE starts with a complete old row. Overlay every SET expression
 // before evaluating a constraint that may refer to several columns.
-fn db_check_stored(db: Sqlite, tid: i64, loc: i64) -> SqlCheckRow {
+fn db_check_stored(db: Sqlite, tid: i64, loc: i64) -> SqlCheckRow of(db) {
     var row = db.checks[db.tbl_checks[tid]].ctx.check_row
     let n = db.tbl_col_count[tid]
     let bid = loc >> BLK_SHIFT
@@ -5576,7 +5604,7 @@ fn db_fk_prepare_actions(mut db: Sqlite) {
                         let child_index = if fk.child_cols.len() > 1 { db_fk_tuple_index(db, tid, fk) }
                             else { db_fk_child_index(db, tid, fk.child_col) }
                         db.fk_actions.push(SqlFkAction {
-                            child: tid, child_index: child_index, fk: fk, target: target, next: db.fk_heads[parent],
+                            child: tid, child_index: child_index, fk: (__mem.ptr_of(fk) as SqlForeignKey), target: target, next: db.fk_heads[parent],
                         })
                         db.fk_heads[parent] = db.fk_actions.len() - 1
                     }
@@ -5845,7 +5873,8 @@ fn db_fk_fire(mut db: Sqlite, parent: i64, loc: i64, mark: i64) {
     let end = db.undo_op.len()
     var link = db.fk_heads[parent]
     while link >= 0 {
-        let edge = db.fk_actions[link]
+        // A trigger may rebuild the list
+        let edge = sql_fk_action_copy(db.fk_actions[link])
         link = edge.next
         let fk = edge.fk
         let action = if deleted { fk.on_delete } else { fk.on_update }
@@ -6389,10 +6418,10 @@ fn db_eval_col_default_plan(mut db: Sqlite, plan: SqlPlan, def_e: i64, aff: i64,
 
 fn db_register_dyn_default(mut db: Sqlite, plan: SqlPlan, def_e: i64) -> i64 {
     var dp = sql_plan_empty("")
-    dp.ep = plan.ep
+    dp.ep = (__mem.ptr_of(plan.ep) as ExprPool)
     dp.ddl_col_def_exprs.push(def_e)
     let id = db.def_pools.len()
-    db.def_pools.push(SqlPlanSlot { plan: dp })
+    db.def_pools.push(SqlPlanSlot { plan: (__mem.ptr_of(dp) as SqlPlan) })
     id
 }
 
@@ -6416,7 +6445,6 @@ fn db_shift_table_cols(mut db: Sqlite, tid: i64, cut: i64, delta: i64) {
             var fk = db.fks[fi]
             if fk.child_col > cut { fk.child_col = fk.child_col - 1 }
             for k in 0..fk.child_cols.len() { if fk.child_cols[k] > cut { fk.child_cols[k] = fk.child_cols[k] - 1 } }
-            db.fks[fi] = fk
         }
     } else {
         if db.tbl_pk_col[tid] >= cut { db.tbl_pk_col[tid] = db.tbl_pk_col[tid] + 1 }
@@ -6437,7 +6465,6 @@ fn db_shift_table_cols(mut db: Sqlite, tid: i64, cut: i64, delta: i64) {
             var fk = db.fks[fi]
             if fk.child_col >= cut { fk.child_col = fk.child_col + 1 }
             for k in 0..fk.child_cols.len() { if fk.child_cols[k] >= cut { fk.child_cols[k] = fk.child_cols[k] + 1 } }
-            db.fks[fi] = fk
         }
     }
 }
@@ -6612,7 +6639,7 @@ fn db_set_table_definition(mut db: Sqlite, tid: i64, sql: str, restore_checks: i
         }
     }
     for i in 0..definition.ddl_fks.len() {
-        db.fks[db.tbl_fk_start[tid] + i] = definition.ddl_fks[i]
+        db.fks[db.tbl_fk_start[tid] + i] = sql_fk_clone(definition.ddl_fks[i])
     }
     let program = if restore_checks == -2 { db_compile_checks(mut db, definition) } else { restore_checks }
     db.tbl_checks[tid] = program
@@ -6824,12 +6851,12 @@ fn db_source_shape(db: Sqlite, name: str, scope: SqlScope, depth: i64) -> SqlSha
                 memo = memo.next
             }
             memo = SqlCteShape { id: id, next: frame.shapes, shape: 0 as SqlShape }
-            frame.shapes = memo
+            frame.shapes = (__mem.ptr_of(memo) as SqlCteShape)
             let cte = frame.common.entries[id]
             var shape = db_query_shape(db, cte.query, frame, frame.parent, depth + 1,
                 if cte.recursive_start > 0 { memo } else { 0 as SqlCteShape })
             sql_rename_shape(mut shape, cte.columns)
-            memo.shape = shape
+            memo.shape = sql_shape_clone(shape)
             return shape
         }
         frame = frame.outer
@@ -6882,7 +6909,7 @@ fn db_query_shape(db: Sqlite, query: SqlPlan, outer: SqlScope, parent: EvalCtx, 
                 sql_rename_shape(mut seed, outer.common.entries[recursive.id].columns)
                 if seed.err != "" { return seed }
                 var current = recursive
-                current.shape = seed
+                current.shape = (__mem.ptr_of(seed) as SqlShape)
             }
         } else if term.rows.ncols != first.rows.ncols {
             return sql_shape_error("compound SELECT terms have different column counts")
@@ -6902,8 +6929,8 @@ fn db_query_shape(db: Sqlite, query: SqlPlan, outer: SqlScope, parent: EvalCtx, 
 
 fn db_term_shape(db: Sqlite, plan: SqlPlan, scope: SqlScope, parent: EvalCtx, depth: i64) -> SqlShape {
     var args = sql_params_new(0)
-    args.parent = parent
-    args.scope = scope
+    args.parent = (__mem.ptr_of(parent) as EvalCtx)
+    args.scope = (__mem.ptr_of(scope) as SqlScope)
     var ctx = eval_ctx_new(db, plan.ep, args)
     var sources = Vec[SqlShape].new()
     if plan.table_name != "" || plan.derived.len() != 0 {
@@ -6923,7 +6950,7 @@ fn db_term_shape(db: Sqlite, plan: SqlPlan, scope: SqlScope, parent: EvalCtx, de
                 if shape.err != "" { return shape }
                 sql_unique_columns(mut shape.rows)
                 sources.push(shape)
-                ctx.relations.push(SqlRowsSlot { rows: shape.rows })
+                ctx.relations.push(SqlRowsSlot { rows: sql_shared_rows(sources[sources.len() - 1].rows) })
                 tid = -sources.len()
             }
             ctx.tids.push(tid)
@@ -7292,10 +7319,11 @@ fn db_trigger_execute(mut db: Sqlite, row: SqlTriggerRow, id: i64) {
         db.last_rowid = previous_id
         db.last_changes = previous_changes
     }
-    let tr = db.triggers[id]
-    if !db_trigger_when(mut db, tr) { return }
-    for i in 0..tr.steps.len() {
-        var step = tr.steps[i].plan
+    if !db_trigger_when(mut db, db.triggers[id]) { return }
+    // A step may add triggers, which moves the list but not the steps of this one
+    let steps = (__mem.ptr_of(db.triggers[id].steps) as Vec[SqlPlanSlot])
+    for i in 0..steps.len() {
+        var step = steps[i].plan
         db_trigger_step(mut db, mut step)
         if db.last_code != SQLITE_OK { return }
     }
@@ -7379,7 +7407,8 @@ fn db_create_trigger(mut db: Sqlite, plan: SqlPlan) -> bool {
     }
     tr.table = if view >= 0 { db.views[view].plan.ddl_name } else { db.tbl_names.get(db_find_table(db, tr.table_lower)) }
     let id = db.triggers.len()
-    db.triggers.push(tr)
+    // The plan keeps the trigger too, and may run again
+    db.triggers.push((__mem.ptr_of(tr) as SqlTrigger))
     db.trigger_dropped.push(0)
     db.trigger_name_map.insert(tr.name_lower, id)
     db_log_undo(mut db, UNDO_TRIGGER, id, 1, 0, 0)
@@ -7414,7 +7443,7 @@ fn db_create_view(mut db: Sqlite, plan: SqlPlan) -> bool {
         return false
     }
     let id = db.views.len()
-    db.views.push(SqlPlanSlot { plan: plan })
+    db.views.push(SqlPlanSlot { plan: (__mem.ptr_of(plan) as SqlPlan) })
     db.view_hidden.push(0)
     db.view_names.insert(key, id)
     db_log_undo(mut db, UNDO_VIEW, id, 1, 0, 0)
@@ -7440,7 +7469,7 @@ fn db_view_rows(mut db: Sqlite, id: i64) -> SqliteRows {
     db.view_stack.push(id)
     defer { let _ = db.view_stack.pop() }
     let args = sql_query_bindings(view, sql_params_new(0))
-    db.view_runs.push(SqlViewRun { results: args.results })
+    db.view_runs.push(SqlViewRun { results: (__mem.ptr_of(args.results) as SqlMaterializations) })
     var rows = db_nested_query(mut db, view.view_query, args)
     if db.last_code != SQLITE_OK { return sqlite_rows_empty() }
     if view.target_cols.len() != 0 {
@@ -7527,7 +7556,7 @@ fn db_exec_create_table(mut db: Sqlite, plan: SqlPlan, raw_sql: str) -> bool {
     db.tbl_fk_start.push(db.fks.len())
     db.tbl_fk_count.push(plan.ddl_fks.len())
     i = 0
-    while i < plan.ddl_fks.len() { db.fks.push(plan.ddl_fks[i]); i += 1 }
+    while i < plan.ddl_fks.len() { db.fks.push(sql_fk_clone(plan.ddl_fks[i])); i += 1 }
     db.tbl_next_rowid.push(1)
     db.tbl_row_count.push(0)
     db.tbl_total_slots.push(0)
@@ -7638,7 +7667,7 @@ fn db_create_index_internal(mut db: Sqlite, idx_name: str, tid: i64, definition:
     db.idx_sql.push(str.trim(raw_sql))
     db.idx_dropped.push(0)
     db.idx_tid.push(tid)
-    db.idx_keys.push(definition)
+    db.idx_keys.push(sql_index_key_clone(definition))
     let heads = if definition.cols.len() > 1 || special { HashMap.with_capacity(db.tbl_row_count[tid] + 16) } else { 0 as HashMap }
     db.multi_heads.push(SqlRowIndex { entries: heads })
     db.idx_col.push(col)
@@ -8001,7 +8030,7 @@ fn sqlite_accept_record(
         // WITHOUT ROWID table B-tree record: [pk_cols..., non_pk_non_virtual_cols...]
         let pk_iid = db_without_rowid_pk(db, tid)
         if pk_iid < 0 { return false }
-        let pk_key = db.idx_keys[pk_iid]
+        let pk_key = (__mem.ptr_of(db.idx_keys[pk_iid]) as SqlIndexKey)
         let extra = db_without_rowid_extra_cols(db, tid, pk_key)
         let pkn = pk_key.cols.len()
         if tags.len() < pkn || tags.len() > pkn + extra.len() { return false }
@@ -9025,7 +9054,7 @@ fn sqlite_load_from_bytes(mut db: Sqlite, file: Bytes) -> bool {
     if file[20] != 0 {
         if file[20] != 12 { db.readonly = true }
         // Keep the source for exact snapshots, independent of the caller's buffer.
-        db.file_image = if db.is_memory { file.slice_copy(0, file.len()) } else { file }
+        db.file_image = if db.is_memory { file.slice_copy(0, file.len()) } else { (__mem.ptr_of(file) as Bytes) }
     }
     db.dirty = false
     db.last_rowid = 0
@@ -11473,14 +11502,14 @@ fn sql_take_cache(take v: Vec[SqlRowsSlot]) -> Vec[SqlRowsSlot] { v }
 
 fn sql_release_rows(mut rows: SqliteRows) {
     if rows.projection != 0 {
-        if rows.projection.affinity != 0 { let _types = sql_take_bytes(__mem.ptr_of(rows.projection.affinity) as Bytes); rows.projection.affinity = 0 as Bytes }
-        if rows.projection.collation != 0 { let _colls = sql_take_bytes(__mem.ptr_of(rows.projection.collation) as Bytes); rows.projection.collation = 0 as Bytes }
+        if rows.projection.affinity != 0 { let _types = sql_take_bytes(take rows.projection.affinity); rows.projection.affinity = 0 as Bytes }
+        if rows.projection.collation != 0 { let _colls = sql_take_bytes(take rows.projection.collation); rows.projection.collation = 0 as Bytes }
     }
-    if rows.col_names != 0 { let _names = sql_take_names(__mem.ptr_of(rows.col_names) as StrVec); rows.col_names = 0 as StrVec }
-    if rows.col_name_map != 0 { let _columns = sql_take_name_map(__mem.ptr_of(rows.col_name_map) as StrMap); rows.col_name_map = 0 as StrMap }
-    if rows.vals != 0 { let _values = sql_take_values(__mem.ptr_of(rows.vals) as Vec[i64]); rows.vals = 0 as Vec[i64] }
-    if rows.tags != 0 { let _tags = sql_take_bytes(__mem.ptr_of(rows.tags) as Bytes); rows.tags = 0 as Bytes }
-    if rows.slab != 0 { let _slab = sql_take_bytes(__mem.ptr_of(rows.slab) as Bytes); rows.slab = 0 as Bytes }
+    if rows.col_names != 0 { let _names = sql_take_names(take rows.col_names); rows.col_names = 0 as StrVec }
+    if rows.col_name_map != 0 { let _columns = sql_take_name_map(take rows.col_name_map); rows.col_name_map = 0 as StrMap }
+    if rows.vals != 0 { let _values = sql_take_values(take rows.vals); rows.vals = 0 as Vec[i64] }
+    if rows.tags != 0 { let _tags = sql_take_bytes(take rows.tags); rows.tags = 0 as Bytes }
+    if rows.slab != 0 { let _slab = sql_take_bytes(take rows.slab); rows.slab = 0 as Bytes }
 }
 
 fn sql_release_scope(scope: SqlScope) {
@@ -11499,14 +11528,14 @@ fn sql_release_results(mut results: SqlMaterializations) {
         if rows == 0 { continue }
         sql_release_rows(mut rows)
     }
-    if results.scans != 0 { let _scans = sql_take_scans(__mem.ptr_of(results.scans) as Vec[SqlScanSlot]); results.scans = 0 as Vec[SqlScanSlot] }
-    if results.stack != 0 { let _stack = sql_take_values(__mem.ptr_of(results.stack) as Vec[i64]); results.stack = 0 as Vec[i64] }
-    if results.dependencies != 0 { let _dependencies = sql_take_values(__mem.ptr_of(results.dependencies) as Vec[i64]); results.dependencies = 0 as Vec[i64] }
-    if results.epochs != 0 { let _epochs = sql_take_values(__mem.ptr_of(results.epochs) as Vec[i64]); results.epochs = 0 as Vec[i64] }
-    if results.checked != 0 { let _checked = sql_take_bytes(__mem.ptr_of(results.checked) as Bytes); results.checked = 0 as Bytes }
-    if results.affinities != 0 { let _aff = sql_take_bytes(__mem.ptr_of(results.affinities) as Bytes); results.affinities = 0 as Bytes }
-    if results.states != 0 { let _states = sql_take_bytes(__mem.ptr_of(results.states) as Bytes); results.states = 0 as Bytes }
-    if results.cache != 0 { let _cache = sql_take_cache(__mem.ptr_of(results.cache) as Vec[SqlRowsSlot]); results.cache = 0 as Vec[SqlRowsSlot] }
+    if results.scans != 0 { let _scans = sql_take_scans(take results.scans); results.scans = 0 as Vec[SqlScanSlot] }
+    if results.stack != 0 { let _stack = sql_take_values(take results.stack); results.stack = 0 as Vec[i64] }
+    if results.dependencies != 0 { let _dependencies = sql_take_values(take results.dependencies); results.dependencies = 0 as Vec[i64] }
+    if results.epochs != 0 { let _epochs = sql_take_values(take results.epochs); results.epochs = 0 as Vec[i64] }
+    if results.checked != 0 { let _checked = sql_take_bytes(take results.checked); results.checked = 0 as Bytes }
+    if results.affinities != 0 { let _aff = sql_take_bytes(take results.affinities); results.affinities = 0 as Bytes }
+    if results.states != 0 { let _states = sql_take_bytes(take results.states); results.states = 0 as Bytes }
+    if results.cache != 0 { let _cache = sql_take_cache(take results.cache); results.cache = 0 as Vec[SqlRowsSlot] }
 }
 
 // Resolving a reference to an outer row makes every intervening query
@@ -11522,18 +11551,22 @@ fn sql_note_outer(mut results: SqlMaterializations, owner: i64) {
     }
 }
 
+// A materialization stays in the cache and is read by everyone who asks for it
+@inline
+fn sql_shared_rows(rows: SqliteRows) -> SqliteRows { __mem.ptr_of(rows) as SqliteRows }
+
 // Independent expressions execute once per statement. A correlated
 // materialization belongs to a single outer evaluation. References to a
 // shared CTE inherit the evaluation in which the CTE was defined.
 fn sql_cached_rows(mut results: SqlMaterializations, id: i64, epoch: i64) -> SqliteRows {
     if results.states[id] != 2 { return 0 as SqliteRows }
     let dependency = results.dependencies[id]
-    if dependency == 0 { return results.cache[id].rows }
+    if dependency == 0 { return sql_shared_rows(results.cache[id].rows) }
     if results.epochs[id] == epoch {
         sql_note_outer(mut results, dependency - 1)
-        return results.cache[id].rows
+        return sql_shared_rows(results.cache[id].rows)
     }
-    var previous = results.cache[id].rows
+    var previous = sql_shared_rows(results.cache[id].rows)
     results.cache[id] = SqlRowsSlot { rows: 0 as SqliteRows }
     if results.scans[id].scan == 0 { sql_release_rows(mut previous) }
     results.states[id] = 0
@@ -11559,11 +11592,11 @@ fn ev_subquery(mut ctx: EvalCtx, e: i64, mode: i64) -> SqliteRows {
     var results = ctx.params.results
     let id = plan.query_id
     if results != 0 && id >= 0 && id < results.cache.len() {
-        if results.states[id] == 2 && results.dependencies[id] == 0 { return results.cache[id].rows }
+        if results.states[id] == 2 && results.dependencies[id] == 0 { return sql_shared_rows(results.cache[id].rows) }
         results.next_epoch += 1
     }
     var args = scoped_bindings(ctx.params, ctx.params.scope)
-    args.parent = ctx
+    args.parent = (__mem.ptr_of(ctx) as EvalCtx)
     args.epoch = if results != 0 { results.next_epoch } else { 0 }
     args.expr_id = id
     args.expr_mode = mode
@@ -11594,7 +11627,7 @@ fn db_nested_query(mut db: Sqlite, plan: SqlPlan, args: SqlParams) -> SqliteRows
         else { db_exec_select_general(mut db, plan, params) }
     if plan.common != 0 { sql_release_scope(params.scope) }
     results.depth -= 1
-    results.cache[id] = SqlRowsSlot { rows: rows }
+    results.cache[id] = SqlRowsSlot { rows: sql_shared_rows(rows) }
     results.states[id] = 2
     rows
 }
@@ -11610,7 +11643,7 @@ fn db_cte_rows(mut db: Sqlite, params: SqlParams, name: str) -> SqliteRows {
         let cached = sql_cached_rows(mut results, key, scope.epoch)
         if cached != 0 { return cached }
         var bound = scoped_bindings(params, scope)
-        bound.parent = scope.parent
+        bound.parent = (__mem.ptr_of(scope.parent) as EvalCtx)
         bound.epoch = scope.epoch
         // An outer CTE resolves names at its definition, even if an inner
         // WITH clause shadows one of its dependencies.
@@ -11620,7 +11653,7 @@ fn db_cte_rows(mut db: Sqlite, params: SqlParams, name: str) -> SqliteRows {
         if results.dependencies[key] != 0 {
             // Each cursor of a correlated CTE is evaluated independently.
             // A sibling may still be reading the earlier cursor's rows.
-            scope.local = SqlScopeRows { rows: rows, next: scope.local }
+            scope.local = SqlScopeRows { rows: sql_shared_rows(rows), next: (__mem.ptr_of(scope.local) as SqlScopeRows) }
             results.cache[key] = SqlRowsSlot { rows: 0 as SqliteRows }
             results.states[key] = 0
         }
@@ -11653,7 +11686,7 @@ fn db_recursive_entry(mut db: Sqlite, entry: SqlCte, params: SqlParams, consumer
     let rows = db_recursive_rows(mut db, entry, params, consumer)
     results.depth -= 1
     if consumer == 0 {
-        results.cache[key] = SqlRowsSlot { rows: rows }
+        results.cache[key] = SqlRowsSlot { rows: sql_shared_rows(rows) }
         results.states[key] = 2
     } else { results.states[key] = 0 }
     rows
@@ -11729,7 +11762,7 @@ fn ev_bind_source(mut ctx: EvalCtx, plan: SqlPlan, slot: i64, name: str, alias: 
 }
 
 @inline
-fn ev_relation(ctx: EvalCtx, tid: i64) -> SqliteRows {
+fn ev_relation(ctx: EvalCtx, tid: i64) -> SqliteRows of(ctx) {
     ctx.relations[-tid - 1].rows
 }
 
@@ -15792,10 +15825,10 @@ struct SqlRecursiveStep {
 fn sql_take_hash(take h: HashMap) -> HashMap { h }
 
 fn sql_free_queue(mut q: SqlWorkQueue) {
-    if q.heap != 0 { let _heap = sql_take_values(__mem.ptr_of(q.heap) as Vec[i64]); q.heap = 0 as Vec[i64] }
-    if q.seen != 0 { let _seen = sql_take_hash(__mem.ptr_of(q.seen) as HashMap); q.seen = 0 as HashMap }
-    if q.links != 0 { let _links = sql_take_values(__mem.ptr_of(q.links) as Vec[i64]); q.links = 0 as Vec[i64] }
-    if q.order != 0 { let _order = sql_take_values(__mem.ptr_of(q.order) as Vec[i64]); q.order = 0 as Vec[i64] }
+    if q.heap != 0 { let _heap = sql_take_values(take q.heap); q.heap = 0 as Vec[i64] }
+    if q.seen != 0 { let _seen = sql_take_hash(take q.seen); q.seen = 0 as HashMap }
+    if q.links != 0 { let _links = sql_take_values(take q.links); q.links = 0 as Vec[i64] }
+    if q.order != 0 { let _order = sql_take_values(take q.order); q.order = 0 as Vec[i64] }
     if !q.retain_rows { sql_release_rows(mut q.rows) }
 }
 
@@ -15912,7 +15945,7 @@ fn sql_recursive_bind(mut ctx: EvalCtx, plan: SqlPlan, name: str, rows: SqliteRo
         let alias = if slot == 0 { plan.table_alias } else { plan.join_aliases.get(slot - 1) }
         if source == name {
             cursor = slot
-            ctx.relations.push(SqlRowsSlot { rows: rows })
+            ctx.relations.push(SqlRowsSlot { rows: sql_shared_rows(rows) })
             ctx.tids.push(-ctx.relations.len())
             ctx.aliases.push(alias)
             ctx.row_bids.push(0)
@@ -16207,9 +16240,9 @@ fn sql_recursive_probe(mut q: SqlWorkQueue, step: SqlRecursiveStep, mut ctx: Eva
 }
 
 fn sql_close_lookup(mut idx: SqlLookup) {
-    if idx.heads != 0 { let _heads = sql_take_hash(__mem.ptr_of(idx.heads) as HashMap); idx.heads = 0 as HashMap }
-    if idx.locs != 0 { let _locs = sql_take_values(__mem.ptr_of(idx.locs) as Vec[i64]); idx.locs = 0 as Vec[i64] }
-    if idx.next != 0 { let _next = sql_take_values(__mem.ptr_of(idx.next) as Vec[i64]); idx.next = 0 as Vec[i64] }
+    if idx.heads != 0 { let _heads = sql_take_hash(take idx.heads); idx.heads = 0 as HashMap }
+    if idx.locs != 0 { let _locs = sql_take_values(take idx.locs); idx.locs = 0 as Vec[i64] }
+    if idx.next != 0 { let _next = sql_take_values(take idx.next); idx.next = 0 as Vec[i64] }
 }
 
 fn sql_close_steps(steps: Vec[SqlRecursiveStep]) {
@@ -16467,7 +16500,7 @@ fn db_recursive_rows(mut db: Sqlite, entry: SqlCte, args: SqlParams, consumer: S
     // For a FIFO result without OFFSET, the queue itself already owns
     // the materialization in output order. Keep just the emitted prefix.
     let direct = consumer == 0 && q.order.len() == 0 && skip <= 0
-    var out = if direct { q.rows }
+    var out = if direct { sql_shared_rows(q.rows) }
         else { sqlite_rows_with_cols(if consumer != 0 { cols } else { q.rows.col_names }, seed.nrows) }
     if !direct && consumer == 0 && seed.projection != 0 {
         out.projection = SqlProjectionTypes {
@@ -16547,20 +16580,20 @@ fn sql_take_scans(take v: Vec[SqlScanSlot]) -> Vec[SqlScanSlot] { v }
 fn sql_close_scan(mut scan: SqlQueryScan) {
     if scan.index != 0 { sql_close_lookup(mut scan.index) }
     if scan.ctx.group != 0 {
-        if scan.ctx.group.tuples != 0 { let _tuples = sql_take_values(__mem.ptr_of(scan.ctx.group.tuples) as Vec[i64]); scan.ctx.group.tuples = 0 as Vec[i64] }
-        if scan.ctx.group.next != 0 { let _next = sql_take_values(__mem.ptr_of(scan.ctx.group.next) as Vec[i64]); scan.ctx.group.next = 0 as Vec[i64] }
+        if scan.ctx.group.tuples != 0 { let _tuples = sql_take_values(take scan.ctx.group.tuples); scan.ctx.group.tuples = 0 as Vec[i64] }
+        if scan.ctx.group.next != 0 { let _next = sql_take_values(take scan.ctx.group.next); scan.ctx.group.next = 0 as Vec[i64] }
     }
-    if scan.outputs != 0 { let _outputs = sql_take_values(__mem.ptr_of(scan.outputs) as Vec[i64]); scan.outputs = 0 as Vec[i64] }
-    if scan.ctx.cast_tag != 0 { let _cast = sql_take_values(__mem.ptr_of(scan.ctx.cast_tag) as Vec[i64]); scan.ctx.cast_tag = 0 as Vec[i64] }
-    if scan.ctx.columns != 0 { let _columns = sql_take_values(__mem.ptr_of(scan.ctx.columns) as Vec[i64]); scan.ctx.columns = 0 as Vec[i64] }
-    if scan.ctx.tids != 0 { let _tids = sql_take_values(__mem.ptr_of(scan.ctx.tids) as Vec[i64]); scan.ctx.tids = 0 as Vec[i64] }
-    if scan.ctx.aliases != 0 { let _aliases = sql_take_names(__mem.ptr_of(scan.ctx.aliases) as StrVec); scan.ctx.aliases = 0 as StrVec }
-    if scan.ctx.row_bids != 0 { let _bids = sql_take_values(__mem.ptr_of(scan.ctx.row_bids) as Vec[i64]); scan.ctx.row_bids = 0 as Vec[i64] }
-    if scan.ctx.row_slots != 0 { let _slots = sql_take_values(__mem.ptr_of(scan.ctx.row_slots) as Vec[i64]); scan.ctx.row_slots = 0 as Vec[i64] }
-    if scan.ctx.tmp_slab != 0 { let _slab = sql_take_bytes(__mem.ptr_of(scan.ctx.tmp_slab) as Bytes); scan.ctx.tmp_slab = 0 as Bytes }
-    if scan.ctx.relations != 0 { let _relations = sql_take_cache(__mem.ptr_of(scan.ctx.relations) as Vec[SqlRowsSlot]); scan.ctx.relations = 0 as Vec[SqlRowsSlot] }
-    if scan.ctx.excl_tags != 0 { let _excl_tags = sql_take_values(__mem.ptr_of(scan.ctx.excl_tags) as Vec[i64]); scan.ctx.excl_tags = 0 as Vec[i64] }
-    if scan.ctx.excl_vals != 0 { let _excl_vals = sql_take_values(__mem.ptr_of(scan.ctx.excl_vals) as Vec[i64]); scan.ctx.excl_vals = 0 as Vec[i64] }
+    if scan.outputs != 0 { let _outputs = sql_take_values(take scan.outputs); scan.outputs = 0 as Vec[i64] }
+    if scan.ctx.cast_tag != 0 { let _cast = sql_take_values(take scan.ctx.cast_tag); scan.ctx.cast_tag = 0 as Vec[i64] }
+    if scan.ctx.columns != 0 { let _columns = sql_take_values(take scan.ctx.columns); scan.ctx.columns = 0 as Vec[i64] }
+    if scan.ctx.tids != 0 { let _tids = sql_take_values(take scan.ctx.tids); scan.ctx.tids = 0 as Vec[i64] }
+    if scan.ctx.aliases != 0 { let _aliases = sql_take_names(take scan.ctx.aliases); scan.ctx.aliases = 0 as StrVec }
+    if scan.ctx.row_bids != 0 { let _bids = sql_take_values(take scan.ctx.row_bids); scan.ctx.row_bids = 0 as Vec[i64] }
+    if scan.ctx.row_slots != 0 { let _slots = sql_take_values(take scan.ctx.row_slots); scan.ctx.row_slots = 0 as Vec[i64] }
+    if scan.ctx.tmp_slab != 0 { let _slab = sql_take_bytes(take scan.ctx.tmp_slab); scan.ctx.tmp_slab = 0 as Bytes }
+    if scan.ctx.relations != 0 { let _relations = sql_take_cache(take scan.ctx.relations); scan.ctx.relations = 0 as Vec[SqlRowsSlot] }
+    if scan.ctx.excl_tags != 0 { let _excl_tags = sql_take_values(take scan.ctx.excl_tags); scan.ctx.excl_tags = 0 as Vec[i64] }
+    if scan.ctx.excl_vals != 0 { let _excl_vals = sql_take_values(take scan.ctx.excl_vals); scan.ctx.excl_vals = 0 as Vec[i64] }
 }
 
 fn sql_probe_affinity(ctx: EvalCtx, loc: i64) -> i64 {
@@ -16664,12 +16697,12 @@ fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlite
         var created = SqlQueryScan {
             ctx: bound, index: index, outputs: outputs, rows: sqlite_rows_with_cols(names, 1), skip: 0, limit: -1,
         }
-        sql_project_types(mut created.rows, bound, outputs)
-        results.scans[id] = SqlScanSlot { scan: created }
+        sql_project_types(mut created.rows, created.ctx, created.outputs)
+        results.scans[id] = SqlScanSlot { scan: (__mem.ptr_of(created) as SqlQueryScan) }
         scan = results.scans[id].scan
     }
     var ctx = scan.ctx
-    ctx.params = params
+    ctx.params = (__mem.ptr_of(params) as SqlParams)
     ctx.level = results.depth
     ctx.tmp_slab.clear()
     scan.rows.nrows = 0
@@ -16678,13 +16711,13 @@ fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlite
     scan.rows.slab.clear()
     scan.limit = sql_limit_value(mut ctx, plan.limit_expr)
     scan.skip = sql_limit_value(mut ctx, plan.offset_expr)
-    if scan.limit == 0 || db.last_code != SQLITE_OK { return scan.rows }
+    if scan.limit == 0 || db.last_code != SQLITE_OK { return sql_shared_rows(scan.rows) }
     if plan.fp_has_agg {
         ctx.group.active = false
         ctx.group.tuples.clear()
         ctx.group.next.clear()
-        if scan.skip > 0 { return scan.rows }
-        if params.expr_mode == QUERY_EXISTS && plan.having_expr < 0 { scan.rows.nrows = 1; return scan.rows }
+        if scan.skip > 0 { return sql_shared_rows(scan.rows) }
+        if params.expr_mode == QUERY_EXISTS && plan.having_expr < 0 { scan.rows.nrows = 1; return sql_shared_rows(scan.rows) }
     }
     if ctx.ntables == 0 {
         let _ = sql_scan_row(mut scan, mut ctx, plan, 0)
@@ -16718,7 +16751,7 @@ fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlite
             else { sql_project_row(mut ctx, scan.outputs, mut scan.rows) }
         }
     }
-    scan.rows
+    sql_shared_rows(scan.rows)
 }
 
 fn sql_exists_rows(mut ctx: EvalCtx, plan: SqlPlan, count: i64) -> SqliteRows {
@@ -16811,17 +16844,17 @@ fn sql_window_sort(mut ctx: EvalCtx, spec: SqlWindowSpec) -> SqlWindowOrder {
     sort_rows_by_keys(mut keys.sorted, width, keys.tags, keys.vals, keys.slab, desc)
     var ordered = Vec.with_capacity(n)
     for i in 0..n { ordered.push(ctx.window.perm[keys.sorted[i]]) }
-    if ctx.window.perm != 0 { let _old = sql_take_values(__mem.ptr_of(ctx.window.perm) as Vec[i64]); ctx.window.perm = 0 as Vec[i64] }
+    if ctx.window.perm != 0 { let _old = sql_take_values(take ctx.window.perm); ctx.window.perm = 0 as Vec[i64] }
     ctx.window.perm = take ordered
     keys
 }
 
 fn sql_free_window_order(mut keys: SqlWindowOrder) {
-    if keys.tags != 0 { let _tags = sql_take_values(__mem.ptr_of(keys.tags) as Vec[i64]); keys.tags = 0 as Vec[i64] }
-    if keys.vals != 0 { let _vals = sql_take_values(__mem.ptr_of(keys.vals) as Vec[i64]); keys.vals = 0 as Vec[i64] }
-    if keys.coll != 0 { let _coll = sql_take_values(__mem.ptr_of(keys.coll) as Vec[i64]); keys.coll = 0 as Vec[i64] }
-    if keys.slab != 0 { let _slab = sql_take_bytes(__mem.ptr_of(keys.slab) as Bytes); keys.slab = 0 as Bytes }
-    if keys.sorted != 0 { let _sorted = sql_take_values(__mem.ptr_of(keys.sorted) as Vec[i64]); keys.sorted = 0 as Vec[i64] }
+    if keys.tags != 0 { let _tags = sql_take_values(take keys.tags); keys.tags = 0 as Vec[i64] }
+    if keys.vals != 0 { let _vals = sql_take_values(take keys.vals); keys.vals = 0 as Vec[i64] }
+    if keys.coll != 0 { let _coll = sql_take_values(take keys.coll); keys.coll = 0 as Vec[i64] }
+    if keys.slab != 0 { let _slab = sql_take_bytes(take keys.slab); keys.slab = 0 as Bytes }
+    if keys.sorted != 0 { let _sorted = sql_take_values(take keys.sorted); keys.sorted = 0 as Vec[i64] }
 }
 
 fn sql_window_peers(keys: SqlWindowOrder, a: i64, b: i64, width: i64) -> bool {
@@ -17297,7 +17330,7 @@ fn sql_window_project(mut ctx: EvalCtx, mut rows: SqliteRows, outputs: Vec[i64],
 fn sql_window_cleanup(mut ctx: EvalCtx) {
     if ctx.window == 0 { return }
     sql_release_rows(mut ctx.window.values)
-    if ctx.window.perm != 0 { let _perm = sql_take_values(__mem.ptr_of(ctx.window.perm) as Vec[i64]); ctx.window.perm = 0 as Vec[i64] }
+    if ctx.window.perm != 0 { let _perm = sql_take_values(take ctx.window.perm); ctx.window.perm = 0 as Vec[i64] }
 }
 
 // Collects all matching row-loc tuples across 1..N joined tables (uses O(N+M) Hash Join for equi-joins!)
@@ -17331,7 +17364,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
             var links = Vec[i64].new()
             links.push(-1)
             ctx.group = EvalGroup {
-                tuples: links, next: links, head: if has_row { 0 } else { -1 }, first: -1, active: true,
+                next: (__mem.ptr_of(links) as Vec), tuples: links, head: if has_row { 0 } else { -1 }, first: -1, active: true,
             }
         } else if !has_row { return rows }
         if exists { return sql_exists_rows(mut ctx, plan, 1) }
@@ -17501,7 +17534,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
         }
 
         // Evaluate each group's projections + HAVING
-        ctx.group = EvalGroup { tuples: tuples, next: grp_next, head: -1, first: -1, active: true }
+        ctx.group = EvalGroup { tuples: (__mem.ptr_of(tuples) as Vec[i64]), next: grp_next, head: -1, first: -1, active: true }
         var gid: i64 = 0
         while gid < grp_head.len() {
             ctx.tmp_slab.clear()
@@ -17625,7 +17658,7 @@ fn db_exec_select_mode(mut db: Sqlite, plan: SqlPlan, params: SqlParams, mode: i
         while r < nr { perm.push(r); r += 1 }
         sort_rows_by_keys(mut perm, n_ord, key_tags, key_vals, key_slab, eff_desc)
         var sorted_rows = sqlite_rows_with_cols(out_names, nr)
-        sorted_rows.projection = rows.projection
+        sorted_rows.projection = (__mem.ptr_of(rows.projection) as SqlProjectionTypes)
         r = 0
         while r < nr {
             copy_row_between(rows, perm[r], mut sorted_rows)
@@ -17657,7 +17690,7 @@ fn sqlite_limit_rows(take input: SqliteRows, plan: SqlPlan, mut ctx: EvalCtx) ->
             if off > rows.nrows { off = rows.nrows }
             let end = if lim > rows.nrows - off { rows.nrows } else { off + lim }
             var sliced = sqlite_rows_with_cols(rows.col_names, end - off)
-            sliced.projection = rows.projection
+            sliced.projection = (__mem.ptr_of(rows.projection) as SqlProjectionTypes)
             var r = off
             while r < end {
                 copy_row_between(rows, r, mut sliced)
@@ -17688,7 +17721,7 @@ fn sqlite_set_rows(take left: SqliteRows, right: SqliteRows, op: i64) -> SqliteR
     }
     sort_rows_by_keys(mut order, rows.ncols, tags, rows.vals, rows.slab, desc)
     var out = sqlite_rows_with_cols(rows.col_names, rows.nrows)
-    out.projection = rows.projection
+    out.projection = (__mem.ptr_of(rows.projection) as SqlProjectionTypes)
     var i = 0
     var keep = Bytes.zeroed(if op == SET_DISTINCT { rows.nrows } else { 0 })
     while i < rows.nrows {
@@ -17773,7 +17806,7 @@ fn db_compound_select(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlit
         }
         sort_rows_by_keys(mut order, columns.len(), tags, vals, rows.slab, eff_desc)
         var sorted = sqlite_rows_with_cols(rows.col_names, rows.nrows)
-        sorted.projection = rows.projection
+        sorted.projection = (__mem.ptr_of(rows.projection) as SqlProjectionTypes)
         for r in 0..rows.nrows { copy_row_between(rows, order[r], mut sorted) }
         rows = sorted
     }
@@ -18890,7 +18923,7 @@ fn db_run_plan(mut db: Sqlite, mut plan: SqlPlan, params: SqlParams) -> SqliteRo
                 db.tbl_fk_start[tid] = db.fks.len()
                 db.tbl_fk_count[tid] = definition.ddl_fks.len()
                 var fk: i64 = 0
-                while fk < definition.ddl_fks.len() { db.fks.push(definition.ddl_fks[fk]); fk += 1 }
+                while fk < definition.ddl_fks.len() { db.fks.push(sql_fk_clone(definition.ddl_fks[fk])); fk += 1 }
             }
             db.tbl_sql.set(tid, new_sql)
             db.schema_gen += 1; db.dirty = true
@@ -19152,7 +19185,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
         count = source.nrows
     }
     var ctx = eval_ctx_new(db, plan.ep, params)
-    ctx.relations.push(SqlRowsSlot { rows: rows })
+    ctx.relations.push(SqlRowsSlot { rows: sql_shared_rows(rows) })
     ctx.tids.push(-1); ctx.ntables = 1
     ctx.aliases.push(if plan.table_alias == "" { plan.table_name } else { plan.table_alias })
     ctx.row_bids.push(-1); ctx.row_slots.push(0)
@@ -19217,7 +19250,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
             returning.tags.clear(); returning.vals.clear(); returning.slab.clear()
             for c in 0..n { ev_push_to_rows(mut returning, ctx, image.new_tags[c], image.new_vals[c], 0) }
             returning.nrows = 1
-            ctx.relations[0].rows = returning
+            ctx.relations[0].rows = sql_shared_rows(returning)
             ctx.row_bids[0] = 0; ctx.row_slots[0] = 0
             for k in 0..plan.ret_exprs.len() {
                 let e = plan.ret_exprs[k]
@@ -19231,7 +19264,7 @@ fn db_exec_view_write(mut db: Sqlite, plan: SqlPlan, params: SqlParams, view: i6
                 }
             }
             result.nrows += 1
-            ctx.relations[0].rows = rows
+            ctx.relations[0].rows = sql_shared_rows(rows)
         }
     }
     db.last_changes = 0
@@ -19425,7 +19458,7 @@ fn db_exec_insert_general(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> S
                 let bid = clash_loc >> BLK_SHIFT
                 let slot = clash_loc & BLK_MASK
                 ctx.row_bids[0] = bid; ctx.row_slots[0] = slot
-                ctx.has_excl = true; ctx.excl_tags = rtags; ctx.excl_vals = rvals
+                ctx.has_excl = true; ctx.excl_tags = (__mem.ptr_of(rtags) as Vec); ctx.excl_vals = (__mem.ptr_of(rvals) as Vec)
                 // All RHS expressions see the original row and changes are
                 // validated together, just as in a multi-column UPDATE.
                 if action.predicate >= 0 {

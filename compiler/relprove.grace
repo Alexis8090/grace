@@ -21,7 +21,7 @@
 // Values are the 64-bit register contents read as a signed integer. `a + k` is only related to
 // `a` after the prover has shown that the addition cannot wrap.
 
-use std.collections.HashSet
+use std.collections.{HashMap, HashSet}
 use std.sys
 use std.str
 use compiler.ast.*
@@ -41,6 +41,12 @@ use compiler.ast.*
 //   NK_FN                      a = refined return type node + 1, b = RT_* of the return type + 1
 pub static mut g_rp_a: Vec[i64] = 0
 pub static mut g_rp_b: Vec[i64] = 0
+pub static mut g_rp_gone: Vec[i64] = 0 // (use, call, changed argument, aliased place, GONE_*)
+pub const GONE_AGAIN: i64 = 1 // the use is in the next iteration
+pub const GONE_VIEW: i64 = 2 // a plain struct in a container's buffer
+pub const GONE_ITEM: i64 = 4 // an element of the aliased place
+pub const GONE_COPY: i64 = 8 // copying it will do
+pub const GONE_PART: i64 = 16 // (use, call, type, element type, GONE_*): any value of that type
 
 pub const RPB_LEN: i64      = 1   // builtin length query
 pub const RPB_CONT: i64     = 2   // receiver is a builtin Vec / Bytes / StrVec, builtin method
@@ -150,6 +156,7 @@ const RBF_CTOR: i64 = 4 // container created by a constructor in this function
 const RBF_HDR: i64  = 8 // raw address of a container header (`__mem.ptr_of(v)`)
 const RBF_PARAM: i64 = 32 // `mut` parameter of the function itself
 const RBF_GLOB: i64 = 64 // global container
+const RBF_PART: i64 = 128 // names a part of a `mut` parameter
 const RBF_HESC: i64 = 16 // ... used for more than loading from it
 
 // Effect classes of the raw-memory / runtime intrinsics: a level (0..2) or'ed with these.
@@ -268,6 +275,12 @@ pub struct RpCtx {
     fa_sym: Vec[i64],
     fa_to: Vec[i64],
     fa_mut: Vec[i64],
+    rw_fn: Vec[i64], // `rw_fn` gives field `rw_sym` a new value, or drops elements of the container in it
+    rw_sym: Vec[i64], // (RW_ELEM: of a container it was passed)
+    rw_kind: Vec[i64], // RW_*
+    ra_fn: Vec[i64], // `ra_fn` passes field `ra_sym` (RW_ELEM: a parameter) to `ra_to`, which may change it
+    ra_sym: Vec[i64],
+    ra_to: Vec[i64],
     pr_s: i64,
     pr_e: i64,
     lp_node: Vec[i64],
@@ -382,7 +395,7 @@ pub fn rp_ctx_new() -> RpCtx {
         br_s: Vec.new(), br_e: Vec.new(),
         bf: Vec.new(), bd: Vec.new(), bity: Vec.new(), shared: Vec.new(),
         sc_mark: Vec.new(), sc_stamp: 0, sc_out: Vec.new(), sc_lvl: 0, sc_dlvl: 0,
-        sc_depth: 0, sc_fn: 0, sc_graph: 0, fl_sym: Vec.new(), fl_bit: Vec.new(), fr_fn: Vec.new(), fr_sym: Vec.new(), fr_lvl: Vec.new(), fa_fn: Vec.new(), fa_sym: Vec.new(), fa_to: Vec.new(), fa_mut: Vec.new(), pr_s: 0, pr_e: 0,
+        sc_depth: 0, sc_fn: 0, sc_graph: 0, fl_sym: Vec.new(), fl_bit: Vec.new(), fr_fn: Vec.new(), fr_sym: Vec.new(), fr_lvl: Vec.new(), fa_fn: Vec.new(), fa_sym: Vec.new(), fa_to: Vec.new(), fa_mut: Vec.new(), rw_fn: Vec.new(), rw_sym: Vec.new(), rw_kind: Vec.new(), ra_fn: Vec.new(), ra_sym: Vec.new(), ra_to: Vec.new(), pr_s: 0, pr_e: 0,
         lp_node: Vec.new(), lp_s: Vec.new(), lp_e: Vec.new(), lp_lvl: Vec.new(), lp_dlvl: Vec.new(), lp_as: Vec.new(), lp_ae: Vec.new(), ca: Vec.new(), rf_lp: Vec.new(), rf_k: Vec.new(), rf_s: Vec.new(), rf_t: Vec.new(), rf_w: Vec.new(),
         lf_m0: Vec.new(), lf_cs: Vec.new(), lf_ce: Vec.new(), lf_chg: Vec.new(),
         lf_brk: Vec.new(), lf_over: Vec.new(), lf_inc: Vec.new(), lf_base: 0,
@@ -522,7 +535,7 @@ fn rp_init_syms() {
     rp_cat("push_u16_le", 2); rp_cat("push_u16_be", 2); rp_cat("push_u24_be", 2)
     // ... and those that can also shrink it, but never hand out the container itself
     rp_cat("pop", 3); rp_cat("clear", 3); rp_cat("set_len", 3); rp_cat("truncate", 3)
-    rp_cat("shift_front", 3); rp_cat("resize_zeroed", 3)
+    rp_cat("remove", 3); rp_cat("swap_remove", 3); rp_cat("shift_front", 3); rp_cat("resize_zeroed", 3)
     rp_cat("push_u32_le", 2); rp_cat("push_u32_be", 2); rp_cat("push_u64_le", 2); rp_cat("push_u64_be", 2)
 }
 
@@ -1282,6 +1295,250 @@ fn rp_f_store(mut c: RpCtx, sym: i64, val: i64) {
     rp_f_note(mut c, sym, RPO_LEAK)
 }
 
+// ---------------------------------------------------------------------------
+// What a call may replace: a caller that gave a part of its argument another name must not use that name after
+// ---------------------------------------------------------------------------
+pub const RW_ELEM: i64 = -1
+// Kinds of change, as masks
+const RW_SET: i64 = 1 // a new value
+const RW_PUT: i64 = 2 // a new value for an element
+const RW_DROP: i64 = 4 // elements go
+const RW_ADD: i64 = 8 // elements are added, which may move the others
+pub const RW_ALL: i64 = 15
+pub const RW_VIEW: i64 = 11 // what a name for an element without anything to free does not survive
+
+// The field that `place` ends in, looking through indexing, or RW_ELEM for a parameter. 0 when the caller
+// cannot see it.
+fn rp_rw_sym(mut c: RpCtx, place: i64) -> i64 {
+    var b = rp_strip(place)
+    while b >= 0 && g_n_kind[b] == NK_INDEX { b = g_n_i0[b] }
+    if b < 0 || !rp_rw_ours(mut c, b) { return 0 }
+    if g_n_kind[b] == NK_FIELD_ACCESS { g_n_sym0[b] } else { RW_ELEM }
+}
+
+// Whether `place` is inside something the caller passed to be changed
+fn rp_rw_ours(mut c: RpCtx, place: i64) -> bool {
+    var b = rp_strip(place)
+    while b >= 0 && (g_n_kind[b] == NK_INDEX || g_n_kind[b] == NK_FIELD_ACCESS) { b = g_n_i0[b] }
+    let li = rp_local_opt(mut c, b)
+    li >= 0 && (c.bf[li] & (RBF_PARAM | RBF_PART)) != 0
+}
+
+fn rp_rw_note(mut c: RpCtx, place: i64, kind: i64) {
+    let s = rp_rw_sym(mut c, place)
+    if s == 0 { return }
+    c.rw_fn.push(c.fn_node)
+    c.rw_sym.push(s)
+    c.rw_kind.push(kind)
+}
+
+fn rp_rw_arg(mut c: RpCtx, place: i64, f: i64) {
+    let s = rp_rw_sym(mut c, place)
+    if s == 0 { return }
+    c.ra_fn.push(c.fn_node)
+    c.ra_sym.push(s)
+    c.ra_to.push(f)
+}
+
+fn rp_rw_call(mut c: RpCtx, n: i64, recv: i64, m: i64, f: i64) {
+    if f < 0 {
+        let fl = if m > 0 { sym_flags(m) } else { 0 }
+        if recv >= 0 && (fl & (SYMF_SHRINKING_MTH | SYMF_MUTATING_MTH)) != 0 { rp_rw_note(mut c, recv, if (fl & SYMF_SHRINKING_MTH) != 0 { RW_DROP } else { RW_ADD | RW_PUT }) }
+        return
+    }
+    if g_n_kind[f] != NK_FN { return }
+    if recv >= 0 && ast_clen(f) > 0 && g_n_kind[ast_child(f, 0)] == NK_PARAM && g_n_i0[ast_child(f, 0)] == PM_MUT { rp_rw_arg(mut c, recv, f) }
+    var i: i64 = 0
+    while i < ast_clen(n) {
+        let a = ast_child(n, i)
+        if g_n_i1[a] == PM_MUT { rp_rw_arg(mut c, g_n_i0[a], f) }
+        i += 1
+    }
+}
+
+struct RpReach {
+    idx: HashMap, // function -> dense number + 1
+    fns: Vec[i64],
+    start: Vec[i64], // who passes its own parameters on to function i: `from[start[i]..start[i + 1]]`
+    from: Vec[i64],
+    sets: HashMap, // (symbol, kinds) -> number of a set in `bits`
+    bits: Bytes,
+    via: Vec[i64], // for each function in a set the one it calls that got it there, or -1
+    pub path: Vec[i64], // how the last `rp_may_replace` came to its answer: functions, outermost first
+}
+
+fn rp_rc_id(mut q: RpReach, f: i64) -> i64 {
+    let i = q.idx.get_or(f, 0)
+    if i > 0 { return i - 1 }
+    q.fns.push(f)
+    q.idx.insert(f, q.fns.len())
+    q.fns.len() - 1
+}
+
+pub fn rp_reach_new(ctxs: Vec[RpCtx]) -> RpReach {
+    var q = RpReach { idx: HashMap.with_capacity(1024), fns: Vec.new(), start: Vec.new(), from: Vec.new(), sets: HashMap.with_capacity(16), bits: Bytes.new(), via: Vec.new(), path: Vec.new() }
+    var cnt = Vec[i64].new()
+    for c in ctxs {
+        for f in c.g_node { let _ = rp_rc_id(mut q, f) }
+        var i: i64 = 0
+        while i < c.ra_to.len() {
+            let t = rp_rc_id(mut q, c.ra_to[i])
+            let _ = rp_rc_id(mut q, c.ra_fn[i])
+            while cnt.len() <= t { cnt.push(0) }
+            cnt[t] = cnt[t] + 1
+            i += 1
+        }
+        for f in c.rw_fn { let _ = rp_rc_id(mut q, f) }
+    }
+    while cnt.len() < q.fns.len() { cnt.push(0) }
+    var at: i64 = 0
+    for n in cnt { q.start.push(at); at += n }
+    q.start.push(at)
+    q.from = Vec[i64].zeroed(at)
+    var i: i64 = 0
+    while i < cnt.len() { cnt[i] = q.start[i]; i += 1 }
+    for c in ctxs {
+        i = 0
+        while i < c.ra_to.len() {
+            let t = rp_rc_id(mut q, c.ra_to[i])
+            q.from[cnt[t]] = rp_rc_id(mut q, c.ra_fn[i])
+            cnt[t] = cnt[t] + 1
+            i += 1
+        }
+    }
+    q
+}
+
+// Offset in `bits` of the set of functions that may do one of `kinds` to `sym`
+fn rp_reach_set(mut q: RpReach, ctxs: Vec[RpCtx], sym: i64, kinds: i64) -> i64 {
+    let key = (sym + 1) * 16 + kinds
+    let have = q.sets.get_or(key, -1)
+    if have >= 0 { return have }
+    let n = q.fns.len()
+    let elem = if sym == RW_ELEM || kinds == RW_SET { -1 } else { rp_reach_set(mut q, ctxs, RW_ELEM, kinds & ~RW_SET) }
+    let at = q.bits.len()
+    for _i in 0..n { q.bits.push(0); q.via.push(-1) }
+    q.sets.insert(key, at)
+    var todo = Vec[i64].new()
+    for c in ctxs {
+        var i: i64 = 0
+        while i < c.rw_fn.len() {
+            if c.rw_sym[i] == sym && (c.rw_kind[i] & kinds) != 0 { todo.push(rp_rc_id(mut q, c.rw_fn[i])) }
+            i += 1
+        }
+        i = 0
+        while i < c.ra_fn.len() && elem >= 0 {
+            let t = if c.ra_sym[i] == sym { q.idx.get_or(c.ra_to[i], 0) } else { 0 }
+            if t > 0 && q.bits[elem + t - 1] != 0 {
+                let f = rp_rc_id(mut q, c.ra_fn[i])
+                todo.push(f)
+                if q.via[at + f] < 0 { q.via[at + f] = t - 1 }
+            }
+            i += 1
+        }
+    }
+    if sym == RW_ELEM {
+        // A parameter handed on, as often as it takes
+        var more = true
+        for f in todo { q.bits[at + f] = 1 }
+        while more {
+            more = false
+            for c in ctxs {
+                var i: i64 = 0
+                while i < c.ra_fn.len() {
+                    let t = if c.ra_sym[i] == RW_ELEM { q.idx.get_or(c.ra_to[i], 0) } else { 0 }
+                    if t > 0 && q.bits[at + t - 1] != 0 {
+                        let f = rp_rc_id(mut q, c.ra_fn[i])
+                        if q.bits[at + f] == 0 { q.bits[at + f] = 1; q.via[at + f] = t - 1; more = true }
+                    }
+                    i += 1
+                }
+            }
+        }
+        return at
+    }
+    while todo.len() > 0 {
+        let f = todo.pop()
+        if q.bits[at + f] == 0 {
+            q.bits[at + f] = 1
+            var i: i64 = q.start[f]
+            while i < q.start[f + 1] {
+                let g: i64 = q.from[i]
+                if q.bits[at + g] == 0 && q.via[at + g] < 0 { q.via[at + g] = f }
+                todo.push(g)
+                i += 1
+            }
+        }
+    }
+    at
+}
+
+fn rp_chain_len(e: i64) -> i64 {
+    var n: i64 = 0
+    var b = rp_strip(e)
+    while b >= 0 && (g_n_kind[b] == NK_FIELD_ACCESS || g_n_kind[b] == NK_INDEX) { n += 1; b = g_n_i0[b] }
+    n
+}
+
+fn rp_rc_path(mut q: RpReach, at: i64, f: i64) {
+    q.path.clear()
+    var g = f
+    while g >= 0 && q.path.len() < 32 { q.path.push(q.fns[g]); g = q.via[at + g] }
+}
+
+fn rp_reach_has(mut q: RpReach, ctxs: Vec[RpCtx], call: i64, sym: i64, kinds: i64) -> bool {
+    let at = rp_reach_set(mut q, ctxs, sym, kinds)
+    if g_rp_a[call] > 0 {
+        let i = q.idx.get_or(g_rp_a[call] - 1, 0)
+        if i == 0 || q.bits[at + i - 1] == 0 { return false }
+        rp_rc_path(mut q, at, i - 1)
+        return true
+    }
+    if g_n_kind[call] != NK_METHOD_CALL { return false }
+    // A trait object: any method of that name
+    let m: i64 = g_n_sym0[call]
+    var i: i64 = 0
+    while i < q.fns.len() {
+        if q.bits[at + i] != 0 && g_n_sym0[q.fns[i]] == m { rp_rc_path(mut q, at, i); return true }
+        i += 1
+    }
+    false
+}
+
+fn rp_last_field(e: i64) -> i64 {
+    var r = rp_strip(e)
+    while r >= 0 && g_n_kind[r] == NK_INDEX { r = rp_strip(g_n_i0[r]) }
+    if r >= 0 && g_n_kind[r] == NK_FIELD_ACCESS { g_n_sym0[r] } else { RW_ELEM }
+}
+
+/// Whether `call`, which may change `arg`, can replace or free `part`, a place inside it (`item`: an element of `part`)
+pub fn rp_may_replace(mut q: RpReach, ctxs: Vec[RpCtx], call: i64, arg: i64, part: i64, item: bool, kinds: i64) -> bool {
+    let na = rp_chain_len(arg)
+    var left = rp_chain_len(part)
+    var b = rp_strip(part)
+    if item && rp_reach_has(mut q, ctxs, call, if left > na { rp_last_field(b) } else { RW_ELEM }, kinds) { return true }
+    while b >= 0 && left > na {
+        if g_n_kind[b] == NK_FIELD_ACCESS {
+            if rp_reach_has(mut q, ctxs, call, g_n_sym0[b], RW_SET) { return true }
+        } else {
+            // Adding elements moves those that are stored inline
+            let s: i64 = if left - 1 > na { rp_last_field(g_n_i0[b]) } else { RW_ELEM }
+            if rp_reach_has(mut q, ctxs, call, s, kinds) { return true }
+        }
+        b = rp_strip(g_n_i0[b])
+        left -= 1
+    }
+    false
+}
+
+/// Whether `call` can set one of `fields`: symbols, each with 1 when it counts too if the field loses an element
+pub fn rp_may_set(mut q: RpReach, ctxs: Vec[RpCtx], call: i64, fields: Vec[i64]) -> bool {
+    for i in 0..fields.len() / 2 {
+        if rp_reach_has(mut q, ctxs, call, fields[i * 2], if fields[i * 2 + 1] != 0 { RW_ALL } else { RW_SET }) { return true }
+    }
+    false
+}
+
 // Field passed to a function that cannot keep it: only an alias while the call runs
 fn rp_f_arg(mut c: RpCtx, n: i64, callee: i64, md: i64) {
     if c.sc_graph == 0 || rp_node_rt(n) < RT_UNK || g_n_sym0[n] <= 0 { return }
@@ -1503,6 +1760,7 @@ fn rp_scan(mut c: RpCtx, n: i64, ben: bool) {
         let i = rp_bound(mut c, n)
         if i >= 0 {
             c.bd[i] = c.sc_depth
+            if rp_rw_ours(mut c, init) { c.bf[i] = c.bf[i] | RBF_PART }
             if rp_ctor_kind(init) != 0 { c.bf[i] = c.bf[i] | RBF_CTOR }
         }
         if g_n_i2[n] != 0 || (ty >= 0 && g_n_kind[ty] == NK_TY_REF) {
@@ -1521,6 +1779,7 @@ fn rp_scan(mut c: RpCtx, n: i64, ben: bool) {
     if k == NK_ASSIGN {
         let tgt: i64 = g_n_i1[n]
         let val: i64 = g_n_i2[n]
+        if c.sc_graph != 0 && g_n_i0[n] == AOP_ASSIGN && tgt >= 0 && g_n_kind[tgt] != NK_PATH { rp_rw_note(mut c, if g_n_kind[tgt] == NK_INDEX { g_n_i0[tgt] } else { tgt }, if g_n_kind[tgt] == NK_INDEX { RW_PUT } else { RW_SET }) }
         if tgt >= 0 && g_n_kind[tgt] == NK_PATH {
             let i = rp_local(mut c, tgt)
             if i >= 0 {
@@ -1547,6 +1806,7 @@ fn rp_scan(mut c: RpCtx, n: i64, ben: bool) {
             return
         }
         if a < 0 { rp_sc_args(mut c, n, -1, false); return }
+        if c.sc_graph != 0 { rp_rw_call(mut c, n, -1, 0, a - 1) }
         rp_sc_call(mut c, n, a - 1, false, -1)
         rp_sc_args(mut c, n, a - 1, rp_ret_scalar(a - 1))
         return
@@ -1560,6 +1820,7 @@ fn rp_scan(mut c: RpCtx, n: i64, ben: bool) {
         let cl = rp_intrin(n)
         if cl >= 0 { rp_sc_intrin(mut c, n, cl); return }
         let root = rp_strip(r)
+        if c.sc_graph != 0 { rp_rw_call(mut c, n, root, m, a - 1) }
         var li: i64 = -1
         var is_ns = false
         if root >= 0 && g_n_kind[root] == NK_PATH {

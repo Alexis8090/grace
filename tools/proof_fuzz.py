@@ -239,8 +239,8 @@ class Gen:
         if self.visible("bag") and self.p(0.06):
             vs = self.visible("vec")
             self.out(self.r.choice((
-                f"b_.items = {self.r.choice(vs)}", "b_.other = b_.items",
-                f"b_ = Bag {{ items: {self.r.choice(vs)}, other: fill(2, 1), n: 0 }}")))
+                f"b_.items = __mem.ptr_of({self.r.choice(vs)}) as Vec", "b_.other = __mem.ptr_of(b_.items) as Vec",
+                f"b_ = Bag {{ items: __mem.ptr_of({self.r.choice(vs)}) as Vec, other: fill(2, 1), n: 0 }}")))
             return
         if r < 0.10:
             self.out(self.r.choice((f"if {v}.len() > 0 {{ let _ = {v}.pop() }}", f"let _ = {v}.pop()")))
@@ -701,7 +701,7 @@ class Gen:
             self.declare("u", "vec", True)
         if r.random() < 0.4:
             if r.random() < 0.3:
-                self.out("var b_ = Bag { items: v, other: w, n: n }")
+                self.out("var b_ = Bag { items: __mem.ptr_of(v) as Vec, other: __mem.ptr_of(w) as Vec, n: n }")
             else:
                 self.out("var b_ = Bag { items: Vec.new(), other: Vec.new(), n: n }")
                 self.out("for q in 0..v.len() { b_.items.push(v[q]); b_.other.push(q) }")
@@ -785,14 +785,14 @@ def make_program(seed: int, nfuncs: int, only: Optional[int] = None) -> str:
         "pub fn main() -> i64 {\n"
         "    let which = str.parse_i64_or(sys.arg(1), 0)\n"
         "    var v = fill(str.parse_i64_or(sys.arg(2), 0), 3)\n"
-        "    var w = if sys.arg(3) == \"alias\" { v } else { fill(str.parse_i64_or(sys.arg(3), 0), 5) }\n"
+        "    var w = if sys.arg(3) == \"alias\" { __mem.ptr_of(v) as Vec } else { fill(str.parse_i64_or(sys.arg(3), 0), 5) }\n"
         "    var i = str.parse_i64_or(sys.arg(4), 0)\n"
         "    var j = str.parse_i64_or(sys.arg(5), 0)\n"
         "    var n = str.parse_i64_or(sys.arg(6), 0)\n"
-        "    g_v = if sys.arg(7) == \"alias\" { v } else { fill(3, 2) }\n"
+        "    g_v = if sys.arg(7) == \"alias\" { __mem.ptr_of(v) as Vec } else { fill(3, 2) }\n"
         "    g_fuel = 200\n    var r: i64 = 0\n" + "\n".join(arms) +
         "\n    println(r)\n    println(v.len())\n    0\n}\n")
-    return "use std.str\nuse std.sys\nuse std.io\n\n" + "\n".join(parts)
+    return "use __mem\nuse std.str\nuse std.sys\nuse std.io\n\n" + "\n".join(parts)
 
 
 def make_inputs(rng: random.Random, count: int) -> List[List[str]]:
@@ -941,6 +941,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
     print(f"proof fuzz: {summary} | {total.proved} proved bounds, {total.runs} runs ({total.trapped} ordinary traps) "
           f"in {time.time() - t0:.1f}s")
+    if total.proved == 0:
+        print("proof fuzz: no program had a proved check, so nothing was tested; see --show-rejected")
+        return 1
     return 1 if bad else 0
 
 

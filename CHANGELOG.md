@@ -4,7 +4,16 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 
 ## Unreleased (post-v0.5.5 hardening)
 
+### Changed
+- **Storing a value moves it:** a struct field, tuple, array literal, `push` or assignment now takes its value over like an enum payload does, and using the name afterwards is `error[use_after_move]`. Use `.clone()` to keep both.
+- **Names of parts end with the part:** reading an element, field, loop item or pattern payload after its container was changed is an error instead of a read of freed memory.
+- **New errors:** `mixed_ownership`, `cannot_replace_borrowed`, `not_iterable`, and `dangling_ref_escape` for blocks whose value borrows from a local of the block.
+
 ### Fixed
+- **Destructors:** elements of `Vec`s, tuples, generic structs, temporaries, replaced values, captures of local closures and the fields of structs with their own `__drop` are dropped exactly once, on every path.
+- **Text:** `str` variables free what they replace, and text built by a function is freed by its caller.
+- **`--target wasm32`:** compiles the whole language, including `Vec`, maps, closures and strings, through the same backend as `--target web`.
+- **Errors in `main`:** an error that `main` does not handle traps with `uncaught_error` and exit code 101 instead of ending silently. Computed `assert` messages are shown.
 - **SQLite WAL writes next to open SQLite connections:** a libsqlite3 connection holds a shared lock on a WAL database for as long as it is open, even when idle, so every Grace commit waited for `busy_timeout` and failed with `database busy or snapshot changed`. Grace now appends to the log under SQLite's own WAL locks and publishes the new frames in the `-shm` WAL-index, and restarts the log at the automatic checkpoint threshold when no one is reading. `tests/sqlite_concurrency.py` covers idle and active peers, simultaneous writers, and killed processes.
 - **TTY/ANSI detection:** `cli.is_tty()`, `cli.color_enabled()` and `cli_ansi_wrap` probe stdout (fd 1) via native `isatty` equivalents instead of `TERM` heuristics, while `examples/cli_grep_tool.grace` checks stdin via `term.is_tty_fd(0)`. Added `grace_term_color_enabled` across Linux, macOS, Windows and web runtimes (`NO_COLOR` checked before `FORCE_COLOR`/`CLICOLOR_FORCE`), with env lookups guarded by `grace_cap_env_check` so color helpers degrade gracefully under `with env.allow_keys(...)`.
 - **Runtime trap diagnostics:** assertion, index-out-of-bounds, division-by-zero, `--checked-arith` / `@overflow(trap)` overflow, precondition, `@budget`, and let-else traps now include `file:line` via `grace_trap_at`; line indexes are prebuilt once at lowering entry to avoid O(N) source rescans.

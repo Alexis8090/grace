@@ -70,6 +70,10 @@ struct ParseCtx {
     kid_stk: Vec[i64],
     extra_syms: StrVec,
     extra_lits: StrVec,
+    extra_blits: Bytes, // contents of `b"..."` inside interpolated strings, back to back
+    extra_blit_off: Vec[i64],
+    extra_blit_len: Vec[i64],
+    extra_blit_nid: Vec[i64], // the literals that refer to them
     fix_nodes: Vec[i64],
 
     gp_name: Vec[i64],
@@ -179,6 +183,10 @@ fn p_ctx_new_empty(span_base: i64, cur_mod: i64, is_std_mod: i64) -> ParseCtx {
         kid_stk: Vec[i64].new(),
         extra_syms: StrVec.new(),
         extra_lits: StrVec.new(),
+        extra_blits: Bytes.new(),
+        extra_blit_off: Vec[i64].new(),
+        extra_blit_len: Vec[i64].new(),
+        extra_blit_nid: Vec[i64].new(),
         fix_nodes: Vec[i64].new(),
         gp_name: Vec[i64].new(),
         gp_bstart: Vec[i64].new(),
@@ -259,6 +267,10 @@ fn p_ctx_new(est_toks: i64, span_base: i64, cur_mod: i64, is_std_mod: i64) -> Pa
         kid_stk: Vec[i64].with_capacity(256),
         extra_syms: StrVec.new(),
         extra_lits: StrVec.new(),
+        extra_blits: Bytes.new(),
+        extra_blit_off: Vec[i64].new(),
+        extra_blit_len: Vec[i64].new(),
+        extra_blit_nid: Vec[i64].new(),
         fix_nodes: Vec[i64].new(),
         gp_name: Vec[i64].new(),
         gp_bstart: Vec[i64].new(),
@@ -332,6 +344,10 @@ fn p_ctx_reset_for_seq_reparse(mut p: ParseCtx) {
     p.kid_stk.clear()
     p.extra_syms.clear()
     p.extra_lits.clear()
+    p.extra_blits.clear()
+    p.extra_blit_off.clear()
+    p.extra_blit_len.clear()
+    p.extra_blit_nid.clear()
     p.fix_nodes.clear()
     p.gp_name.clear()
     p.gp_bstart.clear()
@@ -685,6 +701,16 @@ fn p_merge_ctx_into_globals(p: ParseCtx) {
         i = 0
         while i < n_drvn {
             ast_attach_derives(p.drv_nid[i], base_drv + p.drv_idx[i], p.drv_cnt[i])
+            i += 1
+        }
+    }
+
+    if p.extra_blit_nid.len() > 0 {
+        let base = ast_blit_append(p.extra_blits, p.extra_blit_off, p.extra_blit_len)
+        i = 0
+        while i < p.extra_blit_nid.len() {
+            let nid = p.extra_blit_nid[i]
+            g_n_i0[nid] = base + (g_n_i0[nid] & (P_EXTRA_SYM_BIT - 1))
             i += 1
         }
     }
@@ -1722,13 +1748,24 @@ fn parse_stmt(mut p: ParseCtx) -> i64 {
         p.pos += 1
         var cond: i64 = -1
         var msg: i64 = -1
+        let open = p.pos
+        var whole = true
         if p_eat(mut p, TK_LPAREN) {
             cond = parse_expr(mut p)
             if p_eat(mut p, TK_COMMA) {
                 if !p_at(p, TK_RPAREN) { msg = parse_expr(mut p) }
+                p_expect(mut p, TK_RPAREN, "`)`")
+                whole = false
+            } else {
+                p_expect(mut p, TK_RPAREN, "`)`")
+                // `assert (a ?? 0) == 5`: the parentheses were only the start of the condition
+                let nk: i64 = p.lx.tok_kind[p.pos]
+                whole = nk == TK_AMPAMP || nk == TK_PIPEPIPE ||
+                    (p.lx.tok_nl[p.pos] == 0 && nk != TK_SEMI && nk != TK_RBRACE && nk != TK_EOF)
+                if whole { p.pos = open }
             }
-            p_expect(mut p, TK_RPAREN, "`)`")
-        } else {
+        }
+        if whole {
             cond = parse_expr(mut p)
             if p_eat(mut p, TK_COMMA) { msg = parse_expr(mut p) }
         }
@@ -2043,6 +2080,7 @@ fn parse_postfix(mut p: ParseCtx) -> i64 {
                 expr = p_new_sym(mut p, NK_FIELD_ACCESS, st, p_prev_end(p), expr, fe, 0, 0, SYM_DYN_FIELD, 0)
                 continue
             }
+            let tuple_field = p.lx.tok_kind[p.pos] == TK_INT
             let mem_sym = p_member_ident_sym(mut p)
             // Optional generic args on method/struct/enum `x.foo[T](...)` / `mod.Box[T] { ... }` / `mod.Maybe[T].Some(...)`
             var m_targs: i64 = 0
@@ -2050,7 +2088,7 @@ fn parse_postfix(mut p: ParseCtx) -> i64 {
                 m_targs = parse_type_args_brackets(mut p)
             }
             let ak = p.lx.tok_kind[p.pos]
-            if ak == TK_LPAREN && p.lx.tok_nl[p.pos] == 0 {
+            if ak == TK_LPAREN && p.lx.tok_nl[p.pos] == 0 && !tuple_field {
                 let mark = p.kid_stk.len()
                 parse_call_args_into(mut p)
                 if p.no_struct == 0 && p.lx.tok_kind[p.pos] == TK_LBRACE && p.lx.tok_nl[p.pos] == 0 {
@@ -2567,6 +2605,15 @@ fn parse_interp_str_node(mut p: ParseCtx, raw: str, st: i64, en: i64) -> i64 {
     id
 }
 
+fn p_blit_put(mut p: ParseCtx, lx: LexBuf, id: i64) -> i64 {
+    let data = lx.blits_data.slice_copy(lx.blits_off[id], lx.blits_len[id])
+    if p.node_end == 0 { return ast_blit_put(data) }
+    p.extra_blit_off.push(p.extra_blits.len())
+    p.extra_blit_len.push(data.len())
+    p.extra_blits.push_bytes(data)
+    P_EXTRA_SYM_BIT | (p.extra_blit_off.len() - 1)
+}
+
 // Parses a small expression string (used by `${expr}` interpolation) by saving & restoring token pools.
 // Parses a small expression string (used by `${expr}` interpolation) by appending
 // its lexed tokens to the end of `p.lx.tok_*` and truncating back afterwards (O(expr_len)).
@@ -2601,7 +2648,7 @@ fn parse_embedded_expr(mut p: ParseCtx, expr_src: str, span_off: i64) -> i64 {
         p.lx.tok_start.push(sub_lx.tok_start[i])
         p.lx.tok_end.push(sub_lx.tok_end[i])
         p.lx.tok_nl.push(sub_lx.tok_nl[i])
-        p.lx.tok_int.push(sub_lx.tok_int[i])
+        p.lx.tok_int.push(if sub_lx.tok_kind[i] == TK_BSTR { p_blit_put(mut p, sub_lx, sub_lx.tok_int[i]) } else { sub_lx.tok_int[i] })
         var s = sub_lx.tok_sym[i]
         if s >= LEX_LOCAL_SYM_BIT {
             s = smap[s & (LEX_LOCAL_SYM_BIT - 1)]
@@ -2786,7 +2833,9 @@ fn parse_primary(mut p: ParseCtx) -> i64 {
     if k == TK_BSTR {
         let bid = p.lx.tok_int[p.pos]
         p.pos += 1
-        return p_new_sym(mut p, NK_LIT_BSTR, st, p_prev_end(p), bid, 0, 0, 0, 0, 0)
+        let id = p_new_sym(mut p, NK_LIT_BSTR, st, p_prev_end(p), bid, 0, 0, 0, 0, 0)
+        if bid >= P_EXTRA_SYM_BIT { p.extra_blit_nid.push(id) }
+        return id
     }
     if k == TK_CSTR {
         let lit = p.lx.tok_sym[p.pos]
@@ -4929,6 +4978,19 @@ fn register_module_defs(mid: i64) {
     }
 }
 
+// `wasm`, `mem`, `dom` and `canvas` name the host interface of a standalone
+// module, unless the program gives the name another meaning.
+fn bind_island_host(mid: i64) {
+    let host = g_mod_by_key.get_or("std.rt_island", -1)
+    if host < 0 || g_mod_is_std[mid] != 0 { return }
+    for ns in ["wasm", "mem", "dom", "canvas"] {
+        let sym = sym_intern_str(ns)
+        if mod_resolve_alias_sym(mid, sym) < 0 && mod_resolve_local_sym(mid, sym) < 0 {
+            mod_add_alias_sym(mid, sym, host)
+        }
+    }
+}
+
 fn bind_module_imports(mid: i64) {
     let mod_node: i64 = g_mod_root[mid]
     if mod_node < 0 { return }
@@ -5737,6 +5799,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
             g_p_has_memfs = 1
             let _ = discover_module_dfs("std.effects_rt", entry_dir, mut dm)
         }
+        if target == NATIVE_WASM { let _ = discover_module_dfs("std.rt_island", entry_dir, mut dm) }
         if str.eq(mode_key, "mir") {
             let _ = discover_module_dfs("std.rt_core", entry_dir, mut dm)
             if g_mod_by_key.contains("std.ui") && !target_ui_unsupported(target) {
@@ -5747,7 +5810,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
                 let _ = discover_module_dfs("std.rt_ui_rpc", entry_dir, mut dm)
                 let _ = discover_module_dfs("std.rt_ui_platform", entry_dir, mut dm)
             }
-            if target != NATIVE_WEB && (g_mod_by_key.contains("std.net") || g_mod_by_key.contains("std.http")) {
+            if !target_wasm(target) && (g_mod_by_key.contains("std.net") || g_mod_by_key.contains("std.http")) {
                 let _ = discover_module_dfs("std.rt_net_http", entry_dir, mut dm)
             }
             if g_mod_by_key.contains("std.crypto") {
@@ -5820,7 +5883,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
         } else if g_p_has_server != 0 {
             let _ = ensure_module_loaded("std.rt_ui_rpc", entry_dir)
         }
-        if target != NATIVE_WEB && (g_mod_by_key.contains("std.net") || g_mod_by_key.contains("std.http")) {
+        if !target_wasm(target) && (g_mod_by_key.contains("std.net") || g_mod_by_key.contains("std.http")) {
             let _ = ensure_module_loaded("std.rt_net_http", entry_dir)
         }
         if g_mod_by_key.contains("std.crypto") {
@@ -5856,6 +5919,7 @@ pub fn parse_program_for_target(entry_path: str, entry_src: str, allow_gmeta: bo
     while m < g_mod_count {
         if g_mod_from_gmeta[m] == 0 {
             bind_module_imports(m)
+            if target == NATIVE_WASM { bind_island_host(m) }
         }
         m += 1
     }
@@ -5918,7 +5982,7 @@ pub fn parse_single_file(file_path: str, src: str) -> i64 {
     root
 }
 
-/// Parses `entry_src` (full AST for monolithic `--emit-ir`, `--target wasm32`, `fmt`, `lint`, `audit`).
+/// Parses `entry_src` (full AST for `fmt`, `lint`, `audit`).
 pub fn parse_program(entry_path: str, entry_src: str) -> i64 with fs.Read {
     parse_program_opts(entry_path, entry_src, false, "mono")
 }

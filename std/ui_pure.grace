@@ -2674,11 +2674,7 @@ fn measure_node(mut layout: PureLayout, node: PureUiNode, viewport: f64, parent:
         let ci = measure_node(mut layout, child, viewport, idx, key, count, lookup)
         if ci < 0 { continue }
         if last < 0 { box.first = ci }
-        else {
-            var prev = boxes[last]
-            prev.next = ci
-            boxes[last] = prev
-        }
+        else { boxes[last].next = ci }
         last = ci
         let c = boxes[ci]
         let st = c.style
@@ -2940,8 +2936,9 @@ fn arrange_node(mut boxes: Vec[LayoutBox], idx: i64) {
         extent_x = ui_fmax(extent_x, c.x - x + c.w + b.mar_r)
         extent_y = ui_fmax(extent_y, c.y - y + c.h + b.mar_b)
         boxes[ci] = c
+        let next = c.next
         arrange_node(mut boxes, ci)
-        ci = c.next
+        ci = next
     }
     var updated = boxes[idx]
     updated.extent_x = ui_fmax(0.0, extent_x - w)

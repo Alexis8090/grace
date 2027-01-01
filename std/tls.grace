@@ -1401,7 +1401,7 @@ impl TlsServerConfig {
         let ncerts = pem_extract_blocks_strict(cert_pem, "CERTIFICATE", mut cder, mut coffs, mut clens)
         let parsed_key = parse_private_key_pem(key_pem)
         let kkind = parsed_key.kind
-        let pk = parsed_key.priv_key
+        let pk = take parsed_key.priv_key
         var key_ok = false
         if ncerts > 0 && kkind != PUBKEY_UNKNOWN && pk.len() == 32 {
             let leaf = parse_x509(cder.slice_copy(coffs[0], clens[0]))
@@ -2109,7 +2109,7 @@ fn tls_client_handshake(mut st: TlsStream, host: str, cfg: TlsConfig, bind: bool
                 retry_pub = crypto.p256_public_key(p256_priv)
             } else if hrr_group == GROUP_X25519 || hrr_group == 0 {
                 cur_group = GROUP_X25519
-                retry_pub = x25519_pub
+                retry_pub = x25519_pub.slice_copy(0, x25519_pub.len())
             } else {
                 st.err = "tls_unsupported_hrr_group"
                 return false

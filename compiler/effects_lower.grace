@@ -3859,7 +3859,7 @@ pub fn effects_lower_module(mod_node: i64) {
 }
 
 /// Converts synthetic effect-scope `NK_WITH` wrappers (used by `check_module`)
-/// into zero-cost `NK_BLOCK` nodes so `mir_lower_module` / `wasm_emit_module`
+/// into zero-cost `NK_BLOCK` nodes, so that `mir_lower_module` can
 /// preserve exact expression kinds, struct types, and ownership inference.
 pub fn effects_finalize_for_codegen() {
     if g_el_inited == 0 || g_el_scope_wrappers.len() == 0 { return }

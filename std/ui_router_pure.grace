@@ -16,11 +16,6 @@ impl RouteStack {
         RouteStack { data: Bytes.new(), starts: Vec.new() }
     }
 
-    fn release(mut self) {
-        __rt.bytes_free(self.data)
-        __rt.vec_free(self.starts)
-    }
-
     fn at(self, i: i64) -> str {
         if i < 0 || i >= self.starts.len() { return "" }
         let start = self.starts[i]
@@ -147,15 +142,6 @@ impl PureRouter {
         var past = RouteStack.new()
         past.push(normalized_url(initial_path))
         PureRouter { past: past, future: RouteStack.new(), manifest: RouteStack.new() }
-    }
-
-    pub fn __drop(mut self) {
-        var past = self.past
-        var future = self.future
-        var manifest = self.manifest
-        past.release()
-        future.release()
-        manifest.release()
     }
 
     pub fn full_path(self) -> str { self.past.at(self.past.starts.len() - 1) }

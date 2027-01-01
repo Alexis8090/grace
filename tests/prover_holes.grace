@@ -157,8 +157,9 @@ fn hole_field(i: i64) -> i64 {
 
 // The field holds somebody else's vector, and only the callee resizes it
 @noinline
-fn hole_field_aliases_local(i: i64) -> i64 {
-    var v = mk(3)
+fn hole_field_aliases_local(i: i64) -> i64 { field_aliases(mk(3), i) }
+@noinline
+fn field_aliases(v: Vec[i64], i: i64) -> i64 {
     var b = Bag { items: v }
     if i >= 0 && i < v.len() { shrink(mut b.items); return v[i] }
     0

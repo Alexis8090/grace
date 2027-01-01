@@ -109,6 +109,7 @@ pub fn embedded_std_source(name: str) -> str {
     if str.eq(name, "rt_ui_rpc") { return include_str("std/rt_ui_rpc.grace") }
     if str.eq(name, "rt_ui_ssr") { return include_str("std/rt_ui_ssr.grace") }
     if str.eq(name, "rt_ui_web") { return include_str("std/rt_ui_web.grace") }
+    if str.eq(name, "rt_island") { return include_str("std/rt_island.grace") }
     if str.eq(name, "rt_web") { return include_str("std/rt_web.grace") }
     if str.eq(name, "rt_ui_platform") { return include_str("std/rt_ui_platform.grace") }
     if str.eq(name, "rt_json_write") { return include_str("std/rt_json_write.grace") }

@@ -218,6 +218,62 @@ pub fn native_compile_ex(
     path: str, src: str, out: str, level: i64, checked: bool,
     tests: bool, emit_mir: bool, supercompile: bool, emit_shared: bool, target: i64, triple: str,
 ) -> bool with fs.Read + fs.Write {
+    compile_program(path, src, out, level, checked, tests, emit_mir, supercompile, emit_shared, target, triple, "")
+}
+
+/// Compiles `path` to a WebAssembly module that needs no browser host. A
+/// nonempty `component` is the name of the WIT world to wrap the module in.
+pub fn wasm_compile(path: str, src: str, out: str, level: i64, checked: bool, component: str) -> bool with fs.Read + fs.Write {
+    compile_program(path, src, out, level, checked, false, false, false, false, NATIVE_WASM, "wasm32", component)
+}
+
+// What a standalone module exports: every `@export` function, and the `pub`
+// functions and `main` of the entry file. A generic function has no single
+// signature to export.
+fn wasm_entry_exports(root: i64) -> Vec[i64] {
+    var out = Vec[i64].new()
+    var i = 0
+    while i < ast_clen(root) {
+        let f = ast_child(root, i)
+        if g_n_kind[f] == NK_FN && g_n_i2[f] >= 0 && ast_gparam_count(f) == 0 && ((g_n_i0[f] & FN_EXPORT) != 0 ||
+           (g_n_mod[f] == 0 && ((g_n_i0[f] & FN_PUB) != 0 || g_n_sym0[f] == SYM_MAIN))) { out.push(f) }
+        i += 1
+    }
+    if !exports_text(out) { return out }
+    // The host needs the allocator to pass a string and to free a result.
+    i = 0
+    while i < ast_clen(root) {
+        let f = ast_child(root, i)
+        if g_n_kind[f] == NK_FN && str.eq(g_mod_key.get(g_n_mod[f]), "std.rt_alloc") {
+            let name = sym_str(g_n_sym0[f])
+            if str.eq(name, "grace_alloc") || str.eq(name, "grace_free") { out.push(f) }
+        }
+        i += 1
+    }
+    out
+}
+
+fn exports_text(fns: Vec[i64]) -> bool {
+    for f in fns {
+        if is_str_type(g_n_i1[f]) { return true }
+        var i = 0
+        while i < ast_clen(f) {
+            let p = ast_child(f, i)
+            if g_n_kind[p] == NK_PARAM && is_str_type(g_n_i1[p]) { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+fn is_str_type(ty: i64) -> bool {
+    ty >= 0 && g_n_kind[ty] == NK_TY_PATH && str.eq(sym_str(g_n_sym1[ty]), "str")
+}
+
+fn compile_program(
+    path: str, src: str, out: str, level: i64, checked: bool,
+    tests: bool, emit_mir: bool, supercompile: bool, emit_shared: bool, target: i64, triple: str, component: str,
+) -> bool with fs.Read + fs.Write {
     let prof = sys.has_env("GRACE_PROFILE")
     let t_start = if prof { time.now_ns() } else { 0 }
     g_native_last_server_fns = 0
@@ -229,7 +285,7 @@ pub fn native_compile_ex(
     }
     let extra_libs = native_collect_link_libs(path, pkg_ast)
     native_cache_set_link_libs(native_libs_cache_key(path, extra_libs, target, triple))
-    let cache_triple = if emit_shared { str.concat(triple, "-shared") } else { triple }
+    let cache_triple = if emit_shared { triple + "-shared" } else if str.len(component) > 0 { triple + "-component-" + component } else { triple + "" }
     if !emit_mir && !supercompile && !str.eq(path, "<repl>") {
         var fast_hit = NativeFastHit { srv_fns: 0 }
         if native_cache_fast_restore(path, src, out, level, checked, tests, target, cache_triple, mut fast_hit) {
@@ -248,6 +304,8 @@ pub fn native_compile_ex(
             io.eprintln("error: Windows desktop UI is not supported")
         } else if target_ios(target) {
             io.eprintln("error: iOS native UI is not supported")
+        } else if target == NATIVE_WASM {
+            io.eprintln("error: `std.ui` needs a browser host; build this program with `--target web`")
         } else {
             io.eprintln("error: Android native UI is not supported")
         }
@@ -262,11 +320,12 @@ pub fn native_compile_ex(
         native_cache_prefetch_identity()
     } else if !emit_mir && !supercompile && !str.eq(path, "<repl>") && diag_error_count() == 0 {
         cache = native_cache_path(path, level, checked, tests, target, cache_triple)
-        if native_cache_restore_ex(cache, out, target != NATIVE_WEB) {
+        if native_cache_restore_ex(cache, out, !target_wasm(target)) {
             native_cache_fast_store(path, level, checked, tests, target, cache_triple, cache, srv_fns)
             return true
         }
     }
+    let wasm_exports = if target == NATIVE_WASM { wasm_entry_exports(root) } else { Vec[i64].new() }
     let t_derive0 = if prof { time.now_ns() } else { 0 }
     expand_derives_and_comptime(root)
     let t_mono0 = if prof { time.now_ns() } else { 0 }
@@ -302,6 +361,7 @@ pub fn native_compile_ex(
     if errs > 0 { return false }
     diag_clear()
     effects_finalize_for_codegen()
+    for f in wasm_exports { g_n_i0[f] = g_n_i0[f] | FN_EXPORT }
     let t_lower0 = if prof { time.now_ns() } else { 0 }
     var m = mir_new()
     var shards = Vec[MirMod].new()
@@ -328,7 +388,7 @@ pub fn native_compile_ex(
     }
     let mir_arch = if target_arm64(target) {
         MIR_ARCH_ARM64
-    } else if target == NATIVE_WEB {
+    } else if target_wasm(target) {
         MIR_ARCH_WASM
     } else {
         MIR_ARCH_X64
@@ -376,7 +436,7 @@ pub fn native_compile_ex(
         let ow = sowner[init]
         ow >= 0 && shards[ow].fn_entry_bb[init] >= 0
     } else { m.fn_entry_bb[init] >= 0 }
-    if !emit_shared && !entry_ok {
+    if !emit_shared && !entry_ok && target != NATIVE_WASM {
         io.eprintln("error: native executable requires a main function")
         return false
     }
@@ -401,8 +461,8 @@ pub fn native_compile_ex(
         let raw_lpath = m.link_libs.get(sl_i)
         let lpath = native_expand_lib_target(raw_lpath, target, triple)
         if elf_is_static_path(lpath) {
-            if target == NATIVE_WEB {
-                io.eprintln(str.concat("error: direct static `.o`/`.a` linking is not supported for `--target web` (`", str.concat(lpath, "`)")))
+            if target_wasm(target) {
+                io.eprintln("error: direct static `.o`/`.a` linking is not supported for `--target " + target_label(target) + "` (`" + lpath + "`)")
                 return false
             }
             var in_extra = false
@@ -498,15 +558,17 @@ pub fn native_compile_ex(
         }
     }
     if !used_direct_shards {
+        if target == NATIVE_WASM { wasm_lower_traps(mut m) }
         mir_optimize(mut m, level)
         t_ver2_0 = if prof { time.now_ns() } else { 0 }
         if !native_verify(m, "optimization") { return false }
         t_cg0 = if prof { time.now_ns() } else { 0 }
         if emit_mir {
             ok = fs.write_text(tmp, mir_dump(m))
-        } else if target == NATIVE_WEB {
-            let wasm = wasm_codegen_mir(m, entry, init)
-            if str.len(wasm_mir_error()) > 0 { io.eprintln(wasm_mir_error()); return false }
+        } else if target_wasm(target) {
+            var wasm = if target == NATIVE_WEB { wasm_codegen_mir(m, entry, init) } else { wasm_codegen_standalone(m, init) }
+            if str.len(wasm_mir_error()) > 0 { io.eprintln("error: " + wasm_mir_error()); return false }
+            if str.len(component) > 0 { wasm = wasm_wrap_component(wasm, root, component) }
             ok = wasm.len() > 0 && fs.write_bytes(tmp, wasm)
         } else if target == NATIVE_WINDOWS_ARM64 {
             ok = arm64_pe_codegen_module_link(m, entry, init, tmp, static_data, static_offs, static_lens) > 0

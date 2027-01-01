@@ -433,6 +433,8 @@ pub static mut SYM_SET_LEN: i64 = 0
 pub static mut SYM_PARSE: i64 = 0
 pub static mut SYM_PUSH: i64 = 0
 pub static mut SYM_POP: i64 = 0
+pub static mut SYM_REMOVE: i64 = 0
+pub static mut SYM_SWAP_REMOVE: i64 = 0
 pub static mut SYM_GET: i64 = 0
 pub static mut SYM_SET: i64 = 0
 pub static mut SYM_MOD_STD_STR: i64 = 0
@@ -664,6 +666,18 @@ pub static mut g_verify_proofs: i64     = 0
 pub static mut g_refine_unproved: HashSet  = 0
 pub static mut g_refine_checked: HashSet   = 0
 pub static mut g_chk_f64_vecs: HashSet     = 0
+pub const CL_ONCE: i64 = 1 // it gives away something it captured
+pub const CL_LOCAL: i64 = 2 // it has a name
+pub const CL_VALUE: i64 = 4 // ... which is used for more than calling it
+pub const CL_OLD: i64 = 8 // not a closure but `w.f` in `let t = w.f`: once `w.f` is assigned the old value is `t`'s
+pub const CL_MOVED: i64 = 16 // not a closure but a name or field whose value goes to a new owner here
+pub const CL_KEPT: i64 = 32 // a value that goes into a struct or tuple but still belongs to somebody else
+pub const CL_VIEW: i64 = 64 // a struct literal given something like that, which only names a local or is an argument
+pub const CL_TAKEN: i64 = 128 // a name in a pattern that takes its value over when what it was matched from gets a new one
+pub static mut g_chk_ret_view: HashMap     = 0 // function, or call of one -> the struct literal that stands for what it returns: a struct that does not own all it has
+pub static mut g_chk_no_drop: HashSet      = 0 // structs without a destructor of their own, by node, or by the type node of a field or -1 - its name
+pub static mut g_chk_closures: HashMap     = 0 // node -> CL_*
+pub static mut g_chk_view_copy: HashSet    = 0 // `v[i]` in a `let`, or a `for`, whose struct must be copied: `v` changes while it is in use
 pub static mut g_chk_vec_elems: HashMap    = 0
 pub static mut g_chk_ran: i64              = 0
 
@@ -1114,6 +1128,8 @@ pub fn sym_init() {
     SYM_PARSE = sym_intern_str("parse")
     SYM_PUSH = sym_intern_str("push")
     SYM_POP = sym_intern_str("pop")
+    SYM_REMOVE = sym_intern_str("remove")
+    SYM_SWAP_REMOVE = sym_intern_str("swap_remove")
     SYM_GET = sym_intern_str("get")
     SYM_SET = sym_intern_str("set")
     SYM_MOD_STD_STR = sym_intern_str("std.str")
@@ -1398,7 +1414,8 @@ pub fn sym_init() {
     let _ = sym_add_flag("write_f32_le", SYMF_MUTATING_MTH)
     let _ = sym_add_flag("write_f64_le", SYMF_MUTATING_MTH)
     let _ = sym_add_flag("copy_from", SYMF_MUTATING_MTH)
-    let _ = sym_add_flag("truncate", SYMF_SHRINKING_MTH)
+    let _ = sym_add_flag("truncate", SYMF_MUTATING_MTH | SYMF_SHRINKING_MTH)
+    let _ = sym_add_flag("swap_remove", SYMF_MUTATING_MTH | SYMF_SHRINKING_MTH)
     let _ = sym_add_flag("resize", SYMF_SHRINKING_MTH)
     let _ = sym_add_flag("drain", SYMF_SHRINKING_MTH)
 
@@ -1699,6 +1716,9 @@ pub fn ast_init() {
         g_refine_checked.clear()
         g_chk_f64_vecs.clear()
         g_chk_vec_elems.clear()
+        g_chk_view_copy.clear()
+        g_chk_closures.clear()
+        g_chk_no_drop.clear()
         g_chk_ran = 0
         if g_ast_has_derive != 0 {
             g_derive_map.clear()
@@ -1848,6 +1868,9 @@ pub fn ast_init() {
     g_refine_checked   = HashSet.with_capacity(8)
     g_chk_f64_vecs     = HashSet.with_capacity(8)
     g_chk_vec_elems    = HashMap.with_capacity(8)
+    g_chk_view_copy    = HashSet.with_capacity(8)
+    g_chk_closures     = HashMap.with_capacity(8)
+    g_chk_no_drop      = HashSet.with_capacity(8)
     g_chk_ran          = 0
     g_ast_has_derive       = 0
     g_ast_has_derive_json  = 0
@@ -2175,6 +2198,8 @@ pub fn mod_register_module(key: str) -> i64 {
 
 pub fn mod_set_fpath(mid: i64, fpath: str) {
     g_mod_fpath.set(mid, fpath)
+    // A runtime module that is compiled on its own still is one
+    if str.starts_with(fpath, "std/rt_") || str.contains(fpath, "/std/rt_") { g_mod_is_rt[mid] = 1 }
     if g_mod_is_std[mid] == 0 && (str.starts_with(fpath, "std/") || str.find(fpath, "/std/") >= 0) {
         g_mod_is_std[mid] = 1
     }

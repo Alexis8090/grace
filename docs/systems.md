@@ -68,7 +68,7 @@ Grace provides ergonomic literals for low-level systems code, protocols, templat
 | Integer radices | `0xFF`, `0o755`, `0b1010_0101`, `1_000_000` | Underscore separators allowed anywhere |
 | Raw strings | `r"no \escapes"`, `r#"quotes "ok" $literal"#` | Verbatim UTF-8, no escapes or `$` interpolation |
 | Block strings | `"""\n...\n"""` | Multi-line string literal |
-| Byte strings | `b"PNG\r\n"` | Byte sequence (`Vec[u8]` / byte elements) |
+| Byte strings | `b"PNG\r\n"` | A `Bytes` value, or the contents of a `[u8; N]`; `\0` and `\xFF` are allowed |
 | C strings | `c"hello"` | Null-terminated C string literal for FFI |
 | Tagged literals | `re"^[a-z]+$"`, `sql"SELECT ... $1"` | Compile-time validated ([Comptime & Metaprogramming](./comptime.html)) |
 
@@ -151,7 +151,7 @@ Grace supports two explicit FFI isolation tiers enforced by `package.grace`'s `f
 
 ## 5. Standalone WebAssembly (`--target wasm32`)
 
-The compiler writes WebAssembly binaries directly. The standalone emitter in `compiler/wasm_codegen.grace` exports supported public or `@export` functions. The numeric example below needs no host imports.
+`--target wasm32` writes a WebAssembly module that needs no browser and no packaging. It supports the same language as `--target web`: `Vec`, strings, enums, structs, closures, destructors, SIMD and the allocator. Both targets use the backend in `compiler/mir_wasm.grace`. The module contains only the parts of the runtime that the program uses, so the numeric example below is under 320 bytes and has no imports.
 
 ```grace
 pub fn fib(n: i64) -> i64 {
@@ -184,21 +184,76 @@ test "standalone wasm32 math exports" {
 }
 ```
 
-Build the repository example with the standalone emitter.
+Build the repository example and call it from JavaScript.
 
 ```bash
 grace build examples/wasm_math.grace --target wasm32 -o math.wasm
 ```
 
+```js
+const { instance } = await WebAssembly.instantiate(await readFile("math.wasm"));
+instance.exports.fib(50n); // 12586269025n
+```
+
+### Exports
+
+The module exports `memory`, every `pub fn` of the entry file, every `@export fn` and `main` if there is one. A `pub fn` of an imported file is not exported, and neither is a generic function. A program does not need a `main`. The runtime is set up when the module is instantiated, so exports can be called in any order and any number of times.
+
+| Grace type | WebAssembly type |
+| --- | --- |
+| integers, `usize`, `bool` | `i64` (a `BigInt` in JavaScript, `0n` or `1n` for `bool`) |
+| `f64`, `f32` | `f64`, `f32` |
+| `str` | `i64`, the address in `memory` of NUL-terminated UTF-8 |
+| no result | no result |
+
+Other types cross as an `i64` address in Grace's own layout, which can change between versions. If an exported function has a `str` parameter or result, the module also exports `grace_alloc(size)` and `grace_free(address)`. The caller allocates and frees each argument, and frees each result.
+
+```js
+const { memory, greet, grace_alloc, grace_free } = instance.exports;
+const text = Buffer.from("Ada\0");
+const arg = grace_alloc(BigInt(text.length));
+text.copy(Buffer.from(memory.buffer), Number(arg));
+const result = greet(arg); // pub fn greet(name: str) -> str
+const bytes = Buffer.from(memory.buffer);
+console.log(bytes.toString("utf8", Number(result), bytes.indexOf(0, Number(result))));
+grace_free(arg);
+grace_free(result);
+```
+
+An error that an exported function throws does not reach the host. Handle it in the function and return a value for it.
+
+### Imports
+
+A module lists an import only if the program can reach a use of it. These come from the import object `grace`. Addresses and lengths are `i64`.
+
+| Import | Used by |
+| --- | --- |
+| `grace_js_write(fd, address, length)` returns `length` | `println`, `eprintln` |
+| `grace_js_random(address, length)` returns `length` | hash maps and sets, `std.crypto`, `std.rand` |
+| `grace_js_exit(code)` | `sys.exit` |
+| `grace_js_monotonic_ns()`, `grace_js_unix_ms()` | `std.time` |
+| `grace_js_read(key, address, capacity)` | `sys.env` |
+
+A function that the program declares in `extern "C"` is also imported from `grace`.
+
+### Traps
+
+A failed check (an index out of bounds, a division by zero, a failed `assert`) is a WebAssembly trap, which JavaScript sees as a `WebAssembly.RuntimeError`. The instance can still be used afterwards. A program that prints also writes the reason to file descriptor 2. In any other program the message would be the only reason for an import, so the compiler leaves it out.
+
+Files, processes, threads, blocking waits and `ctl` effects are not available on `wasm32` or `web`. `std.ui` needs `--target web`.
+
 ### Interactive Wasm32 Browser Islands
 
-A standalone island imports the host functions it uses. The following APIs support interactive islands.
+These names are available to a standalone module without a `use`, unless the program gives the name another meaning. The functions that need a host are imported from `env`, which `web.islands_runtime_js()` provides.
 
-- `wasm.state_get(slot)` / `wasm.state_set(slot, val)` — persistent island state in linear memory
-- `mem.load(offset)` / `mem.store(offset, val)` — scratch linear memory
+- `wasm.state_get(slot)` / `wasm.state_set(slot, val)` — state that lasts between calls, slots 0 to 1023
+- `mem.load(slot)` / `mem.store(slot, val)` — scratch memory, slots 0 to 12287
+- `wasm.now_ms()` / `wasm.log_i64(val)` — page clock and console
 - `canvas.*` — 2D HTML5 Canvas drawing primitives
 - `dom.*` — DOM text/attribute/class updates
 
-For a full `std.ui` browser application, use `--target web`. That pipeline lowers the app to MIR, emits WebAssembly through `compiler/mir_wasm.grace` and packages a JavaScript DOM host. See [Native & Web UI (`std.ui`)](./guide-native-ui.html), [Unified `html` & `ui` View DSL & Wasm32 Islands](./guide-web-ui.html), and [site/app.grace](https://github.com/egoist/grace/blob/master/site/app.grace) (the official Grace website built 100% in `std.ui` and compiled via `--target web`).
+An island can also use `Vec`, strings and the rest of the language. That adds the allocator, about 10 KB.
+
+For a full `std.ui` browser application, use `--target web`. That target adds the UI runtime and packages a JavaScript DOM host. See [Native & Web UI (`std.ui`)](./guide-native-ui.html), [Unified `html` & `ui` View DSL & Wasm32 Islands](./guide-web-ui.html), and [site/app.grace](https://github.com/egoist/grace/blob/master/site/app.grace) (the official Grace website built 100% in `std.ui` and compiled via `--target web`).
 
 Next: learn how to work with multi-file packages and third-party dependencies in [Packages & Third-Party Dependencies](./guide-packages.html).

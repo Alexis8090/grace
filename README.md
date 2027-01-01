@@ -97,5 +97,5 @@ Use `grace test` on the host. For a cross-build, run the generated test executab
 | Intermediate representation | [MIR](compiler/mir.grace), [lowering](compiler/mir_lower.grace), [optimization](compiler/mir_opt.grace) and [runtime symbol resolution](compiler/native_std.grace) |
 | Machine code | [x86-64](compiler/x64_isel.grace) and [ARM64](compiler/arm64_isel.grace) instruction selection, register allocation and encoding |
 | Native executable formats | [x86-64 ELF](compiler/elf_linker.grace), [ARM64 ELF](compiler/arm64_elf.grace), [Mach-O](compiler/macho_linker.grace), [x86-64 PE](compiler/pe_linker.grace) and [ARM64 PE](compiler/arm64_pe.grace) |
-| WebAssembly | [Standalone modules](compiler/wasm_codegen.grace), [browser MIR backend](compiler/mir_wasm.grace), [web packaging](compiler/build_pipe.grace) and [browser host](runtime/ui_web_host.js) |
+| WebAssembly | [Backend for standalone and browser modules](compiler/mir_wasm.grace), [island host functions](std/rt_island.grace), [web packaging](compiler/build_pipe.grace) and [browser host](runtime/ui_web_host.js) |
 | Runtime | [Allocation and startup](std/rt_alloc.grace), [containers, synchronization and threads](std/rt_core.grace), and platform modules under [std](std/) |

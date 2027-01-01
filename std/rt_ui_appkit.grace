@@ -245,7 +245,7 @@ static mut mac_root_class: i64 = 0
 static mut mac_overlay_class: i64 = 0
 static mut mac_tls: i64 = 0
 
-fn mac_find(view: i64) -> MacHost {
+fn mac_find(view: i64) -> MacHost of(static) {
     var host = mac_hosts
     while __mem.ptr_of(host) != 0 {
         if host.root == view || host.overlay == view { return host }
@@ -254,7 +254,7 @@ fn mac_find(view: i64) -> MacHost {
     0 as MacHost
 }
 
-fn mac_window(win: NuiWindow) -> MacHost {
+fn mac_window(win: NuiWindow) -> MacHost of(static) {
     var host = mac_hosts
     while __mem.ptr_of(host) != 0 {
         if __mem.ptr_of(host.win) == __mem.ptr_of(win) { return host }

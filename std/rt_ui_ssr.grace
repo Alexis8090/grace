@@ -196,18 +196,14 @@ fn finish_job(mut a: NuiApp, job: FetchJob, cb: i64) {
 fn drain_fetches(mut a: NuiApp, wait: bool) {
     var i = 0
     while i < a.fetches.len() {
-        let job = a.fetches[i].job
-        if !wait && job.ready.load() == 0 {
+        if !wait && a.fetches[i].job.ready.load() == 0 {
             i += 1
             continue
         }
-        let _ = a.fetches[i].worker.join()
-        let cb = a.fetches[i].cb
         // Remove first, since a callback can enqueue work or step recursively.
-        let last = a.fetches.len() - 1
-        if i != last { a.fetches[i] = a.fetches[last] }
-        a.fetches.set_len(last)
-        finish_job(mut a, job, cb)
+        var done = a.fetches.swap_remove(i)
+        let _ = done.worker.join()
+        finish_job(mut a, done.job, done.cb)
     }
 }
 

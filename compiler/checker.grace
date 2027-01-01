@@ -11,6 +11,7 @@ use std.io
 use std.sys
 use compiler.par.*
 use compiler.ast.*
+use compiler.lends.*
 use compiler.mono.{mono_origin_tmpl_ro}
 use compiler.view_dsl.*
 use compiler.relprove.*
@@ -28,11 +29,14 @@ static mut g_global_tn: HashMap  = 0 // (mid << 32) | sym -> tname SymId
 static mut g_global_tnode: HashMap = 0 // (mid << 32) | sym -> canonical tnode
 static mut g_global_tup: HashMap = 0 // (mid << 32) | sym -> tuple signature SymId
 static mut g_global_ity: HashMap = 0 // (mid << 32) | sym -> ITY_*
+static mut g_lit_ty: HashMap     = 0 // `[..]`, `(..)` or a struct or enum -> a type node for it, filled in when the literal is checked
+static mut g_chk_fu: Vec[i64]    = 0 // see `out_fu`
+static mut g_chk_fa: Vec[i64]    = 0 // see `out_fa`
 static mut g_impl_fn: HashMap    = 0 // (mid << 32) | sym_concat_dot(target, method) -> fn_node
 static mut g_var_seen: HashMap   = 0 // (mid << 32) | vsym -> first enum node
 static mut g_var_ambig: HashMap  = 0 // (mid << 32) | vsym -> 1 if ambiguous across enums in mid
 static mut g_chk_has_alias: i64  = 0 // 1 if any NK_TYPE_ALIAS exists in the program
-static mut g_struct_has_drop: HashSet  = 0 // NK_STRUCT node_id -> has fn __drop
+static mut g_struct_has_drop: HashMap  = 0 // NK_STRUCT node_id -> its fn __drop
 static mut g_struct_is_copy: HashSet   = 0 // NK_STRUCT node_id -> valid `copy struct`
 static mut g_enum_has_payload: HashSet = 0 // NK_ENUM node_id -> has >= 1 payload variant
 
@@ -53,6 +57,10 @@ const TY_SIMD: i64  = 7
 //   <= -101   = ambient builtin concrete type (sym = -(tnode + 100))
 const TNODE_NONE: i64  = 0
 const TNODE_TUPLE: i64 = -1
+const PART_MADE: i64 = -2 // not a type: made by a function (given as the element type) that may have put parts of its arguments in it
+const PART_AT: i64 = -3 // not a type either: the place given as the element type
+const PART_IN: i64 = 1 << 40 // with the element type: of a field of something made that way
+const PART_PLAIN: i64 = 1 << 41 // ... or a struct with nothing to free, which is gone only with the buffer it is in
 
 // Narrow & unsigned integer subtype tags
 const ITY_NONE: i64 = 0
@@ -78,6 +86,10 @@ const LF_OWNED_VAL: i64  = 1024
 const LF_MUST_LIVE: i64  = 4096 // unconsumed `must struct` / `must enum` linear obligation
 const LF_MUST_ELEM: i64  = 8192 // `Vec[MustT]` holding linear `must` elements
 const LF_ONCE_FN: i64    = 16384 // `once fn(...)` affine-linear callable (moved after 1st call)
+const LF_ALIAS: i64      = 32768 // shares a value that something else owns; readable, never movable
+const LF_STALE: i64      = 65536 // names a part of a value that a call since may have replaced: see `chk_stale_use`
+const LF_VIEW: i64       = 131072 // names a plain struct inside a container's buffer
+const LF_GONE: i64       = 98306 // LF_MOVED | LF_ALIAS | LF_STALE: what a branch may have done to a local's ownership
 const LF_DBM_MASK: i64   = 240 // LF_NONNEG | LF_NONZERO | LF_POS | LF_HAS_CONST
 
 const SAFE_STEP_MAX: i64 = 1048576            // 2^20
@@ -94,6 +106,12 @@ const REQ_VIOLATED: i64 = -1
 const REQ_UNKNOWN: i64  = 0
 const REQ_PROVED: i64   = 1
 static mut g_chk_mod_std_str: i64 = -2
+
+// How a value is handed over: to an enum, a `Vec` or another name (0), by `take` (1), or to a name
+// that owns it only when the branch taken did
+const MV_IF_OWNED: i64 = 2
+const MV_STORED: i64 = 3 // see `chk_stored`
+const MV_INTO: i64 = 1000 // plus a local: like MV_IF_OWNED, for a local that may live longer than where the value comes from
 static mut g_chk_mod_std_ui: i64 = -1
 static mut g_chk_mod_std_collections: i64 = -2
 
@@ -603,11 +621,25 @@ struct ChkCtx {
     loc_refine: Vec[i64],
     loc_velem: Vec[i64],
     loc_velem_tnode: Vec[i64],
+    loc_velem_tup: Vec[i64],
     loc_stmt_id: Vec[i64],
     loc_blk_depth: Vec[i64],
     loc_arena_src: Vec[i64],
     loc_decl_prov: Vec[i64],
+    loc_own: Vec[i64], // owning slot + 1: what an alias shares, or what a pattern binding was taken from
+    loc_own_uid: Vec[i64], // uid of that owner: its slot may be reused by another local
+    vw_ev: Vec[i64], // (uid, EV_*, detail) until the function has been checked
+    vw_uid: Vec[i64], // locals that may be a view, each with ...
+    vw_of: Vec[i64], // ... one that it may be, see `g_chk_ev`
+    loc_pat: Vec[i64], // for a name from a pattern: that pattern
+    loc_body: Vec[i64], // ... and the block it is for, or -1
+    loc_own_for: Vec[i64], // the `for` whose item this is, or -1: an element of `loc_own_e`
+    loc_own_e: Vec[i64], // place expression an alias was read from
     hole_loc: Vec[i64],
+    loc_ty_node: Vec[i64], // the type a local is declared with, or -1
+    cl_ty: HashMap, // closure -> type node of what it returns
+    lit_at: HashMap, // array literal -> where its elements start in `lit_el`
+    lit_el: Vec[i64], // type, tnode, tuple and integer kind of each element
     hole_fsym: Vec[i64],
     hole_st: Vec[i64],
     hole_en: Vec[i64],
@@ -653,6 +685,50 @@ struct ChkCtx {
     cur_fn_effs: Vec[i64],
     active_with_effs: Vec[i64],
     loop_starts: Vec[i64],
+    loop_nloc: Vec[i64], // locals declared before each open loop
+    loop_mv: Vec[i64], // per open loop: moved bits at entry, then moved bits seen at `break`
+    st_uid: Vec[i64], // calls that made a local stale: its uid, ...
+    st_call: Vec[i64],
+    st_ty: Vec[i64],
+    st_place: Vec[i64],
+    st_arg: Vec[i64], // ... and what they may have changed
+    out_set: Vec[i64], // see `g_chk_set`
+    out_no_drop: Vec[i64], // see `g_chk_no_drop`
+    out_view: Vec[i64], // see `g_chk_views`
+    out_cast: Vec[i64], // see `g_chk_cast`
+    out_fu: Vec[i64], // uses of closures, other than calls: closure or `fn` parameter, and the expression (-1: unknown, -2: the parameter was seen)
+    out_fa: Vec[i64], // ... and where such an expression goes: expression, function that is called (-1: another name for it), argument
+    out_ev: Vec[i64], // see `g_chk_ev`
+    out_kept: Vec[i64], // see `g_chk_kept`
+    out_gone: Vec[i64], // see `g_rp_gone`
+    out_cl: Vec[i64], // (closure, CL_*), see `g_chk_closures`
+    as_callee: i64, // the name checked next is being called
+    out_copy: Vec[i64], // see `g_chk_view_copy`
+    left: Vec[i64], // (start, end) of each block that leaves the function at its end
+    pt_uid: Vec[i64], // locals that are, or hold, a part of something else (`loc_prov` says of what), each with ...
+    pt_n: Vec[i64], // ... what type that part has (`TNODE_*`)
+    pt_en: Vec[i64], // ... and, for a `Vec`, its elements
+    pa_n: Vec[i64], // the same for the expression being checked
+    pa_en: Vec[i64],
+    blk_fty: i64, // `last_field_ty` of the value of the last block
+    blk_uid: i64, // the local whose whole value the last block had as its value, or -1
+    call_recv_fty: i64, // type node of the receiver, like `last_field_ty`
+    cap_log: Vec[i64], // (uid, position) of what closures read from outside
+    mv_log: Vec[i64], // (uid, start, end) of each move inside an open loop
+    mv_e: i64, // compound expression whose result is being moved, or -1
+    mv_take: i64, // 1: moved by `take`, 0: moved into an enum payload or `Vec`, MV_IF_OWNED
+    mv_kept: i64, // an MV_IF_OWNED branch named a value that stays with its owner
+    mv_pty: i64, // type node of the parameter or payload the result goes to, or -1
+    cl_is_move: i64,
+    cl_consumes: i64, // the closure being checked moves a captured value out
+    cl_once: Vec[i64], // closure nodes that may run only once
+    diag_n: i64,
+    is_scrut_ref: i64,
+    in_cond: i64, // checking the right side of `&&`: a payload may be read there, not taken
+    own_depth: i64,
+    own_false: Vec[i64],
+    part_memo: HashMap, // see `chk_has_part`
+    own_memo: HashMap, // type definition -> 1 owns something droppable, 0 does not
     active_ref_count: i64,
     fn_count: i64,
     cl_hint_p0: i64,
@@ -668,7 +744,12 @@ struct ChkCtx {
     last_tnode: i64,
     last_tup: i64,
     last_ity: i64,
-    last_field_ty: i64,
+    last_view: i64, // the struct or tuple just checked holds something that is only borrowed
+    stored_prov: i64, // what the value that `chk_stored` just looked at is borrowed from, or 0
+    view_acc: i64, // ... so does one of those checked so far
+    last_field_ty: i64, // type node of the last name, field, element or call result, or -1
+    call_mut_self: i64, // 1: the call just checked changes its receiver, 2: a builtin that drops elements
+    last_call_ty: i64, // the same while a call is being checked
     last_prov: i64,
     last_arena: i64,
     last_is_ref_val: i64,
@@ -749,11 +830,25 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         loc_refine: Vec[i64].with_capacity(64),
         loc_velem: Vec[i64].with_capacity(64),
         loc_velem_tnode: Vec[i64].with_capacity(64),
+        loc_velem_tup: Vec[i64].with_capacity(64),
         loc_stmt_id: Vec[i64].with_capacity(64),
         loc_blk_depth: Vec[i64].with_capacity(64),
         loc_arena_src: Vec[i64].with_capacity(64),
         loc_decl_prov: Vec[i64].with_capacity(64),
+        loc_own: Vec[i64].with_capacity(64),
+        vw_ev: Vec[i64].new(),
+        vw_uid: Vec[i64].new(),
+        vw_of: Vec[i64].new(),
+        loc_pat: Vec[i64].with_capacity(64),
+        loc_body: Vec[i64].with_capacity(64),
+        loc_own_for: Vec[i64].with_capacity(64),
+        loc_own_e: Vec[i64].with_capacity(64),
+        loc_own_uid: Vec[i64].with_capacity(64),
         hole_loc: Vec[i64].new(),
+        loc_ty_node: Vec[i64].with_capacity(64),
+        cl_ty: HashMap.new(),
+        lit_at: HashMap.new(),
+        lit_el: Vec[i64].new(),
         hole_fsym: Vec[i64].new(),
         hole_st: Vec[i64].new(),
         hole_en: Vec[i64].new(),
@@ -796,6 +891,50 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         cur_fn_effs: Vec[i64].with_capacity(8),
         active_with_effs: Vec[i64].with_capacity(8),
         loop_starts: Vec[i64].with_capacity(8),
+        loop_nloc: Vec[i64].with_capacity(8),
+        loop_mv: Vec[i64].with_capacity(64),
+        st_uid: Vec[i64].new(),
+        st_call: Vec[i64].new(),
+        st_ty: Vec[i64].new(),
+        st_place: Vec[i64].new(),
+        st_arg: Vec[i64].new(),
+        out_set: Vec[i64].new(),
+        out_no_drop: Vec[i64].new(),
+        out_view: Vec[i64].new(),
+        out_cast: Vec[i64].new(),
+        out_fu: Vec[i64].new(),
+        out_fa: Vec[i64].new(),
+        out_ev: Vec[i64].new(),
+        out_kept: Vec[i64].new(),
+        out_gone: Vec[i64].new(),
+        out_cl: Vec[i64].new(),
+        as_callee: 0,
+        out_copy: Vec[i64].new(),
+        left: Vec[i64].new(),
+        pt_uid: Vec[i64].new(),
+        pt_n: Vec[i64].new(),
+        pt_en: Vec[i64].new(),
+        pa_n: Vec[i64].new(),
+        pa_en: Vec[i64].new(),
+        blk_fty: -1,
+        blk_uid: -1,
+        call_recv_fty: -1,
+        cap_log: Vec[i64].new(),
+        mv_log: Vec[i64].with_capacity(16),
+        mv_e: -1,
+        mv_take: 0,
+        mv_kept: 0,
+        mv_pty: -1,
+        cl_is_move: 0,
+        cl_consumes: 0,
+        cl_once: Vec[i64].with_capacity(4),
+        diag_n: 0,
+        is_scrut_ref: 0,
+        in_cond: 0,
+        own_depth: 0,
+        own_false: Vec[i64].with_capacity(8),
+        part_memo: HashMap.with_capacity(8),
+        own_memo: HashMap.with_capacity(32),
         active_ref_count: 0,
         fn_count: 0,
         cl_hint_p0: TY_ANY,
@@ -811,7 +950,12 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         last_tnode: 0,
         last_tup: 0,
         last_ity: 0,
+        last_view: 0,
+        stored_prov: 0,
+        view_acc: 0,
         last_field_ty: -1,
+        call_mut_self: 0,
+        last_call_ty: -1,
         last_prov: 0,
         last_arena: 0,
         last_is_ref_val: 0,
@@ -912,6 +1056,7 @@ fn c_sym_str(c: ChkCtx, id: i64) -> str {
 }
 
 fn c_diag_error(mut c: ChkCtx, code: str, msg: str, start: i64, end_pos: i64, help: str) {
+    c.diag_n += 1
     if c.is_par == 0 {
         diag_error(code, msg, start, end_pos, help)
         return
@@ -935,10 +1080,21 @@ fn chk_init() {
     g_refine_checked.clear()
     g_chk_f64_vecs.clear()
     g_chk_vec_elems.clear()
+    g_chk_view_copy.clear()
+    g_chk_closures.clear()
+    g_chk_no_drop.clear()
+    g_chk_kept = Vec[i64].new()
+    g_chk_cast = HashSet.with_capacity(8)
+    g_chk_set = HashSet.with_capacity(8)
+    g_chk_ev = Vec[i64].new()
+    g_chk_ret_view = HashMap.with_capacity(8)
+    g_chk_fn_views = HashMap.with_capacity(8)
+    g_chk_views = Vec[i64].new()
     g_chk_ran = 1
     g_chk_has_alias = 0
     g_chk_fn_count = 0
     g_chk_mod_std_str = g_mod_by_key.get_or("std.str", -2)
+    g_chk_mod_std_collections = g_mod_by_key.get_or("std.collections", -2)
     g_chk_mod_std_ui = g_mod_by_key.get_or("std.ui", -1)
     g_chk_mod_std_collections = g_mod_by_key.get_or("std.collections", -2)
     if g_chk_inited == 1 {
@@ -969,7 +1125,7 @@ fn chk_init() {
     g_impl_fn      = HashMap.with_capacity(256)
     g_var_seen     = HashMap.with_capacity(64)
     g_var_ambig    = HashMap.with_capacity(16)
-    g_struct_has_drop  = HashSet.with_capacity(32)
+    g_struct_has_drop  = HashMap.with_capacity(32)
     g_struct_is_copy   = HashSet.with_capacity(16)
     g_enum_has_payload = HashSet.with_capacity(32)
     g_chk_inited = 1
@@ -1004,10 +1160,18 @@ fn loc_push_ty(mut c: ChkCtx, sym: i64, flags: i64, prov: i64, cval: i64, ty: i6
     c.loc_refine.push(-1)
     c.loc_velem.push(TY_ANY)
     c.loc_velem_tnode.push(0)
+    c.loc_velem_tup.push(0)
+    c.loc_ty_node.push(-1)
     c.loc_stmt_id.push(-1)
     c.loc_blk_depth.push(c.cur_blk_depth)
     c.loc_arena_src.push(0)
     c.loc_decl_prov.push(0)
+    c.loc_own.push(0)
+    c.loc_own_e.push(-1)
+    c.loc_own_for.push(-1)
+    c.loc_pat.push(-1)
+    c.loc_body.push(-1)
+    c.loc_own_uid.push(0)
     c.loc_uid.push(rp_uid(c.cur_task_idx, c.rb_cls.len() - c.rb_base))
     c.loc_rb.push(c.rb_cls.len())
     c.rb_cls.push(chk_rb_class(flags, ty, tname, 0))
@@ -1186,12 +1350,24 @@ fn loc_truncate(mut c: ChkCtx, mark: i64) {
     c.loc_refine.set_len(mark)
     c.loc_velem.set_len(mark)
     c.loc_velem_tnode.set_len(mark)
+    c.loc_velem_tup.set_len(mark)
+    c.loc_ty_node.set_len(mark)
     c.loc_stmt_id.set_len(mark)
     c.loc_blk_depth.set_len(mark)
     c.loc_arena_src.set_len(mark)
     c.loc_decl_prov.set_len(mark)
+    c.loc_own.set_len(mark)
+    c.loc_own_e.set_len(mark)
+    c.loc_own_for.set_len(mark)
+    c.loc_pat.set_len(mark)
+    c.loc_body.set_len(mark)
+    c.loc_own_uid.set_len(mark)
     c.loc_uid.set_len(mark)
     c.loc_rb.set_len(mark)
+    i = 0
+    while i < c.hole_loc.len() {
+        if c.hole_loc[i] >= mark { chk_hole_clear(mut c, c.hole_loc[i], 0) } else { i += 1 }
+    }
 }
 
 fn chk_pool_put(mut c: ChkCtx, s: str) -> i64 {
@@ -1215,6 +1391,16 @@ fn chk_vec_elem_ty_from_type(mut c: ChkCtx, ty: i64) -> i64 {
         return chk_ty_from_type_node(mut c, ast_child(ty, 0))
     }
     TY_ANY
+}
+
+// One of the values that `e` may have when it branches
+fn chk_value_leaf(e: i64) -> i64 {
+    if e < 0 { return e }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK && g_n_i0[e] >= 0 { return chk_value_leaf(g_n_i0[e]) }
+    if k == NK_IF { return chk_value_leaf(if expr_always_exits(g_n_i1[e]) { g_n_i2[e] } else { g_n_i1[e] }) }
+    if k == NK_MATCH { for i in 0..ast_clen(e) { if !expr_always_exits(g_n_i2[ast_child(e, i)]) { return chk_value_leaf(g_n_i2[ast_child(e, i)]) } } }
+    e
 }
 
 fn chk_vec_elem_ty_from_init(mut c: ChkCtx, e: i64) -> i64 {
@@ -1261,6 +1447,7 @@ fn chk_is_ambient_builtin_sym(sym: i64) -> bool {
 }
 
 fn chk_resolve_type_path_def(mut c: ChkCtx, ty: i64) -> i64 {
+    if g_n_i3[ty] > 0 { return g_n_i3[ty] - 1 }
     let full_sym: i64 = g_n_sym0[ty]
     let last_sym: i64 = g_n_sym1[ty]
     let tmod: i64 = g_n_mod[ty]
@@ -3164,7 +3351,7 @@ fn check_take_source(mut c: ChkCtx, aval: i64, st: i64, en: i64) {
             let idx = loc_find_sym(mut c, rsym)
             if idx >= 0 {
                 let fl: i64 = c.loc_flags[idx]
-                if ((fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0) || (fl & LF_REF) != 0 || (fl & LF_BORROWED) != 0 {
+                if ((fl & LF_PARAM) != 0 && (fl & (LF_TAKE_PARAM | LF_MUT)) == 0) || (fl & LF_REF) != 0 || (fl & LF_BORROWED) != 0 {
                     c_diag_error(mut c, 
                         "cannot_move_borrowed",
                         str.concat("cannot move field out of borrowed value `", str.concat(c_sym_str(c, rsym), "`")),
@@ -3175,6 +3362,771 @@ fn check_take_source(mut c: ChkCtx, aval: i64, st: i64, en: i64) {
             }
         }
     }
+}
+
+fn chk_is_plain_struct(tnode: i64) -> bool {
+    tnode >= 1 && g_n_kind[tnode - 1] == NK_STRUCT && !g_struct_is_copy.contains(tnode - 1)
+}
+
+// Whether freeing a value of this type frees memory it owns. `str` is shareable and does not count.
+fn chk_type_owns(mut c: ChkCtx, ty: i64, tname: i64, tnode: i64, tup: i64) -> bool {
+    if tup > 0 {
+        // `(i,n12,(s,n-34))`: every `n` followed by a number is a named type
+        let ts = c_sym_str(c, tup)
+        var i: i64 = 0
+        while i < str.len(ts) {
+            if str.byte_at(ts, i) == 110 && i + 1 < str.len(ts) {
+                let neg = str.byte_at(ts, i + 1) == 45
+                var v: i64 = 0
+                i = if neg { i + 2 } else { i + 1 }
+                while i < str.len(ts) && str.byte_at(ts, i) >= 48 && str.byte_at(ts, i) <= 57 { v = v * 10 + str.byte_at(ts, i) - 48; i += 1 }
+                if neg { v = 0 - v }
+                if v != 0 && chk_type_owns(mut c, TY_NAMED, if v <= -101 { 0 - v - 100 } else { 0 }, v, 0) { return true }
+            } else { i += 1 }
+        }
+        return false
+    }
+    if ty == TY_INT || ty == TY_FLOAT || ty == TY_BOOL || ty == TY_STR || ty == TY_SIMD || ty == TY_FN { return false }
+    if chk_is_droppable_type(ty, tname, tnode) { return true }
+    if tnode < 1 { return false }
+    let def = tnode - 1
+    let dk: i64 = g_n_kind[def]
+    if dk == NK_STRUCT && g_struct_is_copy.contains(def) { return false }
+    if dk == NK_ENUM && !g_enum_has_payload.contains(def) { return false }
+    if dk != NK_STRUCT && dk != NK_ENUM { return false }
+    let memo = c.own_memo.get_or(def, -1)
+    if memo >= 0 { return memo != 0 }
+    c.own_memo.insert(def, 0)
+    c.own_depth += 1
+    let smod = c.cur_mod
+    c.cur_mod = g_n_mod[def]
+    var res = false
+    var i: i64 = 0
+    while i < ast_clen(def) && !res {
+        let ch = ast_child(def, i)
+        if g_n_kind[ch] == NK_FIELD {
+            res = chk_type_node_owns(mut c, g_n_i0[ch])
+        } else if g_n_kind[ch] == NK_VARIANT {
+            var j: i64 = 0
+            while j < ast_clen(ch) && !res {
+                res = chk_type_node_owns(mut c, g_n_i0[ast_child(ch, j)])
+                j += 1
+            }
+        }
+        i += 1
+    }
+    c.cur_mod = smod
+    c.own_depth -= 1
+    if res { c.own_memo.insert(def, 1) } else { c.own_false.push(def) }
+    if c.own_depth == 0 {
+        // In a cycle, "owns nothing" was only a guess while an outer type was still open
+        if res {
+            i = 0
+            while i < c.own_false.len() { c.own_memo.insert(c.own_false[i], -1); i += 1 }
+        }
+        c.own_false.clear()
+    }
+    res
+}
+
+fn chk_type_node_owns(mut c: ChkCtx, tyn: i64) -> bool {
+    if tyn < 0 || g_n_kind[tyn] == NK_TY_REF { return false }
+    chk_type_owns(mut c, chk_ty_from_type_node(mut c, tyn), chk_tname_from_type_node(mut c, tyn), chk_tnode_from_type_node(mut c, tyn), chk_tup_from_type_node(mut c, tyn))
+}
+
+// Expressions whose value is the value of one of their branches
+fn chk_is_branching(e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    k == NK_BLOCK || k == NK_IF || k == NK_MATCH || k == NK_CATCH || (k == NK_BINARY && g_n_i0[e] == BOP_COALESCE)
+}
+
+// Call before checking `e`, whose value is about to be moved. Each branch of a branching expression
+// is then moved where it is checked, while the locals it names are still in scope.
+fn chk_move_begin(mut c: ChkCtx, e: i64, by_take: i64, pty: i64) {
+    if !chk_is_branching(e) { return }
+    c.mv_e = e
+    c.mv_take = by_take
+    c.mv_pty = pty
+}
+
+// Call after checking `e` (type `ty`, details still in `c.last_*`): gives its value away.
+// Every way of handing a value to a new owner goes through here.
+fn chk_move_out(mut c: ChkCtx, e: i64, ty: i64, by_take: i64, pty: i64) {
+    if e < 0 || chk_is_branching(e) { return }
+    if by_take != 1 && c.cur_fn_is_generic_tmpl != 0 { return }
+    let tn = c.last_tn
+    let tnode = c.last_tnode
+    let tup = c.last_tup
+    let ity = c.last_ity
+    let prov = c.last_prov
+    let arena = c.last_arena
+    let is_ref = c.last_is_ref_val
+    let is_mut = c.last_is_mut
+    c.stored_prov = 0
+    chk_move_value(mut c, e, ty, tn, tnode, prov, is_ref, by_take, pty)
+    c.last_tn = tn
+    c.last_tnode = tnode
+    c.last_tup = tup
+    c.last_ity = ity
+    c.last_prov = if by_take == MV_STORED && c.stored_prov != 0 { c.stored_prov } else { prov }
+    c.last_arena = arena
+    c.last_is_ref_val = is_ref
+    c.last_is_mut = is_mut
+}
+
+fn chk_move_value(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64, prov: i64, is_ref: i64, how: i64, pty: i64) {
+    let k: i64 = g_n_kind[e]
+    var by_take = how
+    if how >= MV_INTO {
+        // A part of something that dies first has to be taken out of it
+        var o = if k == NK_PATH || k == NK_FIELD_ACCESS || k == NK_INDEX { loc_find_sym(mut c, root_place_sym(e)) } else { -1 }
+        if o >= 0 && (c.loc_flags[o] & LF_ALIAS) != 0 { o = chk_owner_of(c, o) - 1 }
+        let last = (o > how - MV_INTO || (o == how - MV_INTO && k == NK_FIELD_ACCESS)) && is_ref == 0 && (c.loc_flags[o] & (LF_REF | LF_BORROWED | LF_ALIAS)) == 0 && ((c.loc_flags[o] & LF_PARAM) == 0 || (c.loc_flags[o] & LF_TAKE_PARAM) != 0)
+        by_take = if last && (k != NK_PATH || (c.loc_flags[loc_find_sym(mut c, root_place_sym(e))] & LF_ALIAS) != 0) { 0 } else { MV_IF_OWNED }
+    }
+    let st: i64 = g_n_start[e]
+    let en: i64 = g_n_end[e]
+    let owns = chk_type_owns(mut c, ty, tn, tnode, c.last_tup) || chk_type_node_owns(mut c, pty)
+    if by_take != 1 && !owns { return }
+    if by_take == MV_STORED { chk_stored(mut c, e, ty, tn, tnode, c.last_tup); return }
+    if owns && c.last_view != 0 && by_take != MV_IF_OWNED && (k == NK_STRUCT_LIT || k == NK_TUPLE) {
+        chk_cannot_move(mut c, "cannot give this value away: it holds something that is only borrowed here", st, en, "take ownership of that with `take`, or clone it")
+        return
+    }
+    if by_take == MV_IF_OWNED && (is_ref != 0 || ((k == NK_PATH || k == NK_FIELD_ACCESS || k == NK_INDEX) && chk_scrut_owner(mut c, e) < 0)) {
+        // Somebody else keeps the value: the new name only reads it
+        c.mv_kept = 1
+        return
+    }
+    if k == NK_PATH {
+        let idx = loc_find_sym(mut c, g_n_sym0[e])
+        if idx < 0 {
+            let sym = c_resolve_local_sym(mut c, c.cur_mod, g_n_sym0[e])
+            if owns && sym >= 0 && g_n_kind[sym] == NK_STATIC {
+                chk_cannot_move(mut c, str.concat("cannot move out of `static` `", str.concat(c_sym_str(c, g_n_sym0[e]), "`")), st, en, "clone it, or swap in a new value first")
+            }
+            return
+        }
+        if (c.loc_flags[idx] & LF_MOVED) != 0 { return }
+        if (c.loc_flags[idx] & LF_ALIAS) != 0 && (owns || ty == TY_STR || ty == TY_ANY) {
+            chk_cannot_move(mut c,
+                str.concat("cannot move out of `", str.concat(c_sym_str(c, g_n_sym0[e]), str.concat("`: ", chk_alias_reason(mut c, idx)))),
+                st, en, "move the owner instead, or clone explicitly"
+            )
+            return
+        }
+        let errs = c.diag_n
+        check_take_source(mut c, e, st, en)
+        if c.diag_n > errs { return }
+        check_active_borrows(mut c, e, false, st, en)
+        dbm_invalidate_var(mut c, g_n_sym0[e])
+        mark_moved(mut c, e, st, en)
+        chk_moved_from(mut c, idx, e, owns, st, en)
+        if owns { c.out_cl.push(e); c.out_cl.push(CL_MOVED) }
+        return
+    }
+    if k == NK_FIELD_ACCESS || k == NK_INDEX {
+        var b = e
+        var by_index = false
+        while b >= 0 && (g_n_kind[b] == NK_FIELD_ACCESS || g_n_kind[b] == NK_INDEX) {
+            if g_n_kind[b] == NK_INDEX && (g_n_i1[b] < 0 || g_n_kind[g_n_i1[b]] != NK_RANGE) { by_index = true }
+            b = g_n_i0[b]
+        }
+        if by_index && (owns || (by_take == 1 && ty == TY_STR)) {
+            chk_cannot_move(mut c, "cannot move an element out of a container by indexing it", st, en, "use `.pop()` or `.remove(i)` to take it out, or clone it")
+            return
+        }
+        let idx = if b >= 0 && g_n_kind[b] == NK_PATH { loc_find_sym(mut c, g_n_sym0[b]) } else { -1 }
+        if idx < 0 {
+            if owns && b >= 0 && g_n_kind[b] == NK_PATH {
+                let sym = c_resolve_local_sym(mut c, c.cur_mod, g_n_sym0[b])
+                if sym >= 0 && g_n_kind[sym] == NK_STATIC {
+                    chk_cannot_move(mut c, str.concat("cannot move a field out of `static` `", str.concat(c_sym_str(c, g_n_sym0[b]), "`")), st, en, "clone it, or swap in a new value first")
+                }
+            } else if owns && is_ref != 0 {
+                chk_cannot_move(mut c, "cannot move out of a borrowed value", st, en, "clone it explicitly")
+            }
+            return
+        }
+        if (c.loc_flags[idx] & LF_ALIAS) != 0 && owns {
+            chk_cannot_move(mut c,
+                str.concat("cannot move a field out of `", str.concat(c_sym_str(c, g_n_sym0[b]), str.concat("`: ", chk_alias_reason(mut c, idx)))),
+                st, en, "move it out of the owner instead, or clone explicitly"
+            )
+            return
+        }
+        let errs = c.diag_n
+        check_take_source(mut c, e, st, en)
+        if c.diag_n > errs {
+            mark_moved(mut c, e, st, en)
+            return
+        }
+        check_active_borrows(mut c, e, false, st, en)
+        dbm_invalidate_var(mut c, g_n_sym0[b])
+        mark_moved(mut c, e, st, en)
+        chk_moved_from(mut c, idx, e, owns, st, en)
+        if owns { c.out_cl.push(e); c.out_cl.push(CL_MOVED) }
+        return
+    }
+    if owns && by_take == MV_IF_OWNED && chk_lent(e) { return }
+    if owns && (is_ref != 0 || chk_lent(e)) && (k == NK_CALL || k == NK_METHOD_CALL || k == NK_CAST || k == NK_TRY) {
+        chk_cannot_move(mut c, "cannot move out of a borrowed value", st, en, "this expression returns a borrow; clone it or take the owned value")
+    }
+}
+
+// A collection hands out its own value from these methods: fine for numbers and `str`, which are copied,
+// but two owners for anything that has to be freed
+fn chk_check_copy_out(mut c: ChkCtx, f: i64, msym: i64, st: i64, en: i64) {
+    if g_n_mod[f] != g_chk_mod_std_collections || c.cur_mod == g_chk_mod_std_collections || !chk_type_node_owns(mut c, g_n_i1[f]) { return }
+    var m = c_sym_str(c, msym)
+    if str.starts_with(m, "__mono_mth_") { m = str.slice(m, 11, str.len(m)) }
+    if str.starts_with(m, "get_index") || !(str.starts_with(m, "get") || str.starts_with(m, "val_at") || str.starts_with(m, "key_at") || m == "at" || str.starts_with(m, "at__")) { return }
+    let help = if str.starts_with(m, "get") { "read it with `.with_get(key, |v| ...)`, or take it out with `.remove(key)`" } else { "read it in `.for_each(...)`, or take it out with `.remove(key)`" }
+    chk_cannot_move(mut c, "cannot copy this value out of the collection, which still owns it", st, en, help)
+}
+
+fn chk_cannot_move(mut c: ChkCtx, msg: str, st: i64, en: i64, help: str) {
+    if g_mod_is_rt[c.cur_mod] != 0 { return } // runtime modules free their memory by hand
+    c_diag_error(mut c, "cannot_move_borrowed", msg, st, en, help)
+}
+
+// Whether `e` calls a function that returns a part of one of its arguments
+fn chk_lent(e: i64) -> bool {
+    var x = e
+    while x >= 0 && g_n_kind[x] == NK_TRY { x = g_n_i0[x] }
+    x >= 0 && (g_n_kind[x] == NK_CALL || g_n_kind[x] == NK_METHOD_CALL) && g_rp_a[x] > 0 && g_fn_lends.contains(g_rp_a[x] - 1)
+}
+
+// A struct or tuple takes what it is given, like any other owner. What the function only borrows can go into
+// one too: the struct is then a view, and lives no longer than what it was made from.
+fn chk_stored(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64, tup: i64) {
+    let k: i64 = g_n_kind[e]
+    if g_mod_is_rt[c.cur_mod] != 0 || c.cur_fn_is_generic_tmpl != 0 { return }
+    let lent = chk_lent(e)
+    if (!lent && k != NK_PATH && k != NK_FIELD_ACCESS && k != NK_INDEX) || !chk_type_owns(mut c, ty, tn, tnode, tup) { return }
+    if lent { chk_kept(mut c, e, tnode); return }
+    if chk_in_container(e) {
+        chk_cannot_move(mut c, "cannot move an element out of a container by indexing it", g_n_start[e], g_n_end[e], "use `.pop()` or `.remove(i)` to take it out, or clone it")
+        return
+    }
+    let idx = loc_find_sym(mut c, root_place_sym(e))
+    if idx < 0 { return }
+    let fl: i64 = c.loc_flags[idx]
+    if (fl & (LF_REF | LF_BORROWED | LF_ALIAS)) != 0 || ((fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0) || c.last_is_ref_val != 0 {
+        if (fl & LF_ALIAS) != 0 && (chk_owner_of(c, idx) == 0 || c.loc_own_for[idx] >= 0 || chk_in_container(c.loc_own_e[idx])) {
+            chk_cannot_move(mut c, str.concat("cannot store `", str.concat(c_sym_str(c, c.loc_sym[idx]), str.concat("`: ", chk_alias_reason(mut c, idx)))), g_n_start[e], g_n_end[e], "move the owner instead, or clone explicitly")
+        } else {
+            chk_kept(mut c, e, tnode)
+            c.stored_prov = if c.last_prov != 0 { c.last_prov } else if (fl & LF_ALIAS) != 0 { chk_owner_of(c, idx) } else { idx + 1 }
+            c.last_prov = c.stored_prov
+        }
+        return
+    }
+    c.last_tn = tn
+    c.last_tnode = tnode
+    c.last_tup = tup
+    chk_move_out(mut c, e, ty, 0, -1)
+}
+
+fn chk_ev(mut c: ChkCtx, what: i64, view: i64, detail: i64) { c.out_ev.push(what); c.out_ev.push(view); c.out_ev.push(detail) }
+
+// Whether `e` calls a function that may return a view of its arguments
+fn chk_view_call(e: i64) -> bool {
+    if (g_n_kind[e] != NK_CALL && g_n_kind[e] != NK_METHOD_CALL) || g_rp_a[e] <= 0 { return false }
+    let ty: i64 = g_n_i1[g_rp_a[e] - 1]
+    ty >= 0 && g_n_kind[ty] != NK_TY_REF && ast_ty_prov_sym(ty) > 0 && !g_fn_lends.contains(g_rp_a[e] - 1)
+}
+
+// Local `uid` may be any view that `e` may be
+fn chk_take_views(mut c: ChkCtx, uid: i64, e: i64) {
+    if e < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK || k == NK_TRY { chk_take_views(mut c, uid, g_n_i0[e]) }
+    else if k == NK_IF || k == NK_BINARY { chk_take_views(mut c, uid, g_n_i1[e]); chk_take_views(mut c, uid, g_n_i2[e]) }
+    else if k == NK_CATCH { chk_take_views(mut c, uid, g_n_i0[e]); chk_take_views(mut c, uid, g_n_i1[e]) }
+    else if k == NK_MATCH { for i in 0..ast_clen(e) { chk_take_views(mut c, uid, g_n_i2[ast_child(e, i)]) } }
+    else if (k == NK_STRUCT_LIT && ast_has_view(c, e)) || chk_view_call(e) { c.vw_uid.push(uid); c.vw_of.push(e) }
+    else if k == NK_PATH && g_rp_a[e] > 0 {
+        for i in 0..c.vw_uid.len() { if c.vw_uid[i] == g_rp_a[e] { let v: i64 = c.vw_of[i]; c.vw_uid.push(uid); c.vw_of.push(v) } }
+    }
+}
+
+fn ast_has_view(c: ChkCtx, e: i64) -> bool {
+    var i: i64 = c.out_cl.len() - 2
+    while i >= 0 && i + 4096 > c.out_cl.len() { if c.out_cl[i] == e && c.out_cl[i + 1] == CL_VIEW { return true }; i -= 2 }
+    false
+}
+
+// Something happens to every view that local `i` may be, at any time: see `chk_flush_views`
+fn chk_ev_local(mut c: ChkCtx, what: i64, i: i64, detail: i64) {
+    c.vw_ev.push(if i >= 0 { c.loc_uid[i] } else { -1 })
+    c.vw_ev.push(what)
+    c.vw_ev.push(detail)
+}
+
+// The function has been checked: now it is known what its locals may be
+fn chk_flush_views(mut c: ChkCtx) {
+    for i in 0..c.vw_ev.len() / 3 {
+        let what: i64 = c.vw_ev[i * 3 + 1]
+        let d: i64 = c.vw_ev[i * 3 + 2]
+        var any = false
+        for j in 0..c.vw_uid.len() {
+            if c.vw_uid[j] == c.vw_ev[i * 3] { any = true; if what != EV_PART { chk_ev(mut c, what, c.vw_of[j], if what == EV_ESC { 0 } else { d }) } }
+        }
+        // A view that is in something else must outlive the function with it, which nobody can arrange
+        if (what == EV_RET && !any) || ((what == EV_ESC || what == EV_PART) && any && d > 0) { chk_ev(mut c, EV_RET, -1, d) }
+    }
+    c.vw_ev.clear()
+    c.vw_uid.clear()
+    c.vw_of.clear()
+}
+
+// `e` is what the current function, which returns `T of(x)`, returns
+fn chk_returned_view(mut c: ChkCtx, e: i64, ty: i64) {
+    if !chk_type_owns(mut c, ty, c.last_tn, c.last_tnode, c.last_tup) { return }
+    if g_n_kind[e] == NK_STRUCT_LIT {
+        // One that owns all it has is dropped the same way
+        if !chk_mark_view(mut c, e) && c.last_tnode >= 1 {
+            c.out_cl.push(e)
+            c.out_cl.push(CL_VIEW)
+            c.out_view.push(c.last_tnode - 1)
+            c.out_view.push(e)
+        }
+        chk_ev(mut c, EV_RET, e, c.cur_fn_node)
+        return
+    }
+    if chk_view_call(e) { chk_ev(mut c, EV_RET, e, c.cur_fn_node); return }
+    chk_ev_local(mut c, EV_RET, if g_n_kind[e] == NK_PATH { loc_find_sym(mut c, g_n_sym0[e]) } else { -1 }, c.cur_fn_node)
+}
+
+// `e` replaces local `idx`. When that is a view, what it owns is gone then.
+fn chk_self_parts(mut c: ChkCtx, e: i64, idx: i64) {
+    if e < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_STRUCT_LIT { for i in 0..ast_clen(e) { chk_self_parts(mut c, g_n_i0[ast_child(e, i)], idx) } }
+    else if k == NK_TUPLE { for i in 0..ast_clen(e) { chk_self_parts(mut c, ast_child(e, i), idx) } }
+    else if k == NK_BLOCK { chk_self_parts(mut c, g_n_i0[e], idx) }
+    else if k == NK_IF || k == NK_BINARY { chk_self_parts(mut c, g_n_i1[e], idx); chk_self_parts(mut c, g_n_i2[e], idx) }
+    else if k == NK_MATCH { for i in 0..ast_clen(e) { chk_self_parts(mut c, g_n_i2[ast_child(e, i)], idx) } }
+    else if k == NK_FIELD_ACCESS && loc_find_sym(mut c, root_place_sym(e)) == idx {
+        var b = e
+        while g_n_kind[g_n_i0[b]] == NK_FIELD_ACCESS { b = g_n_i0[b] }
+        chk_ev_local(mut c, EV_SELF, idx, b)
+    }
+}
+
+// Whether struct literal `e` was given something that belongs to somebody else. Marks it, and those in it, with CL_VIEW.
+fn chk_mark_view(mut c: ChkCtx, e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_STRUCT_LIT {
+        var view = false
+        for i in 0..ast_clen(e) {
+            let x: i64 = g_n_i0[ast_child(e, i)]
+            if !chk_mark_view(mut c, x) { continue }
+            view = true
+            // Only what is kept as a whole can be told to the caller
+            if c.cur_fn_ret_has_prov != 0 && (chk_is_branching(x) || g_n_kind[x] == NK_TUPLE) { chk_ev(mut c, EV_RET, -1, c.cur_fn_node) }
+        }
+        if view { c.out_cl.push(e); c.out_cl.push(CL_VIEW) }
+        return view
+    }
+    if k == NK_TUPLE {
+        var view = false
+        for i in 0..ast_clen(e) { if chk_mark_view(mut c, ast_child(e, i)) { view = true } }
+        return view
+    }
+    if k == NK_BLOCK { return chk_mark_view(mut c, g_n_i0[e]) }
+    if k == NK_IF { let a = chk_mark_view(mut c, g_n_i1[e]); let b = chk_mark_view(mut c, g_n_i2[e]); return a || b }
+    if k == NK_CATCH { let a = chk_mark_view(mut c, g_n_i0[e]); let b = chk_mark_view(mut c, g_n_i1[e]); return a || b }
+    if k == NK_BINARY { let a = chk_mark_view(mut c, g_n_i1[e]); let b = chk_mark_view(mut c, g_n_i2[e]); return a || b }
+    if k == NK_MATCH {
+        var view = false
+        for i in 0..ast_clen(e) { if chk_mark_view(mut c, g_n_i2[ast_child(e, i)]) { view = true } }
+        return view
+    }
+    if k == NK_PATH || k == NK_FIELD_ACCESS || k == NK_CALL || k == NK_METHOD_CALL || k == NK_TRY {
+        var i: i64 = c.out_cl.len() - 2
+        while i >= 0 && i + 4096 > c.out_cl.len() { if c.out_cl[i] == e && c.out_cl[i + 1] == CL_KEPT { return true }; i -= 2 }
+    }
+    false
+}
+
+// Whether `e` may be an address cast to a type
+fn chk_from_address(e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_CAST { return !(g_n_kind[g_n_i0[e]] == NK_LIT_INT && g_n_i0[g_n_i0[e]] == 0) }
+    if k == NK_BLOCK { return chk_from_address(g_n_i0[e]) }
+    if k == NK_IF { return chk_from_address(g_n_i1[e]) || chk_from_address(g_n_i2[e]) }
+    if k == NK_MATCH { for i in 0..ast_clen(e) { if chk_from_address(g_n_i2[ast_child(e, i)]) { return true } } }
+    false
+}
+
+// Whether `e` is an address, which somebody else may own, or a name for a value of unknown type, which goes to a field of type `fty` that owns what it has
+fn chk_unknown(mut c: ChkCtx, e: i64, ty: i64, tnode: i64, fty: i64) -> bool {
+    if chk_from_address(e) { return fty < 0 || chk_type_node_owns(mut c, fty) }
+    ty == TY_ANY && tnode == 0 && (g_n_kind[e] == NK_PATH || g_n_kind[e] == NK_FIELD_ACCESS || g_n_kind[e] == NK_INDEX) && (fty < 0 || chk_type_node_owns(mut c, fty))
+}
+
+// The value of `e` goes into a struct or tuple but still belongs to somebody else
+fn chk_kept(mut c: ChkCtx, e: i64, tnode: i64) {
+    c.view_acc = 1
+    c.out_cl.push(e)
+    c.out_cl.push(CL_KEPT)
+    if g_n_kind[e] == NK_CALL || g_n_kind[e] == NK_METHOD_CALL { return }
+    let idx = loc_find_sym(mut c, root_place_sym(e))
+    chk_ev_local(mut c, if g_n_kind[e] == NK_PATH { EV_ESC } else { EV_PART }, idx, if c.cur_fn_ret_has_prov != 0 { c.cur_fn_node } else { 0 })
+    let own: i64 = if idx >= 0 { c.loc_own_e[idx] } else { -1 }
+    if own >= 0 && g_n_kind[e] == NK_PATH && g_n_kind[own] == NK_FIELD_ACCESS { chk_part(mut c, PART_AT, own); c.out_kept.push(own); return }
+    if own >= 0 { chk_part(mut c, tnode, chk_tnode_from_type_node(mut c, chk_elem_ty_node(mut c, -1, c.last_field_ty))) }
+    else { chk_part(mut c, PART_AT, e) }
+    if g_n_kind[e] == NK_FIELD_ACCESS { c.out_kept.push(e) }
+}
+
+// Whether `e` names an element of a container, or a field of one
+fn chk_in_container(e: i64) -> bool {
+    var b = e
+    while b >= 0 && (g_n_kind[b] == NK_FIELD_ACCESS || g_n_kind[b] == NK_INDEX) {
+        if g_n_kind[b] == NK_INDEX && (g_n_i1[b] < 0 || g_n_kind[g_n_i1[b]] != NK_RANGE) { return true }
+        b = g_n_i0[b]
+    }
+    false
+}
+
+// `e` (type `ty`, details in `c.last_*`) is what the function returns: the caller becomes its owner
+fn chk_returned(mut c: ChkCtx, e: i64, ty: i64) {
+    let k: i64 = g_n_kind[e]
+    if k != NK_PATH && k != NK_FIELD_ACCESS && k != NK_INDEX { return }
+    if c.last_prov != 0 || c.last_is_ref_val != 0 || !chk_type_owns(mut c, ty, c.last_tn, c.last_tnode, c.last_tup) { return }
+    if k != NK_PATH && chk_in_container(e) {
+        chk_cannot_move(mut c, "cannot move an element out of a container by indexing it", g_n_start[e], g_n_end[e], "use `.pop()` or `.remove(i)` to take it out, or clone it")
+        return
+    }
+    let idx = loc_find_sym(mut c, root_place_sym(e))
+    // A closure can give what it captured away only once
+    if idx >= 0 && idx < c.closure_loc_base && (c.loc_flags[idx] & LF_ALIAS) == 0 {
+        chk_moved_from(mut c, idx, e, true, g_n_start[e], g_n_end[e])
+        return
+    }
+    if k != NK_PATH { return }
+    if idx >= 0 && (c.loc_flags[idx] & LF_ALIAS) != 0 && (c.loc_own_for[idx] >= 0 || (chk_owner_of(c, idx) == 0 && c.loc_own_e[idx] >= 0)) {
+        chk_cannot_move(mut c,
+            str.concat("cannot return `", str.concat(c_sym_str(c, g_n_sym0[e]), str.concat("`: ", chk_alias_reason(mut c, idx)))),
+            g_n_start[e], g_n_end[e], "move the owner instead, or clone explicitly"
+        )
+    }
+}
+
+fn chk_set_owner(mut c: ChkCtx, i: i64, owner: i64) {
+    c.loc_own[i] = owner
+    c.loc_own_uid[i] = if owner > 0 { c.loc_uid[owner - 1] } else { 0 }
+}
+
+fn chk_owner_of(c: ChkCtx, i: i64) -> i64 {
+    let own: i64 = c.loc_own[i]
+    if own > 0 && own <= c.loc_uid.len() && c.loc_uid[own - 1] == c.loc_own_uid[i] { own } else { 0 }
+}
+
+fn chk_alias_reason(mut c: ChkCtx, idx: i64) -> str {
+    let own = chk_owner_of(c, idx)
+    if own > 0 { return str.concat("it shares its value with `", str.concat(c_sym_str(c, c.loc_sym[own - 1]), "`")) }
+    "its value is owned elsewhere"
+}
+
+// `idx` (or the field `e` of it) was just moved: nothing that shared the value may be used again
+fn chk_moved_from(mut c: ChkCtx, idx: i64, e: i64, owns: bool, st: i64, en: i64) {
+    if c.loop_nloc.len() > 0 {
+        c.mv_log.push(c.loc_uid[idx])
+        c.mv_log.push(st)
+        c.mv_log.push(en)
+    }
+    if idx < c.closure_loc_base && (owns || chk_is_noncopy_type(c.loc_ty[idx], c.loc_tname[idx], c.loc_tnode[idx], c.loc_tup[idx])) {
+        if c.cl_is_move == 0 && owns {
+            chk_cannot_move(mut c,
+                str.concat("cannot move captured `", str.concat(c_sym_str(c, c.loc_sym[idx]), "` out of a closure that borrows it")),
+                st, en, "write `move || ...` so the closure owns it, or clone it"
+            )
+        }
+        if owns { c.cl_consumes = 1 }
+    }
+    if !owns { return }
+    let whole = g_n_kind[e] == NK_PATH
+    chk_mark_sharers(mut c, idx, whole, if whole { "" } else { place_proj_key(e) })
+    // A pattern binding takes part of the value it was matched from
+    var x = idx
+    while whole && (c.loc_flags[x] & LF_ALIAS) == 0 && chk_owner_of(c, x) > 0 {
+        let o = chk_owner_of(c, x) - 1
+        if (c.loc_flags[o] & LF_MOVED) != 0 { break }
+        c.loc_flags[o] = (c.loc_flags[o] | LF_MOVED) & ~LF_MUST_LIVE
+        if o < c.closure_loc_base && x >= c.closure_loc_base { chk_moved_from(mut c, o, c.loc_own_e[x], true, st, en); break }
+        if c.loop_nloc.len() > 0 {
+            c.mv_log.push(c.loc_uid[o])
+            c.mv_log.push(st)
+            c.mv_log.push(en)
+        }
+        chk_mark_sharers(mut c, o, false, "")
+        x = o
+    }
+}
+
+// `idx` lost its value (or just the place `key`): so did every local reading through it.
+// `parts` also covers the values a pattern bound out of it.
+fn chk_mark_sharers(mut c: ChkCtx, idx: i64, parts: bool, key: str) {
+    var j: i64 = 0
+    while j < c.loc_flags.len() {
+        let fl: i64 = c.loc_flags[j]
+        if j != idx && (fl & (LF_MOVED | LF_REF)) == 0 {
+            let borrows = (fl & (LF_ALIAS | LF_BORROWED)) != 0
+            if (chk_owner_of(c, j) == idx + 1 && (borrows || (parts && c.loc_own_e[j] >= 0))) || ((fl & LF_BORROWED) != 0 && prov_has(mut c, c.loc_prov[j], idx + 1)) {
+                let jkey = place_proj_key(c.loc_own_e[j])
+                if str.len(key) == 0 || str.len(jkey) == 0 || places_overlap(jkey, key) {
+                    c.loc_flags[j] = fl | LF_MOVED
+                    chk_mark_sharers(mut c, j, true, "")
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+// Reading a place without `take` leaves the value where it was: slot + 1 of the local that holds it,
+// -1 when something else does, 0 when `e` is not a place or owns nothing
+fn chk_shared_owner(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64, tup: i64) -> i64 {
+    if e < 0 { return 0 }
+    let k: i64 = g_n_kind[e]
+    if k != NK_PATH && k != NK_FIELD_ACCESS && k != NK_INDEX { return 0 }
+    // Element types are often unknown here: assume the worst, which matters only if it is moved
+    if (ty == TY_ANY || (ty == TY_NAMED && tn == 0 && tnode == 0 && tup <= 0)) && k != NK_PATH { return if loc_find_sym(mut c, root_place_sym(e)) >= 0 || k == NK_INDEX { -1 } else { 0 } }
+    if !chk_type_owns(mut c, ty, tn, tnode, tup) { return 0 }
+    let root = root_place_sym(e)
+    let idx = if root > 0 { loc_find_sym(mut c, root) } else { -1 }
+    if idx >= 0 { return idx + 1 }
+    if root > 0 && k != NK_INDEX {
+        let sym = c_resolve_local_sym(mut c, c.cur_mod, root)
+        if sym < 0 || g_n_kind[sym] != NK_STATIC { return 0 }
+    }
+    if k == NK_FIELD_ACCESS && root <= 0 { return 0 }
+    -1
+}
+
+// `x = v` makes `x` the owner when `v` was one; `v` stays readable as an alias of it
+fn chk_assign_owner(mut c: ChkCtx, idx: i64, val: i64, fl: i64) -> i64 {
+    c.loc_own_e[idx] = val
+    let shared = if (fl & LF_REF) != 0 { 0 } else { chk_shared_owner(mut c, val, c.loc_ty[idx], c.loc_tname[idx], c.loc_tnode[idx], c.loc_tup[idx]) }
+    if shared > 0 && shared != idx + 1 && g_n_kind[val] == NK_PATH {
+        let v = shared - 1
+        let vfl: i64 = c.loc_flags[v]
+        if (vfl & (LF_REF | LF_ALIAS | LF_BORROWED)) == 0 && ((vfl & LF_PARAM) == 0 || (vfl & LF_TAKE_PARAM) != 0) && chk_owner_of(c, v) == 0 && v >= c.closure_loc_base {
+            chk_set_owner(mut c, idx, 0)
+            chk_set_owner(mut c, v, idx + 1)
+            c.loc_own_e[v] = -1
+            c.loc_flags[v] = vfl | LF_ALIAS
+            return fl & ~LF_ALIAS
+        }
+    }
+    chk_set_owner(mut c, idx, if shared > 0 { shared } else { 0 })
+    if shared != 0 { fl | LF_ALIAS } else { fl & ~LF_ALIAS }
+}
+
+// Who owns what a pattern would bind: slot + 1 of a local, 0 for a fresh value, -1 for a borrow
+fn chk_scrut_owner(mut c: ChkCtx, e: i64) -> i64 {
+    if e < 0 { return 0 }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH {
+        let idx = loc_find_sym(mut c, g_n_sym0[e])
+        if idx < 0 {
+            let sym = c_resolve_local_sym(mut c, c.cur_mod, g_n_sym0[e])
+            return if sym >= 0 && g_n_kind[sym] == NK_STATIC { -1 } else { 0 }
+        }
+        let fl: i64 = c.loc_flags[idx]
+        if (fl & (LF_REF | LF_BORROWED | LF_ALIAS)) != 0 || ((fl & LF_PARAM) != 0 && (fl & LF_TAKE_PARAM) == 0) { return -1 }
+        return idx + 1
+    }
+    if k == NK_FIELD_ACCESS || k == NK_INDEX { return -1 }
+    if (k == NK_CALL || k == NK_METHOD_CALL || k == NK_TRY) && (c.last_is_ref_val != 0 || chk_lent(e)) { return -1 }
+    0
+}
+
+// Locals from `mark` on were bound by a pattern matched against `scrut`, owned by `owner`
+fn chk_set_pat_owner(mut c: ChkCtx, mark: i64, owner: i64, scrut: i64, pat: i64, body: i64) {
+    for j in mark..c.loc_flags.len() { c.loc_pat[j] = pat; c.loc_body[j] = body }
+    if owner == 0 { return }
+    var i = mark
+    while i < c.loc_flags.len() {
+        if c.loc_own[i] == 0 && (c.loc_flags[i] & LF_ALIAS) == 0 {
+            if owner > 0 {
+                chk_set_owner(mut c, i, owner)
+                c.loc_own_e[i] = scrut
+            } else if chk_type_owns(mut c, c.loc_ty[i], c.loc_tname[i], c.loc_tnode[i], c.loc_tup[i]) {
+                c.loc_flags[i] = c.loc_flags[i] | LF_ALIAS
+                c.loc_own_e[i] = scrut
+                let root = if g_n_kind[scrut] == NK_FIELD_ACCESS { loc_find_sym(mut c, root_place_sym(scrut)) } else { -1 }
+                if root >= 0 && root < mark {
+                    chk_set_owner(mut c, i, root + 1)
+                    c.loc_own_for[i] = scrut
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// A loop body runs again, so a value from outside it can be moved only on a path that leaves the loop
+fn chk_loop_enter(mut c: ChkCtx) {
+    let n = c.loc_flags.len()
+    c.loop_nloc.push(n)
+    var i: i64 = 0
+    while i < n { c.loop_mv.push(c.loc_flags[i] & LF_MOVED); i += 1 }
+    i = 0
+    while i < n { c.loop_mv.push(0); i += 1 }
+}
+
+fn chk_loop_again(mut c: ChkCtx, loop_st: i64, st: i64, en: i64) {
+    if c.loop_nloc.len() == 0 { return }
+    let n: i64 = c.loop_nloc[c.loop_nloc.len() - 1]
+    let base = c.loop_mv.len() - 2 * n
+    var i: i64 = 0
+    while i < n {
+        if (c.loc_flags[i] & (LF_STALE | LF_MOVED)) == LF_STALE && find_last_use_after(c.cur_fn_body, c.loc_sym[i], loop_st) > 0 { chk_stale_use(mut c, i, c.loc_own_e[i], loop_st, GONE_AGAIN) }
+        if (c.loc_flags[i] & LF_MOVED) != 0 && c.loop_mv[base + i] == 0 {
+            c.loop_mv[base + i] = LF_MOVED
+            var ms = st
+            var me = en
+            var l: i64 = 0
+            while l < c.mv_log.len() {
+                if c.mv_log[l] == c.loc_uid[i] { ms = c.mv_log[l + 1]; me = c.mv_log[l + 2] }
+                l += 3
+            }
+            let gone = chk_part_of_live(mut c, i) || (c.loc_own_e[i] >= 0 && g_n_kind[c.loc_own_e[i]] == NK_CLOSURE)
+            c_diag_error(mut c,
+                "use_after_move",
+                str.concat("`", str.concat(c_sym_str(c, c.loc_sym[i]), if gone { "` still has what this replaces, and the loop may use it again" } else { "` is moved here, and the loop may run again" })),
+                ms, me,
+                "clone it, `break` after the move, or assign it a new value before the next iteration"
+            )
+        } else if (c.loc_flags[i] & (LF_MOVED | LF_ALIAS)) == LF_ALIAS && c.loc_own[i] == 0 && c.loc_own_e[i] == -1 {
+            var l: i64 = 0
+            while l < c.mv_log.len() {
+                if c.mv_log[l] == 0 - c.loc_uid[i] && c.mv_log[l + 1] >= loop_st {
+                    c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, c.loc_sym[i]), "` is stored here, and the loop may run again")), c.mv_log[l + 1], c.mv_log[l + 2], "clone it, or `break` afterwards")
+                    c.mv_log[l] = 0
+                }
+                l += 3
+            }
+        }
+        i += 1
+    }
+    chk_source_again(mut c, n + 1, loop_st)
+    i = 0
+    while i < c.hole_loc.len() {
+        if c.hole_loc[i] < n && c.hole_st[i] >= loop_st {
+            c_diag_error(mut c,
+                "use_after_move",
+                str.concat("field `", str.concat(c_sym_str(c, c.loc_sym[c.hole_loc[i]]), str.concat(".", str.concat(c_sym_str(c, c.hole_fsym[i]), "` is moved here, and the loop may run again")))),
+                c.hole_st[i], c.hole_en[i],
+                "clone it, `break` after the move, or refill the field before the next iteration"
+            )
+            c.hole_st[i] = -1
+        }
+        i += 1
+    }
+}
+
+fn chk_can_iterate(mut c: ChkCtx, e: i64, ty: i64, tn: i64, tnode: i64) -> bool {
+    if e < 0 || g_n_kind[e] == NK_RANGE { return true }
+    if ty == TY_INT || ty == TY_BOOL || ty == TY_FLOAT || ty == TY_FN { return false }
+    if ty != TY_NAMED { return true }
+    if tnode >= 1 { return (g_n_kind[tnode - 1] != NK_STRUCT && g_n_kind[tnode - 1] != NK_ENUM) || chk_impl_method_by_tnode(tnode, SYM_NEXT) >= 0 }
+    let name = if tn > 0 { c_sym_str(c, tn) } else { "" }
+    !(name == "HashMap" || name == "HashSet" || name == "StrMap" || name == "Dict" || name == "Deque" || name == "BinaryHeap" || name == "BitSet")
+}
+
+// Local `i` stands for the container that a `for` loop goes through. The body may not replace it or, when the
+// elements own something, remove any, and then go on.
+fn chk_source_again(mut c: ChkCtx, i: i64, loop_st: i64) {
+    if i >= c.loc_flags.len() || c.loc_sym[i] != 0 || c.loc_own_for[i] < 0 || g_n_start[c.loc_own_for[i]] != loop_st { return }
+    let src: i64 = c.loc_own_e[i]
+    if (c.loc_flags[i] & LF_MOVED) != 0 {
+        c_diag_error(mut c, "use_after_move", str.concat("the loop goes on reading `", str.concat(place_proj_key(src), "`, which its body replaces or removes elements from")), g_n_start[src], g_n_end[src], "`break` after the change, or change it after the loop")
+    } else if (c.loc_flags[i] & LF_STALE) != 0 { chk_stale_use(mut c, i, src, loop_st, GONE_AGAIN) }
+    c.loc_flags[i] = c.loc_flags[i] & ~(LF_MOVED | LF_STALE)
+}
+
+fn chk_loop_break(mut c: ChkCtx) {
+    if c.loop_nloc.len() == 0 { return }
+    let n: i64 = c.loop_nloc[c.loop_nloc.len() - 1]
+    let base = c.loop_mv.len() - n
+    var i: i64 = 0
+    while i < n {
+        if (c.loc_flags[i] & LF_MOVED) != 0 { c.loop_mv[base + i] = LF_MOVED }
+        i += 1
+    }
+}
+
+fn chk_loop_exit(mut c: ChkCtx) {
+    let n: i64 = c.loop_nloc.pop()
+    let base = c.loop_mv.len() - n
+    var i: i64 = 0
+    while i < n {
+        c.loc_flags[i] = c.loc_flags[i] | c.loop_mv[base + i]
+        i += 1
+    }
+    c.loop_mv.set_len(base - n)
+    if c.loop_nloc.len() == 0 { c.mv_log.clear() }
+}
+
+// Moved-out fields, copied around branches the way moved flags are
+fn chk_holes_copy(c: ChkCtx) -> Vec[i64] {
+    var v = Vec[i64].new()
+    var i: i64 = 0
+    while i < c.hole_loc.len() {
+        v.push(c.hole_loc[i])
+        v.push(c.hole_fsym[i])
+        v.push(c.hole_st[i])
+        v.push(c.hole_en[i])
+        i += 1
+    }
+    v
+}
+
+fn chk_holes_reset(mut c: ChkCtx, v: Vec[i64]) {
+    c.hole_loc.clear()
+    c.hole_fsym.clear()
+    c.hole_st.clear()
+    c.hole_en.clear()
+    chk_holes_join(mut c, v)
+}
+
+fn chk_holes_join(mut c: ChkCtx, v: Vec[i64]) {
+    var i: i64 = 0
+    while i < v.len() {
+        var seen = false
+        var j: i64 = 0
+        while j < c.hole_loc.len() {
+            if c.hole_loc[j] == v[i] && c.hole_fsym[j] == v[i + 1] { seen = true; break }
+            j += 1
+        }
+        if !seen {
+            c.hole_loc.push(v[i])
+            c.hole_fsym.push(v[i + 1])
+            c.hole_st.push(v[i + 2])
+            c.hole_en.push(v[i + 3])
+        }
+        i += 4
+    }
+}
+
+// The `.a.b` part of a field path rooted at a local, or 0
+fn chk_hole_path(mut c: ChkCtx, e: i64) -> i64 {
+    if e < 0 || g_n_kind[e] != NK_FIELD_ACCESS { return 0 }
+    let base: i64 = g_n_i0[e]
+    if base < 0 { return 0 }
+    if g_n_kind[base] == NK_PATH { return g_n_sym0[e] }
+    let bp = chk_hole_path(mut c, base)
+    if bp <= 0 { return 0 }
+    c_intern_local(mut c, str.concat(c_sym_str(c, bp), str.concat(".", c_sym_str(c, g_n_sym0[e]))))
 }
 
 fn chk_origin_label(mut c: ChkCtx, orig: i64) -> str {
@@ -4290,9 +5242,43 @@ fn chk_prov_is_subset(mut c: ChkCtx, sub_p: i64, sup_p: i64) -> bool {
     true
 }
 
+// A closure that gives away a value it captured must not be called again
+fn chk_runs_once(mut c: ChkCtx, e: i64) -> bool {
+    if e < 0 { return false }
+    if g_n_kind[e] == NK_CLOSURE {
+        var i: i64 = 0
+        while i < c.cl_once.len() {
+            if c.cl_once[i] == e { return true }
+            i += 1
+        }
+        return false
+    }
+    if g_n_kind[e] != NK_PATH { return false }
+    let idx = loc_find_sym(mut c, g_n_sym0[e])
+    idx >= 0 && (c.loc_flags[idx] & LF_ONCE_FN) != 0
+}
+
 fn chk_check_callable_qual(mut c: ChkCtx, ty_node: i64, val_e: i64, val_prov: i64, st: i64, en: i64) {
     if ty_node < 0 || g_n_kind[ty_node] != NK_TY_FN { return }
     let qual: i64 = g_n_i3[ty_node]
+    let ret: i64 = g_n_i0[ty_node]
+    if val_e >= 0 && g_n_kind[val_e] == NK_PATH && loc_find_sym(mut c, g_n_sym0[val_e]) < 0 && ret >= 0 && g_n_kind[ret] != NK_TY_REF && ast_ty_prov_sym(ret) <= 0 {
+        let f = c_resolve_local_sym(mut c, c.cur_mod, g_n_sym0[val_e])
+        let fr: i64 = if f >= 0 && g_n_kind[f] == NK_FN { g_n_i1[f] } else { -1 }
+        if fr >= 0 && (g_n_kind[fr] == NK_TY_REF || ast_ty_prov_sym(fr) > 0) &&
+            chk_type_owns(mut c, chk_ty_from_type_node(mut c, fr), chk_tname_from_type_node(mut c, fr), chk_tnode_from_type_node(mut c, fr), chk_tup_from_type_node(mut c, fr))
+        {
+            c_diag_error(mut c, "borrowed_value_escape", str.concat("`", str.concat(c_sym_str(c, g_n_sym0[val_e]), "` returns a borrow, but the caller of this function type owns what it gets")), st, en, "declare the result as `ref T`, or wrap the function in a closure that clones it")
+        }
+    }
+    if (qual & FN_QUAL_ONCE) == 0 && chk_runs_once(mut c, val_e) {
+        c_diag_error(mut c,
+            "once_fn_expected",
+            "this closure moves a captured value out, so it can run only once",
+            st, en,
+            "declare the callable as `once fn(...)`, or clone the captured value inside the closure"
+        )
+    }
     if (qual & FN_QUAL_OWN) != 0 && val_e >= 0 && g_n_kind[val_e] == NK_CLOSURE && g_n_i2[val_e] == 0 && val_prov != 0 {
         c_diag_error(mut c,
             "own_fn_borrows_local",
@@ -4303,10 +5289,15 @@ fn chk_check_callable_qual(mut c: ChkCtx, ty_node: i64, val_e: i64, val_prov: i6
     }
 }
 
+@inline
+fn chk_hole_overlap(mut c: ChkCtx, a: i64, b: i64) -> bool {
+    a == b || places_overlap(c_sym_str(c, a), c_sym_str(c, b))
+}
+
 fn chk_hole_add(mut c: ChkCtx, idx: i64, fsym: i64, st: i64, en: i64) {
     var i: i64 = 0
     while i < c.hole_loc.len() {
-        if c.hole_loc[i] == idx && c.hole_fsym[i] == fsym {
+        if c.hole_loc[i] == idx && chk_hole_overlap(mut c, c.hole_fsym[i], fsym) {
             c_diag_error(mut c,
                 "use_after_move",
                 str.concat("field `", str.concat(c_sym_str(c, c.loc_sym[idx]), str.concat(".", str.concat(c_sym_str(c, fsym), "` was already moved out")))),
@@ -4317,17 +5308,22 @@ fn chk_hole_add(mut c: ChkCtx, idx: i64, fsym: i64, st: i64, en: i64) {
         }
         i += 1
     }
+    chk_hole_put(mut c, idx, fsym, st, en)
+}
+
+fn chk_hole_put(mut c: ChkCtx, idx: i64, fsym: i64, st: i64, en: i64) {
     c.hole_loc.push(idx)
     c.hole_fsym.push(fsym)
     c.hole_st.push(st)
     c.hole_en.push(en)
 }
 
+// Assigning `fsym` (or the whole local, when 0) refills it and everything under it
 fn chk_hole_clear(mut c: ChkCtx, idx: i64, fsym: i64) {
-    if c.hole_loc.len() == 0 { return }
     var i: i64 = 0
     while i < c.hole_loc.len() {
-        if c.hole_loc[i] == idx && c.hole_fsym[i] == fsym {
+        let h: i64 = c.hole_fsym[i]
+        if c.hole_loc[i] == idx && (fsym == 0 || h == fsym || str.starts_with(c_sym_str(c, h), str.concat(c_sym_str(c, fsym), "."))) {
             let last = c.hole_loc.len() - 1
             if i != last {
                 c.hole_loc[i] = c.hole_loc[last]
@@ -4339,9 +5335,9 @@ fn chk_hole_clear(mut c: ChkCtx, idx: i64, fsym: i64) {
             let _ = c.hole_fsym.pop()
             let _ = c.hole_st.pop()
             let _ = c.hole_en.pop()
-            return
+        } else {
+            i += 1
         }
-        i += 1
     }
 }
 
@@ -4366,7 +5362,7 @@ fn chk_hole_check_field(mut c: ChkCtx, idx: i64, fsym: i64, st: i64, en: i64) {
     if c.hole_loc.len() == 0 { return }
     var i: i64 = 0
     while i < c.hole_loc.len() {
-        if c.hole_loc[i] == idx && c.hole_fsym[i] == fsym {
+        if c.hole_loc[i] == idx && chk_hole_overlap(mut c, c.hole_fsym[i], fsym) {
             c_diag_error(mut c,
                 "use_after_move",
                 str.concat("cannot read moved-out field `", str.concat(c_sym_str(c, c.loc_sym[idx]), str.concat(".", str.concat(c_sym_str(c, fsym), "` before refilling it")))),
@@ -4454,16 +5450,12 @@ fn chk_check_unconsumed_must(mut c: ChkCtx, from_idx: i64, to_idx: i64, st: i64,
 fn mark_moved(mut c: ChkCtx, e: i64, st: i64, en: i64) {
     if e < 0 { return }
     if g_n_kind[e] == NK_FIELD_ACCESS {
-        let base: i64 = g_n_i0[e]
-        let fsym: i64 = g_n_sym0[e]
-        if base >= 0 && g_n_kind[base] == NK_PATH {
-            if c.cur_fn_is_drop != 0 && g_n_sym0[base] == SYM_SELF { return }
-            let bidx = loc_find_sym(mut c, g_n_sym0[base])
-            if bidx >= 0 && (c.loc_flags[bidx] & LF_MUT) != 0 {
-                chk_hole_add(mut c, bidx, fsym, st, en)
-                return
-            }
-        }
+        let root = root_place_sym(e)
+        if c.cur_fn_is_drop != 0 && root == SYM_SELF { return }
+        let bidx = loc_find_sym(mut c, root)
+        let hp = chk_hole_path(mut c, e)
+        if bidx >= 0 && hp > 0 { chk_hole_add(mut c, bidx, hp, st, en) }
+        return
     }
     if g_n_kind[e] == NK_PATH {
         let nsym: i64 = g_n_sym0[e]
@@ -5739,10 +6731,143 @@ fn chk_check_value_lazy(mut c: ChkCtx,
             if rty >= 0 {
                 chk_check_refinement(mut c, rty, val_e, site_node, chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1))
             }
+            chk_check_elems(mut c, exp_ty_node, val_e, site_node)
         } else if exp_ity != ITY_NONE {
             chk_check_int_lit_range_ity(mut c, exp_ity, val_e, err_st, err_en)
         }
     }
+}
+
+// Checks the elements of the array literals that `e` evaluates to against the vector type `ty0`
+fn chk_check_elems(mut c: ChkCtx, ty0: i64, e: i64, site: i64) {
+    if e < 0 || ty0 < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK { chk_check_elems(mut c, ty0, g_n_i0[e], site); return }
+    if k == NK_IF || k == NK_CATCH || (k == NK_BINARY && g_n_i0[e] == BOP_COALESCE) {
+        if k != NK_BINARY { chk_check_elems(mut c, ty0, if k == NK_IF { g_n_i1[e] } else { g_n_i0[e] }, site) }
+        chk_check_elems(mut c, ty0, if k == NK_CATCH { g_n_i1[e] } else { g_n_i2[e] }, site)
+        return
+    }
+    if k == NK_MATCH {
+        var i: i64 = 0
+        while i < ast_clen(e) { chk_check_elems(mut c, ty0, g_n_i2[ast_child(e, i)], site); i += 1 }
+        return
+    }
+    if k != NK_ARRAY_LIT && k != NK_TUPLE { return }
+    var ty = chk_unwrap_type_alias(mut c, ty0)
+    if g_n_kind[ty] == NK_TY_REF { ty = chk_unwrap_type_alias(mut c, g_n_i1[ty]) }
+    if k == NK_TUPLE {
+        if g_n_kind[ty] != NK_TY_TUPLE { return }
+        var i: i64 = 0
+        while i < ast_clen(e) && i < ast_clen(ty) { chk_check_elems(mut c, ast_child(ty, i), ast_child(e, i), site); i += 1 }
+        return
+    }
+    if chk_tnode_from_type_node(mut c, ty) >= 1 && !chk_is_ambient_builtin_sym(g_n_sym1[ty]) {
+        c_diag_error(mut c, "type_mismatch", str.concat("expected `", str.concat(chk_type_label_full(mut c, TY_NAMED, chk_tnode_from_type_node(mut c, ty), 0), "`, found an array literal")), g_n_start[e], g_n_end[e], "")
+        return
+    }
+    let at = c.lit_at.get_or(e, -1)
+    if at < 0 { return }
+    var ety: i64 = -1
+    if g_n_kind[ty] == NK_TY_ARRAY || g_n_kind[ty] == NK_TY_SLICE { ety = g_n_i0[ty] }
+    else if g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_VEC && ast_clen(ty) > 0 { ety = ast_child(ty, 0) }
+    let is_strvec = g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_STRVEC
+    if ety < 0 && !is_strvec { return }
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        let el = ast_child(e, i)
+        let o = at + i * 4
+        chk_check_value_against_type(mut c,
+            if is_strvec { TY_STR } else { chk_ty_from_type_node(mut c, ety) }, chk_tnode_from_type_node(mut c, ety), chk_tup_from_type_node(mut c, ety), chk_ity_from_type_node(mut c, ety), ety,
+            c.lit_el[o], c.lit_el[o + 1], c.lit_el[o + 2], c.lit_el[o + 3], el, site,
+            "element type mismatch: ", g_n_start[el], g_n_end[el]
+        )
+        i += 1
+    }
+}
+
+// Type node of the elements of the vector held by local `idx` or field `fty`, or -1
+// Literals have no type in the source. Gives each a type node of its own before the workers start, as they cannot
+// add nodes, and one to each struct and enum for values made with a struct literal.
+fn chk_make_lit_types() {
+    let n = g_n_kind.len()
+    g_chk_fu = Vec[i64].new()
+    g_chk_fa = Vec[i64].new()
+    g_lit_ty = HashMap.with_capacity(1024)
+    for i in 0..n {
+        let k: i64 = g_n_kind[i]
+        if k == NK_STRUCT || k == NK_ENUM {
+            let t = ast_new_sym(NK_TY_PATH, g_n_start[i], g_n_start[i], 0, 0, 0, i + 1, g_n_sym0[i], g_n_sym0[i])
+            g_n_mod[t] = g_n_mod[i]
+            g_lit_ty.insert(i, t)
+        } else if k == NK_ARRAY_LIT || k == NK_TUPLE {
+            let len = if k == NK_TUPLE { ast_clen(i) } else { 1 }
+            if ast_clen(i) == 0 { continue }
+            let t = ast_new_sym(if k == NK_TUPLE { NK_TY_TUPLE } else { NK_TY_PATH }, g_n_start[i], g_n_start[i], 0, 0, 0, 0, if k == NK_TUPLE { 0 } else { SYM_VEC }, if k == NK_TUPLE { 0 } else { SYM_VEC })
+            g_n_mod[t] = g_n_mod[i]
+            g_n_cstart[t] = g_ch.len()
+            g_n_clen[t] = len
+            for j in 0..len { g_ch.push(-1) }
+            g_lit_ty.insert(i, t)
+        }
+    }
+}
+
+// Element `i` of literal `e` has type node `ty`, when that is known. Only what owns something matters here.
+fn chk_lit_elem_ty(mut c: ChkCtx, e: i64, i: i64, ty: i64) {
+    let t: i64 = g_lit_ty.get_or(e, -1)
+    if t >= 0 && ty >= 0 && g_ch[g_n_cstart[t] + i] < 0 && g_n_kind[ty] != NK_TY_REF && chk_type_node_owns(mut c, ty) { g_ch[g_n_cstart[t] + i] = ty }
+}
+
+// The type node of literal `e`, or -1 when nothing in it is known
+fn chk_lit_ty(e: i64) -> i64 {
+    let t: i64 = g_lit_ty.get_or(e, -1)
+    if t >= 0 { for i in 0..ast_clen(t) { if ast_child(t, i) >= 0 { return t } } }
+    -1
+}
+
+// The names in pattern `pat` from local `mark` on get their type nodes from that of what is matched
+fn chk_pat_types(mut c: ChkCtx, pat: i64, ty: i64, mark: i64) {
+    if pat < 0 || ty < 0 { return }
+    let k: i64 = g_n_kind[pat]
+    if k == NK_PAT_IDENT {
+        let i = loc_find_sym(mut c, g_n_sym0[pat])
+        if i >= mark && c.loc_ty_node[i] < 0 { c.loc_ty_node[i] = ty }
+    } else if k == NK_PAT_TUPLE && g_n_kind[ty] == NK_TY_TUPLE && ast_clen(ty) == ast_clen(pat) {
+        for i in 0..ast_clen(pat) { chk_pat_types(mut c, ast_child(pat, i), ast_child(ty, i), mark) }
+    }
+}
+
+fn chk_elem_ty_node(mut c: ChkCtx, idx: i64, fty: i64) -> i64 {
+    let ty0 = if idx >= 0 { c.loc_ty_node[idx] } else { fty }
+    if ty0 < 0 { return -1 }
+    var ty = chk_unwrap_type_alias(mut c, ty0)
+    if g_n_kind[ty] == NK_TY_REF { ty = chk_unwrap_type_alias(mut c, g_n_i1[ty]) }
+    if ty >= 0 && g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_VEC && ast_clen(ty) > 0 { ast_child(ty, 0) } else { -1 }
+}
+
+// Type of an element taken out of the vector held by local `idx` or field `fty`. The caller owns it.
+fn chk_taken_elem(mut c: ChkCtx, idx: i64, fty: i64) -> i64 {
+    let ety = chk_elem_ty_node(mut c, idx, fty)
+    let ve = if ety < 0 && idx >= 0 { c.loc_velem_tnode[idx] } else { TNODE_NONE }
+    c.last_tn = if ety >= 0 { chk_tname_from_type_node(mut c, ety) } else if ve >= 1 { g_n_sym0[ve - 1] } else { 0 }
+    c.last_tnode = if ety >= 0 { chk_tnode_from_type_node(mut c, ety) } else { ve }
+    c.last_tup = if ety >= 0 { chk_tup_from_type_node(mut c, ety) } else { 0 }
+    c.last_ity = if ety >= 0 { chk_ity_from_type_node(mut c, ety) } else { 0 }
+    c.last_call_ty = ety
+    c.last_prov = 0
+    c.last_arena = 0
+    c.last_is_ref_val = if ety >= 0 && g_n_kind[ety] == NK_TY_REF { 1 } else { 0 }
+    c.last_is_mut = 0
+    if ety >= 0 { chk_ty_from_type_node(mut c, ety) } else if ve >= 1 { TY_NAMED } else if idx >= 0 { c.loc_velem[idx] } else { TY_ANY }
+}
+
+fn chk_check_elem(mut c: ChkCtx, ety: i64, aty: i64, atnode: i64, atup: i64, aity: i64, val: i64, site: i64, prefix: str) {
+    if ety < 0 { return }
+    chk_check_value_against_type(mut c,
+        chk_ty_from_type_node(mut c, ety), chk_tnode_from_type_node(mut c, ety), chk_tup_from_type_node(mut c, ety), chk_ity_from_type_node(mut c, ety), ety,
+        aty, atnode, atup, aity, val, site, prefix, g_n_start[val], g_n_end[val]
+    )
 }
 
 fn chk_check_value_against_type(mut c: ChkCtx, 
@@ -5799,6 +6924,7 @@ fn chk_check_value_against_type(mut c: ChkCtx,
             if rty >= 0 {
                 chk_check_refinement(mut c, rty, val_e, site_node, msg_prefix)
             }
+            chk_check_elems(mut c, exp_ty_node, val_e, site_node)
         } else if exp_ity != ITY_NONE {
             chk_check_int_lit_range_ity(mut c, exp_ity, val_e, err_st, err_en)
         }
@@ -5876,7 +7002,13 @@ fn chk_check_variant_call(mut c: ChkCtx, en_node: i64, vnode: i64, call_e: i64, 
     while i < nargs {
         let arg = ast_child(call_e, i)
         let aval: i64 = g_n_i0[arg]
+        // Dropping an enum frees its payload, so building one gives the payload away
+        let pty: i64 = if i < nf { g_n_i0[ast_child(vnode, i)] } else { -1 }
+        let by_take: i64 = if g_n_i1[arg] == PM_TAKE { 1 } else { 0 }
+        let moves = pty < 0 || g_n_kind[pty] != NK_TY_REF
+        if moves { chk_move_begin(mut c, aval, by_take, pty) }
         let aty = check_expr(mut c, aval, false)
+        if moves { chk_move_out(mut c, aval, aty, by_take, pty) }
         let atnode = c.last_tnode
         let atup = c.last_tup
         let aity = c.last_ity
@@ -6070,6 +7202,17 @@ fn chk_check_fn_ensures(mut c: ChkCtx, rv: i64, st: i64, en: i64) {
 // ---------------------------------------------------------------------------
 // Statement & Expression Checking (Single-Pass Bottom-Up Type Propagation!)
 // ---------------------------------------------------------------------------
+// The value of a block cannot point into a local that is dropped when the block ends
+fn chk_block_escape(mut c: ChkCtx, tail: i64, mark: i64, prov: i64, ty: i64, tn: i64, tnode: i64, tup: i64, is_ref: i64) {
+    if g_mod_is_rt[c.cur_mod] != 0 || (is_ref == 0 && !chk_type_owns(mut c, ty, tn, tnode, tup)) { return }
+    for i in mark..c.loc_flags.len() {
+        if (c.loc_flags[i] & (LF_MOVED | LF_ALIAS | LF_REF)) != 0 || c.loc_uid[i] == c.blk_uid || !prov_has(mut c, prov, i + 1) || !chk_type_owns(mut c, c.loc_ty[i], c.loc_tname[i], c.loc_tnode[i], c.loc_tup[i]) { continue }
+        let name = c_sym_str(c, c.loc_sym[i])
+        c_diag_error(mut c, "dangling_ref_escape", str.concat("the value of this block is or has a part of `", str.concat(name, "`, which ends with the block")), g_n_start[tail], g_n_end[tail], str.concat("declare `", str.concat(name, "` outside the block, or clone the part")))
+        return
+    }
+}
+
 fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     let is_tail = c.checking_tail
     let in_ret = c.in_ret_pos
@@ -6084,6 +7227,10 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     c.last_is_ref_val = 0
     c.last_is_mut = 0
     if blk < 0 { return TY_ANY }
+    let moved_out = c.mv_e == blk
+    let mv_take = c.mv_take
+    let mv_pty = c.mv_pty
+    c.mv_e = -1
     let mark = c.loc_flags.len()
     c.cur_blk_depth += 1
     let n = ast_clen(blk)
@@ -6101,11 +7248,14 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     var tail_arena: i64 = 0
     var tail_is_ref: i64 = 0
     var tail_is_mut: i64 = 0
+    var tail_fty: i64 = -1
     let tail: i64 = g_n_i0[blk]
     if tail >= 0 {
         c.checking_tail = is_tail
         c.in_ret_pos = if !discard_tail { in_ret } else { 0 }
+        if moved_out { chk_move_begin(mut c, tail, mv_take, mv_pty) }
         tail_ty = check_expr(mut c, tail, discard_tail)
+        if moved_out { chk_move_out(mut c, tail, tail_ty, mv_take, mv_pty) }
         c.checking_tail = 0
         c.in_ret_pos = 0
         tail_tn = c.last_tn
@@ -6116,10 +7266,17 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
         tail_arena = c.last_arena
         tail_is_ref = c.last_is_ref_val
         tail_is_mut = c.last_is_mut
+        tail_fty = c.last_field_ty
         if !discard_tail {
             chk_consume_must_expr(mut c, tail)
             if tail_prov != 0 {
+                // All of a local goes to whoever gets the value
+                let tk: i64 = g_n_kind[tail]
+                let t = if tk == NK_PATH { loc_find_sym(mut c, g_n_sym0[tail]) } else { -1 }
+                if tk != NK_BLOCK { c.blk_uid = if t < 0 { -1 } else if (c.loc_flags[t] & LF_ALIAS) != 0 && c.loc_own_e[t] >= 0 && g_n_kind[c.loc_own_e[t]] == NK_PATH && c.loc_pat[t] < 0 && chk_owner_of(c, t) > 0 { c.loc_uid[chk_owner_of(c, t) - 1] } else { c.loc_uid[t] } }
+                let before = tail_prov
                 tail_prov = prov_escape_inner_locals(mut c, tail_prov, mark)
+                if blk != c.cur_fn_body && tail_prov != before && !expr_always_exits(tail) { chk_block_escape(mut c, tail, mark, before, tail_ty, tail_tn, tail_tnode, tail_tup, tail_is_ref) }
             }
         } else if chk_is_must_tnode(tail_tnode) {
             c_diag_error(mut c,
@@ -6144,12 +7301,19 @@ fn check_block_with_void(mut c: ChkCtx, blk: i64, discard_tail: bool) -> i64 {
     c.last_arena = tail_arena
     c.last_is_ref_val = tail_is_ref
     c.last_is_mut = tail_is_mut
+    c.blk_fty = tail_fty
     tail_ty
 }
 
 @inline
+fn chk_note_leaves(mut c: ChkCtx, blk: i64) {
+    if blk >= 0 && g_n_kind[blk] == NK_BLOCK && c.loop_nloc.len() == 0 && chk_leaves_fn(blk) { c.left.push(g_n_start[blk]); c.left.push(g_n_end[blk]) }
+}
+
 fn check_block(mut c: ChkCtx, blk: i64) -> i64 {
-    check_block_with_void(mut c, blk, false)
+    let ty = check_block_with_void(mut c, blk, false)
+    chk_note_leaves(mut c, blk)
+    ty
 }
 
 fn chk_init_dbm_flags(mut c: ChkCtx, val_e: i64, var_ty: i64, var_ity: i64, base_fl: i64) -> i64 {
@@ -6217,6 +7381,15 @@ fn chk_init_dbm_flags(mut c: ChkCtx, val_e: i64, var_ty: i64, var_ity: i64, base
 }
 
 fn check_stmt(mut c: ChkCtx, st_id: i64) {
+    let n = c.pa_n.len()
+    check_stmt_parts(mut c, st_id)
+    if c.pa_n.len() > n {
+        c.pa_n.set_len(n)
+        c.pa_en.set_len(n)
+    }
+}
+
+fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
     if st_id < 0 { return }
     let k: i64 = g_n_kind[st_id]
     if k == NK_STMT_EXPR {
@@ -6235,6 +7408,8 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
     if k == NK_STMT_LET || k == NK_STMT_VAR {
         let init_e: i64 = g_n_i1[st_id]
         var init_ty: i64 = TY_ANY
+        var init_ty_node: i64 = -1
+        var init_view = false
         var init_tn: i64 = 0
         var init_tnode: i64 = 0
         var init_tup: i64 = 0
@@ -6242,8 +7417,14 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
         var init_prov: i64 = 0
         var init_arena: i64 = 0
         var init_is_ref_val: i64 = 0
+        let saved_keep = c.mv_kept
+        let parts0 = c.pa_n.len()
+        c.mv_kept = 0
         if init_e >= 0 {
+            if g_n_i2[st_id] == 0 && (g_n_i0[st_id] < 0 || g_n_kind[g_n_i0[st_id]] != NK_TY_REF) { chk_move_begin(mut c, init_e, MV_IF_OWNED, g_n_i0[st_id]) }
             init_ty = check_expr(mut c, init_e, false)
+            init_ty_node = c.last_field_ty
+            init_view = c.last_view != 0
             init_tn = c.last_tn
             init_tnode = c.last_tnode
             init_tup = c.last_tup
@@ -6252,7 +7433,10 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
             init_arena = c.last_arena
             init_is_ref_val = c.last_is_ref_val
         }
+        let init_kept = c.mv_kept != 0
+        c.mv_kept = saved_keep
 
+        let scrut_own: i64 = if g_n_i3[st_id] >= 0 && init_e >= 0 { chk_scrut_owner(mut c, init_e) } else { 0 }
         let bsym: i64 = g_n_sym0[st_id]
         let is_ref: i64 = g_n_i2[st_id]
         let ty_node: i64 = g_n_i0[st_id]
@@ -6264,6 +7448,7 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
 
         let decl_ty = chk_ty_from_type_node(mut c, ty_node)
         let decl_tnode = chk_tnode_from_type_node(mut c, ty_node)
+        if decl_tnode >= 1 && init_e >= 0 && g_n_kind[init_e] == NK_METHOD_CALL && g_n_kind[g_n_i0[init_e]] == NK_PATH && g_n_sym0[g_n_i0[init_e]] == SYM_RT && g_mod_is_rt[c.cur_mod] == 0 { c.out_cast.push(decl_tnode - 1) }
         let decl_tup = chk_tup_from_type_node(mut c, ty_node)
         let decl_ity = chk_ity_from_type_node(mut c, ty_node)
         let decl_refine = chk_refine_from_type_node(mut c, ty_node)
@@ -6304,7 +7489,8 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
                 prov = chk_arg_borrow_origin(mut c, init_e, init_prov)
             }
         }
-        if final_tn == 0 && init_e >= 0 && g_n_kind[init_e] == NK_METHOD_CALL && chk_is_vec_init(init_e) {
+        let vec_e = chk_value_leaf(init_e)
+        if final_tn == 0 && vec_e >= 0 && ((g_n_kind[vec_e] == NK_METHOD_CALL && chk_is_vec_init(vec_e)) || (g_n_kind[vec_e] == NK_ARRAY_LIT && ty_node < 0)) {
             final_tn = SYM_VEC
             if final_tnode == TNODE_NONE { final_tnode = 0 - SYM_VEC - 100 }
         }
@@ -6375,6 +7561,7 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
             chk_consume_must_expr(mut c, init_e)
             let bm_le = c.loc_flags.len()
             bind_match_pat_locals(mut c, pat_node, scrut_en_le, final_tup)
+            chk_set_pat_owner(mut c, bm_le, scrut_own, init_e, pat_node, -1)
             var bi_le = bm_le
             while bi_le < c.loc_flags.len() {
                 if chk_is_must_tnode(c.loc_tnode[bi_le]) {
@@ -6403,10 +7590,44 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
             chk_consume_must_expr(mut c, init_e)
         }
         if pat_node >= 0 && g_n_kind[pat_node] == NK_PAT_TUPLE {
+            let bm_tp = c.loc_flags.len()
             bind_tuple_pat_locals(mut c, pat_node, final_tup, k == NK_STMT_VAR)
+            chk_set_pat_owner(mut c, bm_tp, scrut_own, init_e, -1, -1)
+            chk_pat_types(mut c, g_n_i3[st_id], if ty_node >= 0 { ty_node } else { init_ty_node }, bm_tp)
+            for li in bm_tp..c.loc_flags.len() { chk_take_parts(mut c, li, parts0) }
         } else if bsym > 0 {
+            if init_e >= 0 && final_ty == TY_FN && chk_runs_once(mut c, init_e) { fl = fl | LF_ONCE_FN }
+            let shared = if decl_is_ref { 0 } else { chk_shared_owner(mut c, init_e, final_ty, final_tn, final_tnode, final_tup) }
+            if shared != 0 || (init_kept && !decl_is_ref) { fl = fl | LF_ALIAS }
             loc_push_full(mut c, bsym, fl, prov, cval, final_ty, final_tn, final_tnode, final_tup, final_ity, decl_refine)
             let lidx = c.loc_flags.len() - 1
+            if shared > 0 { chk_set_owner(mut c, lidx, shared) }
+            if prov != 0 { chk_take_parts(mut c, lidx, parts0) }
+            if init_e >= 0 && final_ty != TY_INT && final_ty != TY_STR {
+                if init_view { let _ = chk_mark_view(mut c, init_e) }
+                chk_take_views(mut c, c.loc_uid[lidx], init_e)
+            }
+            if init_e >= 0 && g_n_kind[init_e] == NK_CLOSURE && k == NK_STMT_LET {
+                c.loc_own_e[lidx] = init_e
+                c.out_fa.push(init_e); c.out_fa.push(-1); c.out_fa.push(0)
+            } else if init_e >= 0 && g_n_kind[init_e] == NK_PATH && k == NK_STMT_LET && final_ty == TY_FN {
+                // Another name for it
+                let o = loc_find_sym(mut c, g_n_sym0[init_e])
+                if o >= 0 && o != lidx && c.loc_ty[o] == TY_FN && c.loc_own_e[o] >= 0 && g_n_kind[c.loc_own_e[o]] == NK_CLOSURE {
+                    c.loc_own_e[lidx] = c.loc_own_e[o]
+                    c.out_fa.push(init_e); c.out_fa.push(-1); c.out_fa.push(0)
+                }
+            }
+            if shared != 0 { c.loc_own_e[lidx] = init_e }
+            else if !decl_is_ref && init_e >= 0 && g_n_kind[init_e] == NK_INDEX && (fl & LF_ALIAS) == 0 && chk_is_plain_struct(final_tnode) {
+                let vi = loc_find_sym(mut c, root_place_sym(init_e))
+                if vi >= 0 && vi != lidx {
+                    chk_set_owner(mut c, lidx, vi + 1)
+                    c.loc_own_e[lidx] = init_e
+                    c.loc_flags[lidx] = fl | LF_VIEW
+                }
+            }
+            c.loc_ty_node[lidx] = if ty_node >= 0 { ty_node } else { init_ty_node }
             g_rp_a[st_id] = c.loc_uid[lidx]
             chk_rb_set(mut c, lidx, ty_node, true)
             if ty_node < 0 && c.rb_cls[c.loc_rb[lidx]] == RC_CONT { c.rb_ety[c.loc_rb[lidx]] = chk_rt_of_init_elem(mut c, init_e) }
@@ -6420,9 +7641,16 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
             }
             if final_tn == SYM_VEC {
                 var ve_ty = chk_vec_elem_ty_from_type(mut c, ty_node)
-                if ve_ty == TY_ANY { ve_ty = chk_vec_elem_ty_from_init(mut c, init_e) }
+                if ve_ty == TY_ANY { ve_ty = chk_vec_elem_ty_from_init(mut c, vec_e) }
                 c.loc_velem[lidx] = ve_ty
-                c.loc_velem_tnode[lidx] = chk_vec_elem_tnode(mut c, ty_node, init_e)
+                c.loc_velem_tnode[lidx] = chk_vec_elem_tnode(mut c, ty_node, vec_e)
+                let at = if ty_node < 0 && vec_e >= 0 && g_n_kind[vec_e] == NK_ARRAY_LIT && ast_clen(vec_e) > 0 { c.lit_at.get_or(vec_e, -1) } else { -1 }
+                if at >= 0 {
+                    ve_ty = c.lit_el[at]
+                    c.loc_velem_tup[lidx] = c.lit_el[at + 2]
+                    c.loc_velem[lidx] = ve_ty
+                    c.loc_velem_tnode[lidx] = if ve_ty == TY_NAMED && c.lit_el[at + 1] == 0 && g_n_kind[ast_child(vec_e, 0)] == NK_ARRAY_LIT { 0 - SYM_VEC - 100 } else { c.lit_el[at + 1] }
+                }
                 if ve_ty != TY_ANY { c.fn_has_velem = 1 }
                 else if ty_node < 0 { c.loc_stmt_id[lidx] = st_id }
             }
@@ -6511,7 +7739,7 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
                 if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[smark + si] != c.loc_const[si] {
                     joined_dbm = joined_dbm & ~LF_HAS_CONST
                 }
-                c.loc_flags[si] = (pfl & ~LF_DBM_MASK) | ((pfl | efl) & LF_MOVED) | joined_dbm
+                c.loc_flags[si] = (pfl & ~LF_DBM_MASK) | ((pfl | efl) & LF_GONE) | joined_dbm
                 si += 1
             }
         }
@@ -6641,18 +7869,438 @@ fn check_builtin_effect_call_sym(mut c: ChkCtx, rsym: i64, msym: i64, st: i64, e
     }
 }
 
+// Whether closure `cl` reads the local with id `uid`
+fn chk_captures(c: ChkCtx, cl: i64, uid: i64) -> bool {
+    var i: i64 = 0
+    while i < c.cap_log.len() {
+        if c.cap_log[i] == uid && c.cap_log[i + 1] >= g_n_start[cl] && c.cap_log[i + 1] < g_n_end[cl] { return true }
+        i += 2
+    }
+    false
+}
+
+// The expression being checked has a part of something else, of type `n` with elements of type `en`
+fn chk_part(mut c: ChkCtx, n: i64, en: i64) {
+    if n >= 1 || n <= -101 || n == TNODE_TUPLE || n == PART_MADE || n == PART_AT { c.pa_n.push(n); c.pa_en.push(en) }
+}
+
+// The result of call `e`, whose details are in `c.last_*`, belongs to an argument or was made from parts of one
+fn chk_call_parts(mut c: ChkCtx, e: i64, ty: i64) {
+    if chk_view_call(e) { chk_ev(mut c, EV_CALL, e, g_rp_a[e] - 1) }
+    if c.last_prov == 0 || g_rp_a[e] <= 0 { return }
+    let n = c.last_tnode
+    if chk_lent(e) {
+        if chk_type_owns(mut c, ty, c.last_tn, n, c.last_tup) { chk_part(mut c, n, chk_tnode_from_type_node(mut c, chk_elem_ty_node(mut c, -1, c.last_field_ty))) }
+        else if chk_is_plain_struct(n) { chk_part(mut c, n, PART_PLAIN) }
+    } else if n >= 1 && g_n_kind[n - 1] == NK_STRUCT {
+        for i in 0..ast_clen(n - 1) {
+            let f = ast_child(n - 1, i)
+            if g_n_kind[f] == NK_FIELD && chk_type_node_owns(mut c, g_n_i0[f]) { chk_part(mut c, chk_tnode_from_type_node(mut c, g_n_i0[f]), PART_IN + chk_tnode_from_type_node(mut c, chk_elem_ty_node(mut c, -1, g_n_i0[f]))) }
+        }
+        chk_part(mut c, PART_MADE, g_rp_a[e] - 1)
+    }
+}
+
+// Local `i` was given a value with the parts found since `mark`
+fn chk_take_parts(mut c: ChkCtx, i: i64, mark: i64) {
+    for j in mark..c.pa_n.len() { c.pt_uid.push(c.loc_uid[i]); c.pt_n.push(c.pa_n[j]); c.pt_en.push(c.pa_en[j]) }
+}
+
+// Whether a value of type `n` (elements `en`) can contain one of type `pn` (elements `pen`)
+fn chk_has_part(mut c: ChkCtx, n: i64, en: i64, pn: i64, pen: i64, depth: i64) -> bool {
+    if n == pn && (n >= 1 || en == pen || en == 0 || pen == 0) { return true }
+    if n < 1 { return en != 0 && chk_has_part(mut c, en, 0, pn, pen, depth + 1) }
+    if depth > 6 { return true }
+    let def = n - 1
+    let key = (def << 32) | ((pn * 31 + pen) & 0xffffffff)
+    let have = c.part_memo.get_or(key, -1)
+    if have >= 0 { return have != 0 }
+    c.part_memo.insert(key, 0)
+    var res = false
+    for i in 0..ast_clen(def) {
+        let ch = ast_child(def, i)
+        if g_n_kind[ch] == NK_FIELD { res = res || chk_node_has_part(mut c, g_n_i0[ch], pn, pen, depth + 1) }
+        if g_n_kind[ch] == NK_VARIANT { for j in 0..ast_clen(ch) { res = res || chk_node_has_part(mut c, g_n_i0[ast_child(ch, j)], pn, pen, depth + 1) } }
+    }
+    if res { c.part_memo.insert(key, 1) }
+    res
+}
+
+// Whether something inside a value of type `n`, or 0 when that is not known, can have type `pn`
+fn chk_can_hold(mut c: ChkCtx, n: i64, pn: i64, pen: i64) -> bool {
+    if n < 1 { return true }
+    if g_n_kind[n - 1] != NK_STRUCT { return chk_has_part(mut c, n, 0, pn, pen, 0) }
+    for i in 0..ast_clen(n - 1) {
+        let f = ast_child(n - 1, i)
+        if g_n_kind[f] == NK_FIELD && chk_node_has_part(mut c, g_n_i0[f], pn, pen, 1) { return true }
+    }
+    false
+}
+
+fn chk_node_has_part(mut c: ChkCtx, ty: i64, pn: i64, pen: i64, depth: i64) -> bool {
+    if ty < 0 || g_n_kind[ty] == NK_TY_REF { return false }
+    if chk_has_part(mut c, chk_tnode_from_type_node(mut c, ty), chk_tnode_from_type_node(mut c, chk_elem_ty_node(mut c, -1, ty)), pn, pen, depth) { return true }
+    let k: i64 = g_n_kind[ty]
+    if k == NK_TY_REFINED || k == NK_TY_ARRAY { return chk_node_has_part(mut c, g_n_i0[ty], pn, pen, depth) }
+    if k != NK_TY_PATH && k != NK_TY_TUPLE { return false }
+    for i in 0..ast_clen(ty) { if chk_node_has_part(mut c, ast_child(ty, i), pn, pen, depth) { return true } }
+    false
+}
+
+// The type of the elements of `recv`, the receiver of the method call just checked, or 0
+fn chk_recv_elem(mut c: ChkCtx, recv: i64) -> i64 {
+    let n = chk_tnode_from_type_node(mut c, chk_elem_ty_node(mut c, -1, c.call_recv_fty))
+    let i = if n == 0 && g_n_kind[recv] == NK_PATH { loc_find_sym(mut c, g_n_sym0[recv]) } else { -1 }
+    if i >= 0 { c.loc_velem_tnode[i] } else { n }
+}
+
+// The type of `place` when that is a local or a field, else 0
+fn chk_place_tnode(mut c: ChkCtx, place: i64) -> i64 {
+    if place >= 0 && g_n_kind[place] == NK_FIELD_ACCESS {
+        let b = chk_place_tnode(mut c, g_n_i0[place])
+        let f = if b >= 1 { chk_find_struct_field(b - 1, g_n_sym0[place]) } else { -1 }
+        return if f >= 0 { chk_tnode_from_type_node(mut c, g_n_i0[f]) } else { 0 }
+    }
+    let i = if place >= 0 && g_n_kind[place] == NK_PATH { loc_find_sym(mut c, g_n_sym0[place]) } else { -1 }
+    if i >= 0 { c.loc_tnode[i] } else { 0 }
+}
+
+// Where the innermost loop starts, or `at` in the condition of a `while`
+fn chk_loop_from(c: ChkCtx, at: i64) -> i64 { if c.loop_starts.len() == c.loop_nloc.len() { c.loop_starts[c.loop_starts.len() - 1] } else { at } }
+
+// `call` may have replaced what local `j` names: `arg` is the changed argument, or -1 - i for entry i of `pt_uid`
+fn chk_mark_stale(mut c: ChkCtx, j: i64, call: i64, arg: i64, ty: i64, place: i64) {
+    if (c.loc_flags[j] & LF_STALE) == 0 {
+        // What is left is from a path that does not lead here
+        for i in 0..c.st_uid.len() { if c.st_uid[i] == c.loc_uid[j] { c.st_uid[i] = -1 } }
+        c.loc_flags[j] = c.loc_flags[j] | LF_STALE
+    }
+    c.st_uid.push(c.loc_uid[j])
+    c.st_call.push(call)
+    c.st_arg.push(arg)
+    c.st_ty.push(ty)
+    c.st_place.push(place)
+}
+
+// `place` changed as for `chk_replaced`. What was there had type `n` (elements `en`), or all of the local went
+// (`n` -1). Locals with a part of it are dead now. When a call (`what` 1) may have changed something in it, `n` is
+// the type of `place`, or 0.
+fn chk_parts_replaced(mut c: ChkCtx, place: i64, what: i64, call: i64, n: i64, en: i64) {
+    if c.pt_uid.len() == 0 { return }
+    let root = root_place_sym(place)
+    let idx = if root > 0 && g_mod_is_rt[c.cur_mod] == 0 { loc_find_sym(mut c, root) } else { -1 }
+    if idx < 0 { return }
+    for j in 0..c.loc_flags.len() {
+        if j == idx || c.loc_prov[j] == 0 || (c.loc_flags[j] & (LF_MOVED | LF_REF)) != 0 || c.loc_sym[j] <= 0 || !prov_has(mut c, c.loc_prov[j], idx + 1) { continue }
+        for i in 0..c.pt_uid.len() {
+            if c.pt_uid[i] != c.loc_uid[j] { continue }
+            let pn: i64 = c.pt_n[i]
+            if pn == PART_AT {
+                let at: i64 = c.pt_en[i]
+                if root_place_sym(at) != root || (what == 1 && g_n_kind[at] == NK_PATH) { continue }
+                let k = place_proj_key(place)
+                let ak = place_proj_key(at)
+                if what != 1 && ak != k && !str.starts_with(ak, str.concat(k, ".")) { continue }
+            }
+            let plain = pn >= 1 && c.pt_en[i] == PART_PLAIN
+            if what == 3 && (pn < 1 || g_n_kind[pn - 1] != NK_STRUCT || n != pn) { continue }
+            if plain && ((what == 0 && n > -101 && n != -1) || what == 2) { continue }
+            let inside = !plain && pn != PART_MADE && c.pt_en[i] >= PART_IN / 2
+            if what == 1 && (inside || (pn != PART_MADE && pn != PART_AT && !chk_can_hold(mut c, n, pn, if plain { 0 } else { c.pt_en[i] }))) { continue }
+            if what != 1 && n != -1 && pn != PART_AT && (pn == PART_MADE || !chk_has_part(mut c, n, en, pn, if inside { c.pt_en[i] - PART_IN } else if plain { 0 } else { c.pt_en[i] }, 0)) { continue }
+            let again = c.loop_nloc.len() > 0 && j < c.loop_nloc[c.loop_nloc.len() - 1]
+            let from = if again { chk_loop_from(c, g_n_start[place]) } else { g_n_end[if call >= 0 { call } else { place }] }
+            if find_last_use_after(c.cur_fn_body, c.loc_sym[j], from) <= 0 { break }
+            if what != 1 {
+                c.loc_flags[j] = c.loc_flags[j] | LF_MOVED
+                if again { c.mv_log.push(c.loc_uid[j]); c.mv_log.push(g_n_start[place]); c.mv_log.push(g_n_end[place]) }
+                break
+            }
+            chk_mark_stale(mut c, j, call, -1 - i, n, place)
+        }
+    }
+}
+
+fn chk_part_of_live(mut c: ChkCtx, idx: i64) -> bool {
+    for i in 0..c.pt_uid.len() { if c.pt_uid[i] == c.loc_uid[idx] { return true } }
+    false
+}
+
+fn chk_is_enum_loc(c: ChkCtx, i: i64) -> bool { c.loc_tnode[i] >= 1 && g_n_kind[c.loc_tnode[i] - 1] == NK_ENUM }
+
+// The identifier pattern in `pat` that binds `sym`, or -1
+fn chk_pat_of(pat: i64, sym: i64) -> i64 {
+    if pat < 0 { return -1 }
+    if g_n_kind[pat] == NK_PAT_IDENT { return if g_n_sym0[pat] == sym { pat } else { -1 } }
+    for i in 0..ast_clen(pat) {
+        let p = chk_pat_of(ast_child(pat, i), sym)
+        if p >= 0 { return p }
+    }
+    -1
+}
+
+// Whether a statement of block `body` itself, not one in a branch, assigns to `place`
+fn chk_assigned_in(body: i64, place: i64) -> bool {
+    if body < 0 { return false }
+    if g_n_kind[body] == NK_ASSIGN { return g_n_i1[body] == place }
+    if g_n_kind[body] != NK_BLOCK { return false }
+    for i in 0..ast_clen(body) {
+        let st = ast_child(body, i)
+        let x: i64 = if g_n_kind[st] == NK_STMT_EXPR { g_n_i0[st] } else { st }
+        if x >= 0 && g_n_kind[x] == NK_ASSIGN && g_n_i1[x] == place { return true }
+    }
+    g_n_i0[body] >= 0 && g_n_kind[g_n_i0[body]] == NK_ASSIGN && g_n_i1[g_n_i0[body]] == place
+}
+
+// Names for a field or an element of `place` are dead once that was replaced or removed. `what`: 0 `place`
+// itself got a new value (`val`), 1 a function may have changed anything in it, 2 it lost elements, 3 it grew,
+// which moves plain structs.
+fn chk_replaced(mut c: ChkCtx, place: i64, what: i64, call: i64, val: i64) {
+    let root = root_place_sym(place)
+    let idx = if root > 0 && g_mod_is_rt[c.cur_mod] == 0 { loc_find_sym(mut c, root) } else { -1 }
+    if idx < 0 { return }
+    var key = ""
+    var j: i64 = 0
+    while j < c.loc_flags.len() {
+        let own: i64 = c.loc_own_e[j]
+        if what < 2 && own >= 0 && g_n_kind[place] == NK_PATH && j > idx && c.loc_pat[j] >= 0 && (c.loc_flags[j] & (LF_REF | LF_MOVED)) == 0 && g_n_kind[own] == NK_PATH && c.loc_own_for[j] < 0 &&
+            (if (c.loc_flags[j] & LF_ALIAS) == 0 { chk_owner_of(c, j) == idx + 1 } else { g_n_sym0[own] == root && (c.loc_flags[idx] & (LF_PARAM | LF_MUT)) == LF_PARAM | LF_MUT && chk_is_enum_loc(c, idx) })
+        {
+            if what == 1 {
+                // The function may give the variable another value, and then what is matched here is gone
+                let again = c.loop_nloc.len() > 0 && j < c.loop_nloc[c.loop_nloc.len() - 1]
+                if chk_is_enum_loc(c, idx) && find_last_use_after(c.cur_fn_body, c.loc_sym[j], if again { chk_loop_from(c, g_n_start[place]) } else { g_n_end[if call >= 0 { call } else { place }] }) > 0 {
+                    c.loc_flags[j] = c.loc_flags[j] | LF_MOVED
+                    if again { c.mv_log.push(c.loc_uid[j]); c.mv_log.push(g_n_start[place]); c.mv_log.push(g_n_end[place]) }
+                }
+                j += 1
+                continue
+            }
+            let p = chk_pat_of(c.loc_pat[j], c.loc_sym[j])
+            if p >= 0 { c.out_cl.push(p); c.out_cl.push(CL_TAKEN) }
+            if chk_assigned_in(c.loc_body[j], place) { chk_set_owner(mut c, j, 0); c.loc_own_e[j] = -1; c.loc_prov[j] = 0; c.loc_flags[j] = c.loc_flags[j] & ~LF_ALIAS }
+        }
+        if what == 0 && own >= 0 && g_n_kind[own] == NK_CLOSURE && g_n_kind[place] == NK_PATH && (c.loc_flags[j] & LF_MOVED) == 0 && g_n_i2[own] == 0 &&
+            chk_type_owns(mut c, c.loc_ty[idx], c.loc_tname[idx], c.loc_tnode[idx], c.loc_tup[idx]) && chk_captures(c, own, c.loc_uid[idx])
+        {
+            // The closure has the value that `place` had when it was made, and that is gone
+            let again = c.loop_nloc.len() > 0 && j < c.loop_nloc[c.loop_nloc.len() - 1]
+            let from = if again { chk_loop_from(c, g_n_start[place]) } else { g_n_end[val] }
+            if find_last_use_after(c.cur_fn_body, c.loc_sym[j], from) > 0 {
+                c.loc_flags[j] = c.loc_flags[j] | LF_MOVED
+                if again {
+                    c.mv_log.push(c.loc_uid[j])
+                    c.mv_log.push(g_n_start[place])
+                    c.mv_log.push(g_n_end[place])
+                }
+            }
+        }
+        if j != idx && own >= 0 && (c.loc_sym[j] != 0 || what != 2 || c.loc_const[j] != 0) && (c.loc_flags[j] & (LF_MOVED | LF_REF)) == 0 && (g_n_kind[own] != NK_PATH || c.loc_own_for[j] >= 0) && chk_owner_of(c, j) == idx + 1 &&
+            (c.loc_flags[j] & (LF_ALIAS | LF_BORROWED | LF_VIEW)) != 0 && (what < 2 || (what == 3) == ((c.loc_flags[j] & LF_VIEW) != 0))
+        {
+            if str.len(key) == 0 { key = place_proj_key(place) }
+            let jkey = place_proj_key(own)
+            if what == 0 && jkey == key && g_n_kind[own] == NK_FIELD_ACCESS && c.loc_own_for[j] < 0 && !chk_in_container(own) {
+                // `let old = w.f; w.f = new`: the old value is now only `old`'s
+                c.loc_flags[j] = c.loc_flags[j] & ~(LF_ALIAS | LF_BORROWED | LF_STALE)
+                c.loc_prov[j] = 0
+                chk_set_owner(mut c, j, 0)
+                c.out_cl.push(own)
+                c.out_cl.push(CL_OLD)
+            } else if jkey == key || str.starts_with(jkey, str.concat(key, ".")) {
+                let view = (c.loc_flags[j] & LF_VIEW) != 0
+                var hit = c.loc_own_for[j] >= 0
+                var b = own
+                while b >= 0 && (g_n_kind[b] == NK_FIELD_ACCESS || g_n_kind[b] == NK_INDEX) && !hit {
+                    if g_n_kind[b] == NK_INDEX { hit = true }
+                    else if what < 2 && str.len(place_proj_key(b)) > str.len(key) { hit = true }
+                    b = g_n_i0[b]
+                }
+                // Written back where it is
+                if hit && view && val >= 0 && g_n_kind[val] == NK_PATH && g_n_sym0[val] == c.loc_sym[j] { hit = false }
+                if hit && what == 1 {
+                    chk_mark_stale(mut c, j, call, place, 0, place)
+                } else if hit && view && (c.loc_flags[j] & LF_MUT) == 0 {
+                    c.out_copy.push(if c.loc_own_for[j] >= 0 { c.loc_own_for[j] } else { own })
+                    c.loc_flags[j] = c.loc_flags[j] & ~(LF_VIEW | LF_STALE)
+                } else if hit {
+                    c.loc_flags[j] = c.loc_flags[j] | LF_MOVED
+                    if !view { chk_mark_sharers(mut c, j, true, "") }
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+// Local `idx` is used at `use_e` after calls that may have replaced what it names. Whether one of them does
+// is only known once every function has been checked.
+fn chk_stale_use(mut c: ChkCtx, idx: i64, use_e: i64, from: i64, again: i64) {
+    var i: i64 = 0
+    while i < c.st_uid.len() {
+        if c.st_uid[i] == c.loc_uid[idx] && again == 0 && !chk_leads_to(c, g_n_start[c.st_call[i]], g_n_start[use_e]) { i += 1; continue }
+        if c.st_uid[i] == c.loc_uid[idx] && g_n_start[c.st_call[i]] >= from && c.st_arg[i] < 0 {
+            // A part that some function picked. The answer does not depend on the use, so one is enough.
+            let p: i64 = -1 - c.st_arg[i]
+            c.out_gone.push(use_e)
+            c.out_gone.push(c.st_call[i])
+            c.out_gone.push(c.pt_n[p])
+            c.out_gone.push(c.pt_en[p])
+            c.out_gone.push(again | GONE_PART)
+            c.out_gone.push(if c.pt_n[p] == PART_AT { c.st_place[i] } else { c.st_ty[i] })
+            c.st_uid[i] = -1
+        } else if c.st_uid[i] == c.loc_uid[idx] && g_n_start[c.st_call[i]] >= from {
+            c.out_gone.push(use_e)
+            c.out_gone.push(c.st_call[i])
+            c.out_gone.push(c.st_arg[i])
+            c.out_gone.push(c.loc_own_e[idx])
+            let fl: i64 = c.loc_flags[idx]
+            c.out_gone.push(again | (if c.loc_own_for[idx] >= 0 && (c.loc_sym[idx] != 0 || c.loc_const[idx] != 0) { GONE_ITEM } else { 0 }) |
+                (if (fl & LF_VIEW) == 0 { 0 } else if (fl & LF_MUT) == 0 { GONE_VIEW | GONE_COPY } else { GONE_VIEW }))
+            c.out_gone.push(c.loc_own_for[idx])
+        }
+        i += 1
+    }
+}
+
+// Whether an argument of `call` other than `place` names what `place` is in
+fn chk_named_again(call: i64, place: i64) -> bool {
+    let sym = root_place_sym(place)
+    if g_n_i0[call] >= 0 && g_n_i0[call] != place && find_last_use_after(g_n_i0[call], sym, 0) > 0 { return true }
+    for i in 0..ast_clen(call) {
+        let a = g_n_i0[ast_child(call, i)]
+        if a >= 0 && a != place && find_last_use_after(a, sym, 0) > 0 { return true }
+    }
+    false
+}
+
+// `f(mut x, x.y)`: the function may not change `x` and get a part of it at the same time
+fn chk_mut_and_moved(mut c: ChkCtx, place: i64, call: i64) {
+    let idx = loc_find_sym(mut c, root_place_sym(place))
+    if idx < 0 || g_mod_is_rt[c.cur_mod] != 0 { return }
+    if (c.loc_flags[idx] & LF_MOVED) != 0 && c.diag_n == 0 && chk_named_again(call, place) {
+        c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, c.loc_sym[idx]), "` is passed to be changed, and given away by another argument")), g_n_start[place], g_n_end[place], "take the value out before the call")
+        return
+    }
+    var i: i64 = 0
+    while i < c.hole_loc.len() {
+        if c.hole_loc[i] == idx && c.hole_st[i] >= g_n_start[call] && c.hole_en[i] <= g_n_end[call] {
+            c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, c.loc_sym[idx]), "` is passed to be changed, while this gives a part of it away")), c.hole_st[i], c.hole_en[i], "take the part out before the call")
+            return
+        }
+        i += 1
+    }
+}
+
+// `call` may change `place`
+fn chk_view_changed(mut c: ChkCtx, place: i64, call: i64) {
+    let i = loc_find_sym(mut c, root_place_sym(place))
+    if i >= 0 && c.loc_ty[i] == TY_NAMED && c.loc_tnode[i] >= 1 { chk_ev_local(mut c, EV_MUT, i, call) }
+}
+
+fn chk_after_call(mut c: ChkCtx, e: i64) {
+    let what: i64 = c.call_mut_self
+    if what == 1 && g_n_i0[e] >= 0 { chk_view_changed(mut c, g_n_i0[e], e) }
+    if what != 0 && g_n_i0[e] >= 0 { chk_mut_and_moved(mut c, g_n_i0[e], e); chk_replaced(mut c, g_n_i0[e], what, e, -1); chk_parts_replaced(mut c, g_n_i0[e], what, e, if what == 1 { chk_place_tnode(mut c, g_n_i0[e]) } else { chk_recv_elem(mut c, g_n_i0[e]) }, 0) }
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        let a = ast_child(e, i)
+        if g_n_i1[a] == PM_MUT && g_n_i0[a] >= 0 { chk_view_changed(mut c, g_n_i0[a], e) }
+        if g_n_i1[a] == PM_MUT && g_n_i0[a] >= 0 { chk_mut_and_moved(mut c, g_n_i0[a], e); chk_replaced(mut c, g_n_i0[a], 1, e, -1); chk_parts_replaced(mut c, g_n_i0[a], 1, e, chk_place_tnode(mut c, g_n_i0[a]), 0) }
+        i += 1
+    }
+}
+
+// Whether block `e`, which is not in a loop, ends with leaving the function
+fn chk_leaves_fn(e: i64) -> bool {
+    let n = ast_clen(e)
+    var x: i64 = if g_n_i0[e] >= 0 { g_n_i0[e] } else if n > 0 { ast_child(e, n - 1) } else { -1 }
+    if x >= 0 && g_n_kind[x] == NK_STMT_EXPR { x = g_n_i0[x] }
+    x >= 0 && (g_n_kind[x] == NK_RETURN || g_n_kind[x] == NK_THROW)
+}
+
+// Whether the code at `at` runs before `use_at` on some path
+fn chk_leads_to(c: ChkCtx, at: i64, use_at: i64) -> bool {
+    for i in 0..c.left.len() / 2 { if at >= c.left[i * 2] && at < c.left[i * 2 + 1] && use_at >= c.left[i * 2 + 1] { return false } }
+    true
+}
+
+// Leaves the type node of `e` in `last_field_ty` when it is known, not that of something inside `e`
+fn check_expr_typed(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
+    let saved_mut = c.call_mut_self
+    c.call_mut_self = 0
+    let saved_acc = c.view_acc
+    c.view_acc = 0
+    var ty = check_expr_inner(mut c, e, discarded)
+    let k: i64 = if e >= 0 { g_n_kind[e] } else { -1 }
+    if k == NK_STRUCT_LIT && c.view_acc != 0 && c.last_tnode >= 1 { c.out_view.push(c.last_tnode - 1); c.out_view.push(e) }
+    c.last_view = if k == NK_STRUCT_LIT || k == NK_TUPLE || chk_is_branching(e) { c.view_acc } else { 0 }
+    c.view_acc = saved_acc | c.last_view
+    if k == NK_CALL || k == NK_METHOD_CALL {
+        c.last_field_ty = c.last_call_ty
+        if c.last_field_ty < 0 && k == NK_CALL && g_n_kind[g_n_i0[e]] == NK_PATH {
+            // A call of a local closure gives what its body does
+            let f = loc_find_sym(mut c, g_n_sym0[g_n_i0[e]])
+            var ret: i64 = -1
+            if f >= 0 && c.loc_own_e[f] >= 0 && g_n_kind[c.loc_own_e[f]] == NK_CLOSURE { ret = c.cl_ty.get_or(c.loc_own_e[f], -1) }
+            else if f >= 0 && c.loc_ty_node[f] >= 0 && g_n_kind[c.loc_ty_node[f]] == NK_TY_FN { ret = g_n_i0[c.loc_ty_node[f]] }
+            if ret >= 0 && g_n_kind[ret] != NK_TY_REF && chk_type_node_owns(mut c, ret) {
+                c.last_field_ty = ret
+                if ty == TY_ANY {
+                    ty = chk_ty_from_type_node(mut c, ret)
+                    c.last_tn = chk_tname_from_type_node(mut c, ret)
+                    c.last_tnode = chk_tnode_from_type_node(mut c, ret)
+                    c.last_tup = chk_tup_from_type_node(mut c, ret)
+                }
+            }
+        }
+        c.last_call_ty = -1
+        chk_call_parts(mut c, e, ty)
+        for i in 0..ast_clen(e) {
+            let a: i64 = g_n_i0[ast_child(e, i)]
+            if a >= 0 && (g_n_kind[a] == NK_STRUCT_LIT || chk_is_branching(a)) && g_n_i1[ast_child(e, i)] != PM_TAKE && g_rp_a[e] > 0 { let _ = chk_mark_view(mut c, a) }
+        }
+        if g_rp_a[e] > 0 && g_n_kind[g_rp_a[e] - 1] == NK_FN {
+            for i in 0..ast_clen(e) {
+                let a: i64 = g_n_i0[ast_child(e, i)]
+                if a >= 0 && (g_n_kind[a] == NK_CLOSURE || g_n_kind[a] == NK_PATH) && g_n_sym0[ast_child(e, i)] == 0 { c.out_fa.push(a); c.out_fa.push(g_rp_a[e] - 1); c.out_fa.push(ast_clen(e) - i) }
+            }
+        }
+        chk_after_call(mut c, e)
+    } else if k == NK_CLOSURE {
+        c.last_field_ty = -1
+        c.out_fu.push(e)
+        c.out_fu.push(e)
+    } else if k == NK_BLOCK || k == NK_IF || k == NK_MATCH {
+        c.last_field_ty = c.blk_fty
+    } else if k == NK_ARRAY_LIT || k == NK_TUPLE {
+        c.last_field_ty = chk_lit_ty(e)
+        if k == NK_ARRAY_LIT && c.last_field_ty >= 0 { c.last_tn = SYM_VEC; c.last_tnode = 0 - SYM_VEC - 100 }
+    } else if k == NK_STRUCT_LIT {
+        c.last_field_ty = if c.last_tnode >= 1 { g_lit_ty.get_or(c.last_tnode - 1, -1) } else { -1 }
+    } else if k != NK_PATH && k != NK_FIELD_ACCESS && k != NK_INDEX && !(k == NK_UNARY && (g_n_i0[e] == UOP_TAKE || g_n_i0[e] == UOP_MUT)) {
+        c.last_field_ty = -1
+    }
+    c.call_mut_self = saved_mut
+    ty
+}
+
 fn check_expr(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
-    if c.checking_tail == 0 && c.in_ret_pos == 0 { return check_expr_inner(mut c, e, discarded) }
+    if c.checking_tail == 0 && c.in_ret_pos == 0 { return check_expr_typed(mut c, e, discarded) }
     let k: i64 = if e >= 0 { g_n_kind[e] } else { 0 }
     if k == NK_BLOCK || k == NK_IF || k == NK_MATCH {
-        return check_expr_inner(mut c, e, discarded)
+        let ty = check_expr_inner(mut c, e, discarded)
+        c.last_field_ty = c.blk_fty
+        return ty
     }
     let was_tail = c.checking_tail
     let was_ret = c.in_ret_pos
     c.checking_tail = 0
     c.in_ret_pos = 0
-    let ty = check_expr_inner(mut c, e, discarded)
+    let ty = check_expr_typed(mut c, e, discarded)
     if e >= 0 && k != NK_RETURN && k != NK_THROW && k != NK_BECOME && k != NK_BREAK && k != NK_CONTINUE {
+        if was_ret != 0 && c.cur_fn_ret_is_ref == 0 && c.cur_fn_ret_has_prov == 0 && c.cur_fn_is_generic_tmpl == 0 { chk_returned(mut c, e, ty) }
+        if was_ret != 0 && c.cur_fn_ret_is_ref == 0 && c.cur_fn_ret_has_prov != 0 && c.cur_fn_is_generic_tmpl == 0 && g_mod_is_rt[c.cur_mod] == 0 { chk_returned_view(mut c, e, ty) }
         if was_ret != 0 && c.cur_fn_ret_is_ref != 0 {
             c.last_prov = chk_arg_borrow_origin(mut c, e, c.last_prov)
             if c.cur_fn_ret_is_mut_ref != 0 && c.last_is_mut == 0 {
@@ -6720,11 +8368,34 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let nsym: i64 = g_n_sym0[e]
         let idx = loc_find_sym(mut c, nsym)
         g_rp_a[e] = if idx >= 0 { c.loc_uid[idx] } else { -1 }
+        let called = c.as_callee != 0
+        c.as_callee = 0
         if idx >= 0 {
             let fl: i64 = c.loc_flags[idx]
-            if (fl & LF_MOVED) != 0 {
-                c_diag_error(mut c, "use_after_move", str.concat("use of moved value `", str.concat(c_sym_str(c, nsym), "`")), g_n_start[e], g_n_end[e], "")
+            if c.loc_prov[idx] != 0 && c.pt_uid.len() > 0 {
+                for i in 0..c.pt_uid.len() { if c.pt_uid[i] == c.loc_uid[idx] { chk_part(mut c, c.pt_n[i], c.pt_en[i]) } }
             }
+            if idx < c.closure_loc_base { c.cap_log.push(c.loc_uid[idx]); c.cap_log.push(g_n_start[e]) }
+            if c.loc_ty[idx] == TY_FN && c.loc_own_e[idx] >= 0 && g_n_kind[c.loc_own_e[idx]] == NK_CLOSURE && (!called || idx < c.closure_loc_base) {
+                c.out_fu.push(c.loc_own_e[idx])
+                c.out_fu.push(if idx < c.closure_loc_base { -1 } else { e })
+            } else if c.loc_ty[idx] == TY_FN && c.loc_pat[idx] >= 0 && g_n_kind[c.loc_pat[idx]] == NK_PARAM && (!called || idx < c.closure_loc_base) {
+                c.out_fu.push(c.loc_pat[idx])
+                c.out_fu.push(if idx < c.closure_loc_base { -1 } else { e })
+            }
+            if (fl & LF_MOVED) != 0 {
+                let own: i64 = c.loc_own_e[idx]
+                if own >= 0 && c.loc_pat[idx] >= 0 && g_n_kind[own] == NK_PATH && (c.loc_own[idx] == 0 || (c.loc_flags[c.loc_own[idx] - 1] & LF_MOVED) == 0) {
+                    c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), str.concat("` may be gone: it was matched from `", str.concat(c_sym_str(c, g_n_sym0[own]), "`, which a call could have given another value since")))), g_n_start[e], g_n_end[e], "use it before the call, or clone it")
+                } else if (fl & (LF_ALIAS | LF_VIEW)) != 0 && own >= 0 && (g_n_kind[own] != NK_PATH || c.loc_own_for[idx] >= 0) && c.loc_own[idx] > 0 && (c.loc_flags[c.loc_own[idx] - 1] & LF_MOVED) == 0 {
+                    c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), str.concat("` may be gone: it names a part of `", str.concat(c_sym_str(c, c.loc_sym[c.loc_own[idx] - 1]), "` that could have been replaced since")))), g_n_start[e], g_n_end[e], "use it before the change, take it out first (`take x.field`, `.pop()`, `.remove(i)`), or clone it")
+                } else if c.loc_prov[idx] != 0 && own < 0 && chk_part_of_live(mut c, idx) {
+                    c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), "` may be gone: it is or has a part of something that was replaced since")), g_n_start[e], g_n_end[e], "use it before the change, or clone it")
+                } else if own >= 0 && g_n_kind[own] == NK_CLOSURE && (fl & LF_ONCE_FN) == 0 {
+                    c_diag_error(mut c, "use_after_move", str.concat("`", str.concat(c_sym_str(c, nsym), "` can no longer be called: it reads a local that was moved or given a new value since")), g_n_start[e], g_n_end[e], "call it before that, or write the closure again after it")
+                } else { c_diag_error(mut c, "use_after_move", str.concat("use of moved value `", str.concat(c_sym_str(c, nsym), "`")), g_n_start[e], g_n_end[e], "") }
+            }
+            if (fl & (LF_STALE | LF_MOVED)) == LF_STALE { chk_stale_use(mut c, idx, e, 0, 0) }
             if c.suppress_hole_path == 0 {
                 chk_hole_check_whole(mut c, idx, g_n_start[e], g_n_end[e])
             }
@@ -6737,6 +8408,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_tup = ltup
             c.last_ity = c.loc_ity[idx]
             c.last_arena = c.loc_arena_src[idx]
+            c.last_field_ty = c.loc_ty_node[idx]
             c.last_is_mut = if (fl & LF_MUT) != 0 { 1 } else { 0 }
             if (fl & LF_REF) != 0 {
                 c.last_is_ref_val = 1
@@ -6768,6 +8440,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_tn = gtn
                 c.last_tnode = gtnode
                 c.last_tup = g_global_tup.get_or(gk, 0)
+                c.last_field_ty = g_n_i0[sym]
                 c.last_ity = g_global_ity.get_or(gk, 0)
                 if sk == NK_STATIC && chk_is_droppable_type(gty, gtn, gtnode) {
                     c.last_prov = PROV_STATIC_OWN
@@ -6819,7 +8492,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let op: i64 = g_n_i0[e]
         let lhs: i64 = g_n_i1[e]
         let rhs: i64 = g_n_i2[e]
+        let moved_out = c.mv_e == e
+        let mv_take = c.mv_take
+        let mv_pty = c.mv_pty
+        c.mv_e = -1
         let lt = check_expr(mut c, lhs, false)
+        if moved_out { chk_move_out(mut c, lhs, lt, mv_take, mv_pty) }
         let ltn = c.last_tn
         let ltnode = c.last_tnode
         let ltup = c.last_tup
@@ -6842,7 +8520,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
             if op == BOP_AND {
                 apply_dbm_guard(mut c, lhs)
+                c.in_cond = 1
                 bind_condition_locals(mut c, lhs)
+                c.in_cond = 0
             } else {
                 apply_dbm_neg_guard(mut c, lhs)
             }
@@ -6862,14 +8542,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[sidx] != c.loc_const[si] {
                     joined_dbm = joined_dbm & ~LF_HAS_CONST
                 }
-                c.loc_flags[si] = (pfl & ~LF_DBM_MASK) | ((pfl | rfl) & LF_MOVED) | joined_dbm
+                c.loc_flags[si] = (pfl & ~LF_DBM_MASK) | ((pfl | rfl) & (LF_MOVED | LF_STALE)) | joined_dbm
                 c.loc_const[si] = c.snap_cv[sidx]
                 si += 1
             }
             c.snap_fl.set_len(smark)
             c.snap_cv.set_len(smark)
         } else {
+            if moved_out { chk_move_begin(mut c, rhs, mv_take, mv_pty) }
             rt = check_expr(mut c, rhs, false)
+            if moved_out { chk_move_out(mut c, rhs, rt, mv_take, mv_pty) }
             rtn = c.last_tn
             rity = c.last_ity
             rprov = c.last_prov
@@ -6910,9 +8592,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     if g_n_kind[v0] == NK_VARIANT && g_n_i0[v0] == 0 && g_n_kind[v1] == NK_VARIANT && g_n_i0[v1] == 1 && ast_clen(v1) >= 1 {
                         let fty: i64 = g_n_i0[ast_child(v1, 0)]
                         c.last_tn = chk_tname_from_type_node(mut c, fty)
-                        let edef = chk_resolve_type_path_def(mut c, fty)
-                        c.last_tnode = if edef >= 0 { edef + 1 } else { 0 }
-                        c.last_tup = 0
+                        c.last_tnode = chk_tnode_from_type_node(mut c, fty)
+                        c.last_tup = chk_tup_from_type_node(mut c, fty)
                         c.last_ity = if fty >= 0 && g_n_kind[fty] == NK_TY_PATH { chk_ity_from_sym(g_n_sym1[fty]) } else { 0 }
                         c.last_prov = prov_union(mut c, lprov, rprov)
                         c.last_arena = if larena > rarena { larena } else { rarena }
@@ -6996,7 +8677,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let b_arena = c.last_arena
         let b_is_mut = c.last_is_mut
         chk_rp_ety(e, chk_rt_of_index(mut c, base, b_tn, b_tnode, c.last_field_ty))
-        let _ = check_expr(mut c, idx_e, false)
+        let idx_ty = check_expr(mut c, idx_e, false)
+        c.last_field_ty = -1
+        if base_ty == TY_INT || base_ty == TY_FLOAT || base_ty == TY_BOOL || base_ty == TY_FN {
+            c_diag_error(mut c, "type_mismatch", str.concat("cannot index a value of type `", str.concat(chk_ty_label(base_ty), "`")), g_n_start[e], g_n_end[e], "")
+        } else if (base_ty == TY_STR || b_tn == SYM_VEC || b_tn == SYM_STRVEC || b_tn == SYM_BYTES) && (idx_ty == TY_STR || (idx_ty == TY_FLOAT && base_ty == TY_STR) || idx_ty == TY_BOOL || idx_ty == TY_FN) {
+            c_diag_error(mut c, "type_mismatch", str.concat("expected an integer index, found `", str.concat(chk_ty_label(idx_ty), "`")), g_n_start[idx_e], g_n_end[idx_e], "")
+        }
         if idx_e >= 0 && g_n_kind[idx_e] == NK_RANGE {
             c.last_tn = 0
             c.last_tnode = 0
@@ -7041,6 +8728,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 return if rty_n >= 0 { chk_ty_from_type_node(mut c, rty_n) } else { TY_ANY }
             }
         }
+        let bdef = b_tnode - 1
+        if base_ty == TY_NAMED && bdef >= 0 && (g_n_kind[bdef] == NK_STRUCT || g_n_kind[bdef] == NK_ENUM) && !chk_is_std_mod(g_n_mod[bdef]) {
+            c_diag_error(mut c, "type_mismatch", str.concat("cannot index a value of type `", str.concat(chk_type_label_full(mut c, base_ty, b_tnode, 0), "`")), g_n_start[e], g_n_end[e], "define an `index` method to support `value[i]`")
+        } else if base_ty == TY_NAMED && idx_ty == TY_FLOAT {
+            c_diag_error(mut c, "type_mismatch", "expected an integer index, found `f64`", g_n_start[idx_e], g_n_end[idx_e], "")
+        }
         rp_obligation(e, RPB_BOUNDS, c.cur_task_idx)
         c.last_tn = 0
         c.last_tnode = 0
@@ -7067,7 +8760,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_tup = chk_tup_from_type_node(mut c, ety_n)
                 c.last_ity = chk_ity_from_type_node(mut c, ety_n)
                 c.last_field_ty = ety_n
-                c.last_prov = 0
+                // An element that owns something still belongs to the container
+                if !chk_type_owns(mut c, ety, c.last_tn, c.last_tnode, c.last_tup) { c.last_prov = 0 }
                 if ety == TY_INT || ety == TY_FLOAT || ety == TY_BOOL {
                     c.last_arena = 0
                 }
@@ -7076,12 +8770,18 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         if base >= 0 && g_n_kind[base] == NK_PATH {
             let bi = loc_find_sym(mut c, g_n_sym0[base])
-            if bi >= 0 && (c.loc_velem[bi] != TY_ANY || c.loc_velem_tnode[bi] >= 1) {
+            if bi >= 0 && (c.loc_velem[bi] != TY_ANY || c.loc_velem_tnode[bi] != 0) {
                 let ve_tn: i64 = c.loc_velem_tnode[bi]
-                if ve_tn >= 1 {
+                if c.loc_velem_tup[bi] > 0 {
+                    c.last_tup = c.loc_velem_tup[bi]
                     c.last_tnode = ve_tn
-                    c.last_tn = g_n_sym0[ve_tn - 1]
-                    c.last_prov = 0
+                    if !chk_type_owns(mut c, TY_NAMED, 0, 0, c.last_tup) { c.last_prov = 0 }
+                    return TY_NAMED
+                }
+                if ve_tn >= 1 || ve_tn <= -101 {
+                    c.last_tnode = ve_tn
+                    c.last_tn = if ve_tn >= 1 { g_n_sym0[ve_tn - 1] } else { 0 - ve_tn - 100 }
+                    if !chk_type_owns(mut c, TY_NAMED, c.last_tn, ve_tn, 0) { c.last_prov = 0 }
                     return TY_NAMED
                 }
                 if c.loc_velem[bi] == TY_INT || c.loc_velem[bi] == TY_FLOAT || c.loc_velem[bi] == TY_BOOL {
@@ -7098,6 +8798,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let target: i64 = g_n_i1[e]
         let val: i64 = g_n_i2[e]
         let aop: i64 = g_n_i0[e]
+        let into_vec = aop == AOP_ASSIGN && target >= 0 && g_n_kind[target] == NK_INDEX
+        let into_loc = aop == AOP_ASSIGN && target >= 0 && g_n_kind[target] == NK_PATH && loc_find_sym(mut c, g_n_sym0[target]) >= 0
+        let saved_keep = c.mv_kept
+        let parts0 = c.pa_n.len()
+        c.mv_kept = 0
+        let into = if into_loc { MV_INTO + loc_find_sym(mut c, g_n_sym0[target]) } else { MV_IF_OWNED }
+        if aop == AOP_ASSIGN { chk_move_begin(mut c, val, if into_vec { 0 } else if target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS { MV_STORED } else { into }, -1) }
         let vt = check_expr(mut c, val, false)
         let vtn = c.last_tn
         let vtnode = c.last_tnode
@@ -7105,8 +8812,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let vity = c.last_ity
         let vprov = c.last_prov
         let varena = c.last_arena
+        if into_vec { chk_move_out(mut c, val, vt, 0, -1) }
+        else if into_loc && ((g_n_kind[val] == NK_PATH && g_n_sym0[val] != g_n_sym0[target]) || g_n_kind[val] == NK_FIELD_ACCESS || g_n_kind[val] == NK_INDEX) { chk_move_out(mut c, val, vt, into, -1) }
+        let val_kept = c.mv_kept != 0
+        c.mv_kept = saved_keep
         check_place_mutable(mut c, target, g_n_start[target], g_n_end[target])
         check_active_borrows(mut c, target, false, g_n_start[target], g_n_end[target])
+        // `x = x` does nothing
+        if into_loc && val >= 0 && g_n_kind[val] == NK_PATH && g_n_sym0[val] == g_n_sym0[target] { c.last_tn = 0; return TY_ANY }
         if aop == AOP_ASSIGN && c.cur_fn_is_generic_tmpl == 0 {
             let trs = root_place_sym(target)
             let tidx = if trs > 0 { loc_find_sym(mut c, trs) } else { -1 }
@@ -7116,7 +8829,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 // Target is a `static mut` global!
                 if val_is_arena {
                     c_diag_error(mut c, "arena_escape", "cannot store arena-allocated value into `static mut`", g_n_start[e], g_n_end[e], "allocate outside `with Arena.new()`")
-                } else if val_is_nc && vprov != 0 && vprov != PROV_STATIC_REF &&
+                } else if val_is_nc && vprov != 0 && vprov != PROV_STATIC_REF && !(into_vec && vt == TY_NAMED && vtnode >= 1 && !chk_type_owns(mut c, vt, vtn, vtnode, vtup)) &&
                     !(vprov == PROV_STATIC_OWN && !chk_is_droppable_type(vt, vtn, vtnode))
                 {
                     c_diag_error(mut c, "borrowed_value_escape", "cannot store borrowed value into `static mut`", g_n_start[e], g_n_end[e], "pass ownership with `take` or clone/construct a fresh value")
@@ -7233,7 +8946,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         CHK_CTX_ASSIGN, vsym, 0,
                         g_n_start[e], g_n_end[e]
                     )
-                    var fl: i64 = c.loc_flags[idx] & ~(LF_MOVED | LF_DBM_MASK)
+                    chk_check_elems(mut c, c.loc_ty_node[idx], val, e)
+                    var fl: i64 = c.loc_flags[idx] & ~(LF_MOVED | LF_STALE | LF_DBM_MASK)
+                    chk_hole_clear(mut c, idx, 0)
+                    fl = chk_assign_owner(mut c, idx, val, fl)
+                    if val_kept { fl = fl | LF_ALIAS }
                     if vprov == 0 && (fl & LF_REF) == 0 {
                         c.loc_prov[idx] = 0
                         fl = fl & ~LF_BORROWED
@@ -7262,6 +8979,22 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     }
                 }
                 dbm_invalidate_borrowed_targets(mut c, idx)
+                if aop == AOP_ASSIGN {
+                    chk_replaced(mut c, target, 0, -1, val)
+                    chk_parts_replaced(mut c, target, 0, e, -1, 0)
+                    chk_take_parts(mut c, idx, parts0)
+                    if (c.loc_flags[idx] & LF_REF) == 0 && vprov != 0 && idx >= c.closure_loc_base && prov_has(mut c, vprov, idx + 1) && chk_type_owns(mut c, tt, c.loc_tname[idx], c.loc_tnode[idx], c.loc_tup[idx]) {
+                        chk_cannot_move(mut c, str.concat("cannot replace `", str.concat(c_sym_str(c, vsym), "` by something that is or has a part of it")), g_n_start[val], g_n_end[val], "take that out of it first, or clone it")
+                    }
+                    // So is another name for one of its fields
+                    let ai = if g_n_kind[val] == NK_PATH { loc_find_sym(mut c, g_n_sym0[val]) } else { -1 }
+                    if ai >= 0 && ai != idx && (c.loc_flags[ai] & LF_ALIAS) != 0 && c.loc_own_e[ai] >= 0 && g_n_kind[c.loc_own_e[ai]] != NK_PATH && chk_owner_of(c, ai) == idx + 1 && (c.loc_flags[idx] & (LF_REF | LF_BORROWED)) == 0 {
+                        chk_cannot_move(mut c, str.concat("cannot replace `", str.concat(c_sym_str(c, vsym), "` by something that is or has a part of it")), g_n_start[val], g_n_end[val], "take that out of it first, or clone it")
+                    }
+                    chk_self_parts(mut c, val, idx)
+                    let _ = chk_mark_view(mut c, val)
+                    if tt != TY_INT && tt != TY_STR { chk_take_views(mut c, c.loc_uid[idx], val) }
+                }
             } else {
                 let gsym = c_resolve_local_sym(mut c, c.cur_mod, vsym)
                 if gsym >= 0 && (g_n_kind[gsym] == NK_STATIC || g_n_kind[gsym] == NK_CONST) {
@@ -7289,23 +9022,59 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 }
             }
         } else {
-            let is_field_refill = target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS && aop == AOP_ASSIGN &&
-                g_n_i0[target] >= 0 && g_n_kind[g_n_i0[target]] == NK_PATH
-            let saved_shp = c.suppress_hole_path
-            if is_field_refill {
-                let bidx_r = loc_find_sym(mut c, g_n_sym0[g_n_i0[target]])
-                if bidx_r >= 0 { chk_hole_clear(mut c, bidx_r, g_n_sym0[target]) }
-                c.suppress_hole_path = 1
+            if aop == AOP_ASSIGN { chk_replaced(mut c, if into_vec { g_n_i0[target] } else { target }, 0, -1, val) }
+            let refill = if c.hole_loc.len() > 0 && aop == AOP_ASSIGN { chk_hole_path(mut c, target) } else { 0 }
+            if refill > 0 {
+                let bidx_r = loc_find_sym(mut c, root_place_sym(target))
+                if bidx_r >= 0 { chk_hole_clear(mut c, bidx_r, refill) }
             }
             let tt = check_expr(mut c, target, false)
-            c.suppress_hole_path = saved_shp
             let ttnode = c.last_tnode
             let ttup = c.last_tup
             let tity = c.last_ity
             let tfty = c.last_field_ty
+            if aop == AOP_ASSIGN && target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS {
+                let vi = loc_find_sym(mut c, root_place_sym(target))
+                var b = target
+                while g_n_kind[g_n_i0[b]] == NK_FIELD_ACCESS { b = g_n_i0[b] }
+                if vi >= 0 { chk_ev_local(mut c, EV_SET, vi, b) }
+            }
+            if aop == AOP_ASSIGN && target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS && vt != TY_INT && vt != TY_BOOL && vt != TY_FLOAT && vt != TY_STR { c.out_set.push(if tfty >= 0 { tfty } else { -1 - g_n_sym0[target] }) }
+            if aop == AOP_ASSIGN && target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS && sym_parse_tuple_idx(g_n_sym0[target]) >= 0 && g_n_kind[g_n_i0[target]] == NK_PATH {
+                let vi = loc_find_sym(mut c, g_n_sym0[g_n_i0[target]])
+                if vi >= 0 && (c.loc_flags[vi] & LF_BORROWED) != 0 && (c.loc_flags[vi] & LF_PARAM) == 0 && chk_type_owns(mut c, tt, 0, ttnode, ttup) {
+                    c_diag_error(mut c, "cannot_replace_borrowed", "cannot replace an element of a tuple that was given something it only borrows", g_n_start[target], g_n_end[target], "make a new tuple instead")
+                }
+            }
+            if aop == AOP_ASSIGN { chk_parts_replaced(mut c, target, 0, e, ttnode, chk_tnode_from_type_node(mut c, chk_elem_ty_node(mut c, -1, tfty))) }
+            if aop == AOP_ASSIGN && !into_vec && (tfty < 0 || g_n_kind[tfty] != NK_TY_REF) {
+                c.last_prov = vprov
+                c.last_is_ref_val = 0
+                // `let old = x.a; x.a = x.b; x.b = old`: a `mut` parameter may be without a field for a while
+                let hi = if g_mod_is_rt[c.cur_mod] == 0 && g_n_kind[val] == NK_FIELD_ACCESS && !chk_in_container(val) { loc_find_sym(mut c, root_place_sym(val)) } else { -1 }
+                if hi >= 0 && (c.loc_flags[hi] & (LF_PARAM | LF_TAKE_PARAM | LF_MUT | LF_REF | LF_BORROWED | LF_ALIAS)) == (LF_PARAM | LF_MUT) {
+                    c.last_tn = vtn
+                    c.last_tnode = vtnode
+                    c.last_tup = vtup
+                    chk_move_out(mut c, val, vt, 0, -1)
+                } else { chk_stored(mut c, val, vt, vtn, vtnode, vtup) }
+                if c.view_acc != 0 && g_mod_is_rt[c.cur_mod] == 0 && c.cur_fn_is_generic_tmpl == 0 {
+                    chk_cannot_move(mut c, "cannot store this value in a field: it is or has something that is only borrowed here", g_n_start[val], g_n_end[val], "take ownership of that with `take`, clone it, or make a new struct")
+                }
+                if g_mod_is_rt[c.cur_mod] == 0 && c.cur_fn_is_generic_tmpl == 0 && (c.view_acc != 0 || chk_unknown(mut c, val, vt, vtnode, tfty)) { c.out_no_drop.push(if tfty >= 0 { tfty } else { -1 - g_n_sym0[target] }) }
+            }
             if aop != AOP_ASSIGN && tt == TY_NAMED { chk_rp_assign_op(mut c, e, aop, c.last_tn, ttnode) }
             if aop == AOP_ADD && vt != TY_ANY && tt != TY_ANY && (tt == TY_STR) != (vt == TY_STR) {
                 c_diag_error(mut c, "type_mismatch", "string addition requires two string operands", g_n_start[e], g_n_end[e], "")
+            }
+            if target >= 0 && g_n_kind[target] == NK_INDEX && aop == AOP_ASSIGN {
+                let vb: i64 = g_n_i0[target]
+                let vidx = if vb >= 0 && g_n_kind[vb] == NK_PATH { loc_find_sym(mut c, g_n_sym0[vb]) } else { -1 }
+                if vidx >= 0 {
+                    chk_check_elem(mut c, chk_elem_ty_node(mut c, vidx, -1), vt, vtnode, vtup, vity, val, e, "element type mismatch: ")
+                } else if tfty >= 0 {
+                    chk_check_elem(mut c, tfty, vt, vtnode, vtup, vity, val, e, "element type mismatch: ")
+                }
             }
             if target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS && aop == AOP_ASSIGN {
                 chk_check_value_lazy(mut c, 
@@ -7355,10 +9124,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 g_rp_a[e] = -1
             } else if loc_find_sym(mut c, csym) >= 0 {
                 is_known_callable = true
+                c.as_callee = 1
                 let _ = check_expr(mut c, callee, false)
                 let cidx = loc_find_sym(mut c, csym)
                 if cidx >= 0 && (c.loc_flags[cidx] & LF_ONCE_FN) != 0 {
                     c.loc_flags[cidx] = c.loc_flags[cidx] | LF_MOVED
+                    if c.loop_nloc.len() > 0 {
+                        c.mv_log.push(c.loc_uid[cidx])
+                        c.mv_log.push(g_n_start[e])
+                        c.mv_log.push(g_n_end[e])
+                    }
                 }
             } else {
                 let sym = c_resolve_local_sym(mut c, c.cur_mod, csym)
@@ -7485,10 +9260,14 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c.in_sync_lock += 1
                 }
             }
+            if amode == PM_TAKE { chk_move_begin(mut c, aval, 1, param_ty_node) }
             let aty = check_expr(mut c, aval, false)
+            let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
             let aity = c.last_ity
+            let a_prov = c.last_prov
+            let a_is_ref = c.last_is_ref_val
             c.call_arg_provs.push(c.last_prov)
             c.call_arg_arenas.push(c.last_arena)
             c.cl_hint_p0 = sh0
@@ -7542,10 +9321,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let explicit_take = g_n_i1[arg] == PM_TAKE
                 let copy_implicit = !explicit_take && param_ty_node >= 0 && chk_is_copy_type_node(mut c, param_ty_node)
                 if !copy_implicit {
-                    check_take_source(mut c, aval, g_n_start[aval], g_n_end[aval])
-                    check_active_borrows(mut c, aval, false, g_n_start[aval], g_n_end[aval])
-                    dbm_invalidate_var(mut c, root_place_sym(aval))
-                    mark_moved(mut c, aval, g_n_start[aval], g_n_end[aval])
+                    c.last_tn = atn
+                    c.last_tnode = atnode
+                    c.last_prov = a_prov
+                    c.last_is_ref_val = a_is_ref
+                    chk_move_out(mut c, aval, aty, 1, param_ty_node)
                 }
             }
             i += 1
@@ -7594,6 +9374,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_tnode = res_tnode
             c.last_tup = res_tup
             c.last_ity = chk_ity_from_type_node(mut c, rty_n)
+            c.last_call_ty = rty_n
             c.last_prov = rprov
             c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
             c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
@@ -7745,6 +9526,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
 
         let recv_ty = check_expr(mut c, recv, false)
+        let r_fty = c.last_field_ty
+        c.call_recv_fty = r_fty
         let r_tn = c.last_tn
         let r_tnode = c.last_tnode
         let r_prov = c.last_prov
@@ -7961,6 +9744,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             g_n_sym1[ast_child(impl_fn_node, 0)]
         } else { 0 }
         let mfl = sym_flags(msym)
+        let drops_elems = r_tn == SYM_VEC && ((mfl & SYMF_SHRINKING_MTH) != 0 || msym == SYM_SET_LEN || msym == SYM_SWAP_REMOVE)
+        c.call_mut_self = if is_user_mut_self { 1 } else if drops_elems { 2 } else if r_tn == SYM_VEC && (mfl & SYMF_MUTATING_MTH) != 0 { 3 } else { 0 }
+        if impl_fn_node >= 0 && c.cur_fn_is_generic_tmpl == 0 { chk_check_copy_out(mut c, impl_fn_node, msym, g_n_start[e], g_n_end[e]) }
         let is_readonly_overload = declared_read || (msym == SYM_KEY && nargs == 0) ||
             (msym == SYM_TEXT && nargs == 0) || (msym == SYM_CLEAR && nargs == 1)
         let is_auto_close = c.in_use_close != 0 && str.eq(c_sym_str(c, msym), "close")
@@ -7974,12 +9760,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         if is_user_take_self {
             if !is_auto_close {
-                check_take_source(mut c, recv, g_n_start[recv], g_n_end[recv])
-                check_active_borrows(mut c, recv, false, g_n_start[recv], g_n_end[recv])
-                dbm_invalidate_var(mut c, root_place_sym(recv))
-                mark_moved(mut c, recv, g_n_start[recv], g_n_end[recv])
+                c.last_tn = r_tn
+                c.last_tnode = r_tnode
+                c.last_prov = 0
+                c.last_is_ref_val = r_is_ref
+                chk_move_out(mut c, recv, recv_ty, 1, -1)
             }
-        } else if !is_mod_call && r_tn == SYM_VEC && (msym == SYM_CLEAR || str.eq(c_sym_str(c, msym), "truncate")) {
+        } else if !is_mod_call && r_tn == SYM_VEC && (msym == SYM_CLEAR || msym == SYM_TRUNCATE) {
             let rrs = root_place_sym(recv)
             let rli = if rrs > 0 { loc_find_sym(mut c, rrs) } else { -1 }
             if rli >= 0 && (c.loc_flags[rli] & LF_MUST_ELEM) != 0 {
@@ -8134,12 +9921,17 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     chk_check_send_closure(mut c, aval)
                 }
             }
+            let into_vec = !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC && amode != PM_TAKE
+            if amode == PM_TAKE || into_vec { chk_move_begin(mut c, aval, if into_vec { 0 } else { 1 }, param_ty_node) }
             let aty = check_expr(mut c, aval, false)
             let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
             let aity = c.last_ity
             let aprov = c.last_prov
+            if into_vec { chk_move_out(mut c, aval, aty, 0, -1) }
+            let a_prov = aprov
+            let a_is_ref = c.last_is_ref_val
             let aarena = c.last_arena
             c.call_arg_provs.push(aprov)
             c.call_arg_arenas.push(aarena)
@@ -8182,6 +9974,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c.cur_owner_tnode = saved_otn
                 }
             }
+            if !is_mod_call && msym == SYM_PUSH && amode != PM_TAKE && !into_vec { chk_stored(mut c, aval, aty, atn, atnode, atup) }
+            let declared_ety = if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC { chk_elem_ty_node(mut c, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, r_fty) } else { -1 }
+            chk_check_elem(mut c, declared_ety, aty, atnode, atup, aity, aval, arg, "argument type mismatch for `Vec.push`: ")
             if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC {
                 if recv_is_path {
                     let rli = loc_find_sym(mut c, recv_sym)
@@ -8201,13 +9996,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             } else if aty == TY_BOOL && c.loc_stmt_id[rli] >= 0 {
                                 c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
                                 c.out_vec_elem_vals.push(-1)
+                            } else if aty == TY_STR && c.loc_stmt_id[rli] >= 0 {
+                                c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
+                                c.out_vec_elem_vals.push(-2)
                             }
-                        } else if cur_ve != aty && ((cur_ve == TY_FLOAT) != (aty == TY_FLOAT)) {
+                        } else if declared_ety < 0 && cur_ve != aty {
                             c_diag_error(mut c, 
                                 "type_mismatch",
                                 str.concat("argument type mismatch for `Vec.push`: expected `", str.concat(chk_ty_label(cur_ve), str.concat("`, found `", str.concat(chk_ty_label(aty), "`")))),
                                 g_n_start[aval], g_n_end[aval],
-                                "use `Vec[f64].new()` for floats or keep element types consistent"
+                                "keep element types consistent"
                             )
                         }
                     }
@@ -8261,10 +10059,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 let explicit_take = g_n_i1[arg] == PM_TAKE
                 let copy_implicit = !explicit_take && param_ty_node >= 0 && chk_is_copy_type_node(mut c, param_ty_node)
                 if !copy_implicit {
-                    check_take_source(mut c, aval, g_n_start[aval], g_n_end[aval])
-                    check_active_borrows(mut c, aval, false, g_n_start[aval], g_n_end[aval])
-                    dbm_invalidate_var(mut c, root_place_sym(aval))
-                    mark_moved(mut c, aval, g_n_start[aval], g_n_end[aval])
+                    c.last_tn = atn
+                    c.last_tnode = atnode
+                    c.last_prov = a_prov
+                    c.last_is_ref_val = a_is_ref
+                    chk_move_out(mut c, aval, aty, 1, param_ty_node)
                 }
             } else if amode == PM_MUT {
                 check_place_mutable(mut c, aval, g_n_start[aval], g_n_end[aval])
@@ -8353,6 +10152,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.last_tnode = res_tnode
             c.last_tup = res_tup
             c.last_ity = chk_ity_from_type_node(mut c, rty_n)
+            c.last_call_ty = rty_n
             c.last_prov = rprov
             c.last_is_ref_val = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF { 1 } else { 0 }
             c.last_is_mut = if rty_n >= 0 && g_n_kind[rty_n] == NK_TY_REF && g_n_i0[rty_n] != 0 { 1 } else { 0 }
@@ -8382,6 +10182,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_tnode = res_tnode
                 c.last_tup = res_tup
                 c.last_ity = chk_ity_from_type_node(mut c, rty_n)
+                c.last_call_ty = rty_n
                 let res_ty = chk_ty_from_type_node(mut c, rty_n)
                 c.cur_owner_sym = saved_osym
                 c.cur_owner_tnode = saved_otn
@@ -8412,6 +10213,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c.last_tnode = res_tnode
                     c.last_tup = res_tup
                     c.last_ity = chk_ity_from_type_node(mut c, rty_n)
+                    c.last_call_ty = rty_n
                     let res_ty = chk_ty_from_type_node(mut c, rty_n)
                     c.cur_owner_sym = saved_osym
                     c.cur_owner_tnode = saved_otn
@@ -8559,6 +10361,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 return if a0_tnode >= 1 { TY_NAMED } else { a0_ty }
             }
         }
+        if !is_mod_call && r_tn == SYM_VEC && (msym == SYM_POP || msym == SYM_REMOVE || msym == SYM_SWAP_REMOVE) {
+            return chk_taken_elem(mut c, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, r_fty)
+        }
         let ret_tn = chk_method_ret_tname(mut c, recv, msym, r_tn)
         c.last_tn = ret_tn
         c.last_tnode = if ret_tn > 0 && chk_is_ambient_builtin_sym(ret_tn) { 0 - ret_tn - 100 } else { TNODE_NONE }
@@ -8575,16 +10380,18 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let base: i64 = g_n_i0[e]
         let fsym: i64 = g_n_sym0[e]
         let saved_shp_fa = c.suppress_hole_path
-        if base >= 0 && g_n_kind[base] == NK_PATH { c.suppress_hole_path = 1 }
+        let hole_fa = if c.hole_loc.len() > 0 { chk_hole_path(mut c, e) } else { 0 }
+        c.suppress_hole_path = if hole_fa > 0 { 1 } else { 0 }
         let _ = check_expr(mut c, base, false)
         c.suppress_hole_path = saved_shp_fa
-        if base >= 0 && g_n_kind[base] == NK_PATH && c.hole_loc.len() > 0 && saved_shp_fa == 0 {
-            let bidx_fa = loc_find_sym(mut c, g_n_sym0[base])
-            if bidx_fa >= 0 { chk_hole_check_field(mut c, bidx_fa, fsym, g_n_start[e], g_n_end[e]) }
+        if hole_fa > 0 && saved_shp_fa == 0 {
+            let bidx_fa = loc_find_sym(mut c, root_place_sym(e))
+            if bidx_fa >= 0 { chk_hole_check_field(mut c, bidx_fa, hole_fa, g_n_start[e], g_n_end[e]) }
         }
         let base_tn = c.last_tn
         let base_tnode = c.last_tnode
         let base_tup = c.last_tup
+        let base_fty: i64 = c.last_field_ty
         let base_prov = c.last_prov
         let base_arena = c.last_arena
         let base_is_mut = c.last_is_mut
@@ -8696,6 +10503,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     let ftn = chk_tup_elem_tname(tok)
                     let ftnode = chk_tup_elem_tnode(tok)
                     let ftup = chk_tup_elem_tup(mut c, tok)
+                    let tup_ty = chk_unwrap_type_alias(mut c, base_fty)
+                    c.last_field_ty = if tup_ty >= 0 && g_n_kind[tup_ty] == NK_TY_TUPLE && tidx < ast_clen(tup_ty) { ast_child(tup_ty, tidx) } else { -1 }
                     c.last_tn = ftn
                     c.last_tnode = ftnode
                     c.last_tup = ftup
@@ -8779,6 +10588,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 return TY_INT
             }
         }
+        if op == UOP_TAKE { chk_move_begin(mut c, inner, 1, -1) }
         let it = check_expr(mut c, inner, false)
         let itn = c.last_tn
         let itnode = c.last_tnode
@@ -8787,9 +10597,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let iprov = c.last_prov
         let iarena = c.last_arena
         if op == UOP_TAKE {
-            check_take_source(mut c, inner, g_n_start[e], g_n_end[e])
-            check_active_borrows(mut c, inner, false, g_n_start[e], g_n_end[e])
-            mark_moved(mut c, inner, g_n_start[e], g_n_end[e])
+            chk_move_out(mut c, inner, it, 1, -1)
         } else if op == UOP_MUT {
             check_place_mutable(mut c, inner, g_n_start[e], g_n_end[e])
         } else if op == UOP_NOT {
@@ -8855,6 +10663,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let in_ret = c.in_ret_pos
         if is_tail != 0 { c.checking_tail = 0 }
         if in_ret != 0 { c.in_ret_pos = 0 }
+        let moved_out = c.mv_e == e
+        let mv_take = c.mv_take
+        let mv_pty = c.mv_pty
+        c.mv_e = -1
         let cond: i64 = g_n_i0[e]
         let then_b: i64 = g_n_i1[e]
         let else_e: i64 = g_n_i2[e]
@@ -8902,7 +10714,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.checking_tail = is_tail
             c.in_ret_pos = in_ret
         }
+        let holes_pre = chk_holes_copy(c)
+        if moved_out { chk_move_begin(mut c, then_b, mv_take, mv_pty) }
         let then_ty = check_block_with_void(mut c, then_b, discarded)
+        let then_fty: i64 = if expr_always_exits(then_b) { -1 } else { c.blk_fty }
+        chk_note_leaves(mut c, then_b)
+        let holes_then = chk_holes_copy(c)
+        if holes_pre.len() + holes_then.len() > 0 { chk_holes_reset(mut c, holes_pre) }
         var pri: i64 = 0
         while pri < pol_idx.len() {
             c.loc_last_use[pol_idx[pri]] = pol_old_lu[pri]
@@ -8977,7 +10795,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
             c.checking_tail = is_tail
             c.in_ret_pos = in_ret
+            if moved_out { chk_move_begin(mut c, else_e, mv_take, mv_pty) }
             else_ty = check_expr(mut c, else_e, discarded)
+            c.blk_fty = if then_fty >= 0 { then_fty } else { c.last_field_ty }
             var epri: i64 = 0
             while epri < epol_idx.len() {
                 c.loc_last_use[epol_idx[epri]] = epol_old_lu[epri]
@@ -8995,6 +10815,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             else_is_mut = c.last_is_mut
         }
         let else_exits = else_e >= 0 && expr_always_exits(else_e)
+        if holes_then.len() > 0 && !then_exits {
+            if else_exits { chk_holes_reset(mut c, holes_then) } else { chk_holes_join(mut c, holes_then) }
+        }
         i = 0
         while i < nloc {
             let efl: i64 = c.loc_flags[i]
@@ -9008,7 +10831,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 else if then_exits { efl & LF_MUST_LIVE }
                 else if else_exits { tfl & LF_MUST_LIVE }
                 else { (tfl | efl) & LF_MUST_LIVE }
-            let base_fl = (pfl & ~(LF_DBM_MASK | LF_MUST_LIVE)) | ((tfl | efl) & LF_MOVED) | must_bit
+            let moved_bit = if then_exits && !else_exits { efl & LF_GONE }
+                else if else_exits && !then_exits { tfl & LF_GONE }
+                else { (tfl | efl) & LF_GONE }
+            let base_fl = (pfl & ~(LF_DBM_MASK | LF_MUST_LIVE | LF_GONE)) | moved_bit | must_bit
             c.loc_flags[i] = base_fl | joined_dbm
             i += 1
         }
@@ -9093,6 +10919,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let cond: i64 = g_n_i0[e]
         let body: i64 = g_n_i1[e]
         let nloc = c.loc_flags.len()
+        chk_loop_enter(mut c)
         if dbm_has_any_facts(mut c, nloc) {
             dbm_prescan_loop_mutations(mut c, cond, nloc)
             dbm_prescan_loop_mutations(mut c, body, nloc)
@@ -9114,6 +10941,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let _ = check_block(mut c, body)
         loc_truncate(mut c, nloc)
         let _ = c.loop_starts.pop()
+        if !expr_always_exits(body) { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_end[cond]) }
         i = 0
         while i < nloc {
             let bfl: i64 = c.loc_flags[i]
@@ -9122,11 +10950,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[smark + i] != c.loc_const[i] {
                 joined_dbm = joined_dbm & ~LF_HAS_CONST
             }
-            let base_fl = (sfl & ~LF_DBM_MASK) | (bfl & LF_MOVED)
+            let base_fl = (sfl & ~LF_DBM_MASK) | (if expr_always_exits(body) { 0 } else { bfl & LF_GONE })
             c.loc_flags[i] = base_fl | joined_dbm
             c.loc_const[i] = c.snap_cv[smark + i]
             i += 1
         }
+        chk_loop_exit(mut c)
         c.snap_fl.set_len(smark)
         c.snap_cv.set_len(smark)
         c.last_tn = 0
@@ -9138,8 +10967,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let nloc = c.loc_flags.len()
         if dbm_has_any_facts(mut c, nloc) { dbm_prescan_loop_mutations(mut c, body, nloc) }
         c.loop_starts.push(g_n_start[e])
+        chk_loop_enter(mut c)
         let _ = check_block(mut c, body)
         let _ = c.loop_starts.pop()
+        if !expr_always_exits(body) { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_start[body]) }
+        chk_loop_exit(mut c)
         c.last_tn = 0
         return TY_ANY
     }
@@ -9151,17 +10983,25 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let iter_ty = check_expr(mut c, iter_e, false)
         let iter_tn = c.last_tn
         let iter_tnode = c.last_tnode
+        let iter_ety = chk_elem_ty_node(mut c, -1, c.last_field_ty)
         let mark = c.loc_flags.len()
+        if !chk_can_iterate(mut c, iter_e, iter_ty, iter_tn, iter_tnode) {
+            c_diag_error(mut c, "not_iterable", "cannot loop over this value", g_n_start[iter_e], g_n_end[iter_e], "loop over a range, a `Vec`, `StrVec`, `Bytes`, `str` or something with a `next(mut self) -> Option[T]` method; maps and sets have `.for_each(...)`")
+        }
         var fl: i64 = 0
         var elem_ty: i64 = TY_ANY
         var elem_tn: i64 = 0
         var elem_tnode: i64 = 0
+        var elem_tup: i64 = 0
+        var elem_fty: i64 = iter_ety
+        var from_iter = false
         if iter_e >= 0 && g_n_kind[iter_e] == NK_RANGE {
             elem_ty = TY_INT
             let rlo: i64 = g_n_i0[iter_e]
             if is_expr_nonneg(mut c, rlo) { fl = fl | LF_NONNEG }
         } else if iter_ty == TY_NAMED && iter_tn > 0 {
             let nfn = if iter_tnode >= 1 { chk_impl_method_by_tnode(iter_tnode, SYM_NEXT) } else { chk_impl_method(mut c, iter_tn, SYM_NEXT) }
+            if nfn >= 0 { from_iter = true }
             if nfn >= 0 && g_n_i1[nfn] >= 0 {
                 let rdef = chk_resolve_type_path_def(mut c, g_n_i1[nfn])
                 if rdef >= 0 && g_n_kind[rdef] == NK_ENUM {
@@ -9170,6 +11010,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         let v = ast_child(rdef, vi)
                         if g_n_kind[v] == NK_VARIANT && g_n_i0[v] == 1 && ast_clen(v) >= 1 {
                             let fty: i64 = g_n_i0[ast_child(v, 0)]
+                            elem_fty = fty
                             elem_ty = chk_ty_from_type_node(mut c, fty)
                             elem_tn = chk_tname_from_type_node(mut c, fty)
                             let edef = chk_resolve_type_path_def(mut c, fty)
@@ -9181,15 +11022,23 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 }
             }
         }
+        if elem_ty == TY_ANY && iter_ety >= 0 {
+            elem_ty = chk_ty_from_type_node(mut c, iter_ety)
+            elem_tn = chk_tname_from_type_node(mut c, iter_ety)
+            elem_tnode = chk_tnode_from_type_node(mut c, iter_ety)
+            elem_tup = chk_tup_from_type_node(mut c, iter_ety)
+        }
         let is_for_take = g_ast_for_take.contains(e)
         var take_must_elem = false
         if iter_e >= 0 && g_n_kind[iter_e] == NK_PATH {
             let vidx = loc_find_sym(mut c, g_n_sym0[iter_e])
             if vidx >= 0 {
-                if elem_ty == TY_ANY && c.loc_velem_tnode[vidx] >= 1 {
-                    elem_ty = TY_NAMED
+                if elem_ty == TY_ANY {
+                    elem_ty = c.loc_velem[vidx]
                     elem_tnode = c.loc_velem_tnode[vidx]
-                    elem_tn = g_n_sym0[elem_tnode - 1]
+                    elem_tup = c.loc_velem_tup[vidx]
+                    if elem_tnode >= 1 { elem_ty = TY_NAMED; elem_tn = g_n_sym0[elem_tnode - 1] }
+                    else if elem_tnode <= -101 { elem_ty = TY_NAMED; elem_tn = 0 - elem_tnode - 100 }
                 }
                 if is_for_take {
                     if (c.loc_flags[vidx] & LF_MUST_ELEM) != 0 { take_must_elem = true }
@@ -9198,19 +11047,43 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         if take_must_elem { fl = fl | LF_MUST_LIVE }
+        chk_loop_enter(mut c)
         loc_push(mut c, vsym, fl, 0, 0)
         if elem_ty != TY_ANY {
             c.loc_ty[mark] = elem_ty
             c.loc_tname[mark] = elem_tn
             c.loc_tnode[mark] = elem_tnode
+            c.loc_tup[mark] = elem_tup
+            c.loc_ty_node[mark] = elem_fty
         }
         g_rp_a[e] = c.loc_uid[mark]
         chk_rb_set(mut c, mark, -1, false)
         if iter_e >= 0 && g_n_kind[iter_e] == NK_RANGE { c.rb_ity[c.loc_rb[mark]] = RT_I64 }
         if dbm_has_any_facts(mut c, mark + 1) { dbm_prescan_loop_mutations(mut c, body, mark + 1) }
         c.loop_starts.push(g_n_start[e])
+        // Without `take` the items still belong to the container; an iterator hands out fresh ones
+        if !is_for_take && !from_iter && !(iter_e >= 0 && g_n_kind[iter_e] == NK_RANGE) {
+            let root = root_place_sym(iter_e)
+            let oi = if root > 0 { loc_find_sym(mut c, root) } else { -1 }
+            let view = chk_is_plain_struct(elem_tnode) && !chk_type_owns(mut c, elem_ty, elem_tn, elem_tnode, elem_tup)
+            c.loc_flags[mark] = c.loc_flags[mark] | (if view { LF_ALIAS | LF_VIEW } else { LF_ALIAS })
+            c.loc_own_e[mark] = iter_e
+            if oi >= 0 && oi != mark && (view || chk_type_owns(mut c, elem_ty, elem_tn, elem_tnode, elem_tup)) {
+                chk_set_owner(mut c, mark, oi + 1)
+                c.loc_own_for[mark] = e
+            }
+            if oi >= 0 && oi != mark && iter_ty != TY_STR {
+                // Stands for what the loop reads in every iteration: see `chk_source_again`
+                loc_push(mut c, 0, LF_ALIAS, 0, if chk_type_owns(mut c, elem_ty, elem_tn, elem_tnode, elem_tup) { 1 } else { 0 })
+                chk_set_owner(mut c, mark + 1, oi + 1)
+                c.loc_own_e[mark + 1] = iter_e
+                c.loc_own_for[mark + 1] = e
+            }
+        }
         let _ = check_block(mut c, body)
         let _ = c.loop_starts.pop()
+        if !expr_always_exits(body) { chk_loop_again(mut c, g_n_start[e], g_n_start[e], g_n_start[body]) }
+        chk_loop_exit(mut c)
         if take_must_elem {
             chk_check_unconsumed_must(mut c, mark, mark + 1, g_n_start[e], g_n_end[e])
         }
@@ -9224,7 +11097,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let in_ret = c.in_ret_pos
         if is_tail != 0 { c.checking_tail = 0 }
         if in_ret != 0 { c.in_ret_pos = 0 }
+        let moved_out = c.mv_e == e
+        let mv_take = c.mv_take
+        let mv_pty = c.mv_pty
+        c.mv_e = -1
         let _ = check_expr(mut c, g_n_i0[e], false)
+        let scrut_fty: i64 = c.last_field_ty
+        let scrut_own = chk_scrut_owner(mut c, g_n_i0[e])
+        let holes_pre = chk_holes_copy(c)
+        var holes_acc = Vec[i64].new()
+        var any_arm_falls = false
         let scrut_tnode = c.last_tnode
         let scrut_tup = c.last_tup
         var scrut_en: i64 = -1
@@ -9261,6 +11143,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var res_arena: i64 = 0
         var res_is_ref: i64 = 0
         var res_is_mut: i64 = 1
+        var res_fty: i64 = -1
         var res_set = false
         var res_mixed = false
         var has_irrefut = scrut_en >= 0
@@ -9280,17 +11163,33 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let gd: i64 = g_n_i1[arm]
             if gd < 0 && chk_pat_is_irrefutable(mut c, g_n_i0[arm]) { has_irrefut = true }
             bind_match_pat_locals(mut c, g_n_i0[arm], scrut_en, scrut_tup)
+            chk_set_pat_owner(mut c, mark, scrut_own, g_n_i0[e], g_n_i0[arm], g_n_i2[arm])
+            chk_pat_types(mut c, g_n_i0[arm], scrut_fty, mark)
             if gd >= 0 { let _ = check_expr(mut c, gd, false) }
             let abody: i64 = g_n_i2[arm]
             c.checking_tail = is_tail
             c.in_ret_pos = in_ret
+            if moved_out { chk_move_begin(mut c, abody, mv_take, mv_pty) }
             let aty = check_expr(mut c, abody, false)
+            if res_fty < 0 && !expr_always_exits(abody) { res_fty = c.last_field_ty }
+            if moved_out { chk_move_out(mut c, abody, aty, mv_take, mv_pty) }
+            else if !discarded && c.cur_fn_is_generic_tmpl == 0 && chk_scrut_owner(mut c, abody) > 0 { chk_move_out(mut c, abody, aty, 0, -1) }
             c.checking_tail = 0
             c.in_ret_pos = 0
             let atn = c.last_tn
             let atnode = c.last_tnode
             let atup = c.last_tup
             let arm_exits = expr_always_exits(abody)
+            if c.hole_loc.len() + holes_pre.len() > 0 {
+                if !arm_exits {
+                    let holes_arm = chk_holes_copy(c)
+                    chk_holes_reset(mut c, holes_acc)
+                    chk_holes_join(mut c, holes_arm)
+                    holes_acc = chk_holes_copy(c)
+                }
+                chk_holes_reset(mut c, holes_pre)
+            }
+            if !arm_exits { any_arm_falls = true }
             var aprov = c.last_prov
             let aarena = c.last_arena
             let ais_ref = c.last_is_ref_val
@@ -9328,7 +11227,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[ai] != c.loc_const[si] {
                             joined_dbm = joined_dbm & ~LF_HAS_CONST
                         }
-                        c.snap_fl[ai] = (afl & ~(LF_DBM_MASK | LF_MUST_LIVE)) | ((afl | bfl) & (LF_MOVED | LF_MUST_LIVE)) | joined_dbm
+                        c.snap_fl[ai] = (afl & ~(LF_DBM_MASK | LF_MUST_LIVE)) | ((afl | bfl) & (LF_GONE | LF_MUST_LIVE)) | joined_dbm
                         si += 1
                     }
                 }
@@ -9366,6 +11265,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if c.cur_fn_node >= 0 { c.out_refine_unproved.push(c.cur_fn_node) }
             }
         }
+        if any_arm_falls && holes_pre.len() + holes_acc.len() > 0 {
+            if has_irrefut { chk_holes_reset(mut c, holes_acc) } else { chk_holes_join(mut c, holes_acc) }
+        }
         // Install joined DBM state (if non-exhaustive, also intersect with pre-match state!)
         si = 0
         while si < nloc {
@@ -9379,7 +11281,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[ai] != c.snap_cv[pi] {
                         joined_dbm = joined_dbm & ~LF_HAS_CONST
                     }
-                    c.loc_flags[si] = (pfl & ~(LF_DBM_MASK | LF_MUST_LIVE)) | ((afl | pfl) & (LF_MOVED | LF_MUST_LIVE)) | joined_dbm
+                    c.loc_flags[si] = (pfl & ~(LF_DBM_MASK | LF_MUST_LIVE)) | ((afl | pfl) & (LF_GONE | LF_MUST_LIVE)) | joined_dbm
                     c.loc_const[si] = c.snap_cv[pi]
                 } else {
                     c.loc_flags[si] = c.snap_fl[ai]
@@ -9394,6 +11296,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         c.snap_fl.set_len(pre_mark)
         c.snap_cv.set_len(pre_mark)
+        c.blk_fty = res_fty
         c.last_prov = res_prov
         c.last_arena = res_arena
         c.last_is_ref_val = res_is_ref
@@ -9437,7 +11340,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if g_n_kind[ch] == NK_ARG {
                 let fsym: i64 = g_n_sym0[ch]
                 let fval: i64 = g_n_i0[ch]
+                let pf = chk_find_struct_field(snode, fsym)
+                let by_ref = pf >= 0 && g_n_kind[g_n_i0[pf]] == NK_TY_REF
+                let moves = enum_owner >= 0 && pf >= 0 && !by_ref
+                if !by_ref { chk_move_begin(mut c, fval, if moves { 0 } else { MV_STORED }, if moves { g_n_i0[pf] } else { -1 }) }
                 let act_ty = check_expr(mut c, fval, false)
+                if moves { chk_move_out(mut c, fval, act_ty, 0, g_n_i0[pf]) } else if enum_owner < 0 && !by_ref { chk_stored(mut c, fval, act_ty, c.last_tn, c.last_tnode, c.last_tup) }
+                if snode >= 0 && enum_owner < 0 && !by_ref && g_mod_is_rt[c.cur_mod] == 0 && c.cur_fn_is_generic_tmpl == 0 && pf >= 0 && chk_unknown(mut c, fval, act_ty, c.last_tnode, g_n_i0[pf]) { c.out_no_drop.push(snode) }
                 chk_consume_must_expr(mut c, fval)
                 let act_tn = c.last_tn
                 let act_tnode = c.last_tnode
@@ -9564,14 +11473,38 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var aprov: i64 = 0
         var aarena: i64 = 0
         var i: i64 = 0
+        var els = Vec[i64].with_capacity(n * 4)
         while i < n {
+            chk_move_begin(mut c, ast_child(e, i), 0, -1)
             let et = check_expr(mut c, ast_child(e, i), false)
+            chk_lit_elem_ty(mut c, e, 0, c.last_field_ty)
+            els.push(et)
+            els.push(c.last_tnode)
+            els.push(c.last_tup)
+            els.push(c.last_ity)
+            chk_move_out(mut c, ast_child(e, i), et, 0, -1)
             if c.last_prov != 0 && chk_is_noncopy_type(et, c.last_tn, c.last_tnode, c.last_tup) {
                 aprov = prov_union(mut c, aprov, c.last_prov)
             }
             if c.last_arena > aarena { aarena = c.last_arena }
             i += 1
         }
+        let at = c.lit_el.len()
+        i = 0
+        while i < els.len() { c.lit_el.push(els[i]); i += 1 }
+        let errors = c.diag_n
+        i = 1
+        while i < n {
+            let el = ast_child(e, i)
+            chk_check_value_against_type(mut c,
+                els[0], els[1], els[2], els[3], -1,
+                els[i * 4], els[i * 4 + 1], els[i * 4 + 2], els[i * 4 + 3], -1, e,
+                "element type mismatch: ", g_n_start[el], g_n_end[el]
+            )
+            if c.diag_n > errors { break }
+            i += 1
+        }
+        if i >= n { c.lit_at.insert(e, at) }
         c.last_tn = 0
         c.last_tnode = 0
         c.last_tup = 0
@@ -9599,7 +11532,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var i: i64 = 0
         while i < n {
             if i > 0 { sb.push_byte(44) }
+            chk_move_begin(mut c, ast_child(e, i), MV_STORED, -1)
             let ety = check_expr(mut c, ast_child(e, i), false)
+            chk_lit_elem_ty(mut c, e, i, c.last_field_ty)
+            chk_stored(mut c, ast_child(e, i), ety, c.last_tn, c.last_tnode, c.last_tup)
             if c.last_prov != 0 && chk_is_noncopy_type(ety, c.last_tn, c.last_tnode, c.last_tup) {
                 tprov = prov_union(mut c, tprov, c.last_prov)
             }
@@ -9623,6 +11559,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         check_type_node(mut c, ty)
         c.last_tn = chk_tname_from_type_node(mut c, ty)
         c.last_tnode = chk_tnode_from_type_node(mut c, ty)
+        if c.last_tnode >= 1 && g_mod_is_rt[c.cur_mod] == 0 && chk_from_address(e) { c.out_cast.push(c.last_tnode - 1) }
         c.last_tup = chk_tup_from_type_node(mut c, ty)
         c.last_ity = chk_ity_from_type_node(mut c, ty)
         let cast_ty = chk_ty_from_type_node(mut c, ty)
@@ -9632,6 +11569,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
 
     if k == NK_IS {
         let _ = check_expr(mut c, g_n_i0[e], false)
+        c.is_scrut_ref = c.last_is_ref_val
         c.last_tn = 0
         c.last_tnode = 0
         c.last_tup = 0
@@ -9668,6 +11606,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             c.snap_cv.push(c.loc_const[si])
             si += 1
         }
+        let moved_out = c.mv_e == e
+        let mv_take = c.mv_take
+        let mv_pty = c.mv_pty
+        c.mv_e = -1
         let ok_ty = check_expr(mut c, g_n_i0[e], false)
         let ok_tn = c.last_tn
         let ok_tnode = c.last_tnode
@@ -9716,7 +11658,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 if edef >= 0 { c.loc_tnode[mark] = edef + 1 }
             }
         }
-        let _ = check_expr(mut c, g_n_i1[e], false)
+        if moved_out { chk_move_begin(mut c, g_n_i1[e], mv_take, mv_pty) }
+        let c_ty = check_expr(mut c, g_n_i1[e], false)
+        if moved_out { chk_move_out(mut c, g_n_i1[e], c_ty, mv_take, mv_pty) }
         let c_prov = c.last_prov
         let c_arena = c.last_arena
         loc_truncate(mut c, mark)
@@ -9728,7 +11672,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if (joined_dbm & LF_HAS_CONST) != 0 && c.snap_cv[post_mark + si] != c.loc_const[si] {
                 joined_dbm = joined_dbm & ~LF_HAS_CONST
             }
-            c.loc_flags[si] = (c.snap_fl[smark + si] & ~LF_DBM_MASK) | ((afl | bfl) & LF_MOVED) | joined_dbm
+            c.loc_flags[si] = (c.snap_fl[smark + si] & ~LF_DBM_MASK) | ((afl | bfl) & LF_GONE) | joined_dbm
             si += 1
         }
         c.snap_fl.set_len(smark)
@@ -9774,6 +11718,10 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let saved_in_ret = c.in_ret_pos
         let saved_cl_base = c.closure_loc_base
         c.closure_loc_base = mark
+        let saved_cl_move = c.cl_is_move
+        let saved_cl_cons = c.cl_consumes
+        c.cl_is_move = if g_n_i2[e] != 0 { 1 } else { 0 }
+        c.cl_consumes = 0
         let hp0 = c.cl_hint_p0
         let hp1 = c.cl_hint_p1
         let htn0 = c.cl_hint_tn0
@@ -9861,6 +11809,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let cl_body: i64 = g_n_i0[e]
         c.in_ret_pos = 1
         let cl_bty = check_expr(mut c, cl_body, false)
+        if c.last_field_ty >= 0 { c.cl_ty.insert(e, c.last_field_ty) }
         c.in_ret_pos = 0
         let cl_btn = c.last_tn
         let cl_btnode = c.last_tnode
@@ -9889,6 +11838,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         c.checking_tail = saved_tail
         c.in_ret_pos = saved_in_ret
         c.closure_loc_base = saved_cl_base
+        if c.cl_consumes != 0 { c.cl_once.push(e); c.out_cl.push(e); c.out_cl.push(CL_ONCE) }
+        c.cl_is_move = saved_cl_move
+        c.cl_consumes = saved_cl_cons
         loc_truncate(mut c, mark)
         // Moving closure (`move || ...`): transfer ownership of captured non-Copy outer locals!
         if g_n_i2[e] != 0 {
@@ -10054,6 +12006,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         return TY_STR
     }
 
+    if k == NK_BREAK {
+        if g_n_i0[e] >= 0 { let _ = check_expr(mut c, g_n_i0[e], false) }
+        chk_loop_break(mut c)
+        return TY_ANY
+    }
+    if k == NK_CONTINUE {
+        if c.loop_starts.len() > 0 { chk_loop_again(mut c, c.loop_starts[c.loop_starts.len() - 1], g_n_start[e], g_n_end[e]) }
+        return TY_ANY
+    }
+
     TY_ANY
 }
 
@@ -10079,7 +12041,12 @@ fn bind_condition_locals(mut c: ChkCtx, cond: i64) {
                 if ed >= 0 { scrut_en = ed }
             }
         }
+        let mark = c.loc_flags.len()
         bind_match_pat_locals(mut c, g_n_i1[cond], scrut_en, scrut_tup)
+        c.last_is_ref_val = 0
+        c.last_prov = 0
+        if scr >= 0 && (g_n_kind[scr] == NK_CALL || g_n_kind[scr] == NK_METHOD_CALL) { c.last_is_ref_val = c.is_scrut_ref }
+        chk_set_pat_owner(mut c, mark, if c.in_cond != 0 { -1 } else { chk_scrut_owner(mut c, scr) }, scr, g_n_i1[cond], -1)
         return
     }
     if k == NK_BINARY && g_n_i0[cond] == BOP_AND {
@@ -10187,11 +12154,14 @@ fn bind_match_pat_locals(mut c: ChkCtx, pat: i64, scrut_en: i64, scrut_tup: i64)
                             chk_tnode_from_type_node(mut c, fty), chk_tup_from_type_node(mut c, fty),
                             chk_ity_from_type_node(mut c, fty), chk_refine_from_type_node(mut c, fty)
                         )
+                        c.loc_ty_node[c.loc_ty_node.len() - 1] = fty
                     }
                 } else {
                     let sub_tn = chk_tnode_from_type_node(mut c, fty)
                     let sub_en = if sub_tn >= 1 && g_n_kind[sub_tn - 1] == NK_ENUM { sub_tn - 1 } else { -1 }
+                    let sub_at = c.loc_flags.len()
                     bind_match_pat_locals(mut c, sub, sub_en, chk_tup_from_type_node(mut c, fty))
+                    chk_pat_types(mut c, sub, fty, sub_at)
                 }
             } else {
                 bind_pattern_locals(mut c, sub)
@@ -10263,6 +12233,26 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
     c.arena_loc_marks.clear()
     c.fn_has_velem = 0
     c.loop_starts.clear()
+    c.loop_nloc.clear()
+    c.loop_mv.clear()
+    c.mv_log.clear()
+    c.cap_log.clear()
+    chk_flush_views(mut c)
+    c.left.clear()
+    c.pt_uid.clear()
+    c.pt_n.clear()
+    c.pt_en.clear()
+    c.pa_n.clear()
+    c.pa_en.clear()
+    c.mv_e = -1
+    c.cl_is_move = 0
+    c.cl_consumes = 0
+    c.cl_once.clear()
+    c.st_uid.clear()
+    c.st_call.clear()
+    c.st_arg.clear()
+    c.st_ty.clear()
+    c.st_place.clear()
     c.hole_loc.clear()
     c.hole_fsym.clear()
     c.hole_st.clear()
@@ -10344,7 +12334,13 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
             if pty >= 0 && g_n_kind[pty] == NK_TY_FN && (g_n_i3[pty] & FN_QUAL_ONCE) != 0 { fl = fl | LF_ONCE_FN }
             loc_push_full(mut c, psym, fl, 0, 0, pt, ptn, ptnode, ptup, pity, prefine)
             g_rp_a[ch] = c.loc_uid[c.loc_uid.len() - 1]
+            if pt == TY_FN {
+                c.loc_pat[c.loc_pat.len() - 1] = ch
+                c.out_fu.push(ch)
+                c.out_fu.push(-2)
+            }
             chk_rb_set(mut c, c.loc_uid.len() - 1, pty, false)
+            c.loc_ty_node[c.loc_uid.len() - 1] = pty
             if prefine >= 0 {
                 apply_dbm_guard_subst(mut c, g_n_i1[prefine], g_n_sym0[prefine], psym)
                 if is_pub_fn || owner_sym > 0 {
@@ -10535,6 +12531,11 @@ fn check_fn_sig_types(mut c: ChkCtx, f: i64) {
 }
 
 fn chk_run_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
+    chk_do_task(mut c, task_idx, tk, nid, owner)
+    chk_flush_views(mut c)
+}
+
+fn chk_do_task(mut c: ChkCtx, task_idx: i64, tk: i64, nid: i64, owner: i64) {
     c.cur_task_idx = task_idx
     c.rb_base = c.rb_cls.len()
     c.gl_node.clear()
@@ -10683,6 +12684,10 @@ fn chk_merge_worker_outputs(c: ChkCtx) {
     i = 0
     while i < c.out_refine_checked.len() { g_refine_checked.insert(c.out_refine_checked[i]); i += 1 }
     i = 0
+    while i + 1 < c.out_cl.len() { g_chk_closures.insert(c.out_cl[i], g_chk_closures.get_or(c.out_cl[i], 0) | c.out_cl[i + 1]); i += 2 }
+    i = 0
+    while i < c.out_copy.len() { g_chk_view_copy.insert(c.out_copy[i]); i += 1 }
+    i = 0
     while i < c.out_f64_vecs.len() { g_chk_f64_vecs.insert(c.out_f64_vecs[i]); i += 1 }
     i = 0
     while i < c.out_vec_elem_stmts.len() {
@@ -10694,6 +12699,7 @@ fn chk_merge_worker_outputs(c: ChkCtx) {
 // Hand the recorded bindings and open obligations to the prover, in task order
 fn chk_merge_prover_inputs(workers: Vec[ChkCtx], n_tasks: i64) {
     var pend = Vec[i64].zeroed(n_tasks + 1)
+    g_rp_gone = Vec[i64].new()
     for c in workers {
         var i: i64 = 0
         while i < c.rb_task.len() {
@@ -10701,6 +12707,16 @@ fn chk_merge_prover_inputs(workers: Vec[ChkCtx], n_tasks: i64) {
             rp_add_task(c.rb_task[i], c.rb_cls, c.rb_ity, c.rb_mut, c.rb_ref, c.rb_task_s[i], e)
             i += 1
         }
+        i = 0
+        while i < c.out_gone.len() { g_rp_gone.push(c.out_gone[i]); i += 1 }
+        for x in c.out_kept { g_chk_kept.push(x) }
+        for x in c.out_ev { g_chk_ev.push(x) }
+        for x in c.out_fu { g_chk_fu.push(x) }
+        for x in c.out_fa { g_chk_fa.push(x) }
+        for x in c.out_cast { g_chk_cast.insert(x); g_chk_no_drop.insert(x) }
+        for x in c.out_set { g_chk_set.insert(x) }
+        for x in c.out_no_drop { g_chk_no_drop.insert(x) }
+        for x in c.out_view { g_chk_views.push(x) }
         i = 0
         while i < c.rq_call.len() { rp_add_req(c.rq_call[i], c.rq_fn[i]); i += 1 }
         i = 0
@@ -10718,6 +12734,283 @@ fn chk_merge_prover_inputs(workers: Vec[ChkCtx], n_tasks: i64) {
             }
         }
         t += 1
+    }
+}
+
+fn chk_line_of(at: i64) -> str {
+    let loc = ast_format_loc(at)
+    str.slice(loc, str.rfind(loc, ":") + 1, str.len(loc))
+}
+
+// Uses of a name for a part of a value, after a call that replaces that part
+// The literal behind view `v`, or -1
+fn chk_view_lit(v: i64) -> i64 { if v < 0 || g_n_kind[v] == NK_STRUCT_LIT { v } else { chk_fn_view(g_rp_a[v] - 1) } }
+
+// Whether two literals of one struct keep the same fields for others
+fn chk_same_kept(a: i64, b: i64) -> bool {
+    if ast_clen(a) != ast_clen(b) { return false }
+    for i in 0..ast_clen(a) {
+        let x: i64 = g_n_i0[ast_child(a, i)]
+        let y: i64 = ast_item(b, g_n_sym0[ast_child(a, i)])
+        let nested = ast_kept(x) && g_n_kind[x] == NK_STRUCT_LIT
+        if ast_kept(x) != ast_kept(y) || (nested && (g_n_kind[y] != NK_STRUCT_LIT || !chk_same_kept(x, y))) || (!nested && ast_kept(y) && g_n_kind[y] == NK_STRUCT_LIT) { return false }
+    }
+    true
+}
+
+fn ast_item(lit: i64, fsym: i64) -> i64 {
+    for i in 0..ast_clen(lit) { if g_n_sym0[ast_child(lit, i)] == fsym { return g_n_i0[ast_child(lit, i)] } }
+    -1
+}
+
+fn chk_keeps(lit: i64, fsym: i64) -> bool { ast_kept(ast_item(lit, fsym)) }
+
+fn chk_fld_owns(lit: i64, fsym: i64) -> bool {
+    var c = chk_ctx_new(0)
+    let f = chk_find_struct_field(chk_lit_def(lit), fsym)
+    f >= 0 && chk_type_node_owns(mut c, g_n_i0[f])
+}
+
+fn chk_lit_def(lit: i64) -> i64 {
+    for i in 0..g_chk_views.len() / 2 { if g_chk_views[i * 2 + 1] == lit { return g_chk_views[i * 2] } }
+    -1
+}
+
+// The fields of literal `lit` of struct `def` that it keeps for others and that are assigned somewhere, as for `rp_may_set`
+fn chk_kept_set(def: i64, lit: i64) -> Vec[i64] {
+    var v = Vec[i64].new()
+    for i in 0..ast_clen(lit) {
+        let item = ast_child(lit, i)
+        let f = chk_find_struct_field(def, g_n_sym0[item])
+        if f >= 0 && ast_kept(g_n_i0[item]) && (g_chk_set.contains(g_n_i0[f]) || g_chk_set.contains(-1 - g_n_sym0[item])) { v.push(g_n_sym0[item]); v.push(0) }
+    }
+    v
+}
+
+// A call may not replace what a view only borrows
+fn chk_report_view_sets(ctxs: Vec[RpCtx]) {
+    var todo = Vec[i64].new()
+    for i in 0..g_chk_ev.len() / 3 {
+        let lit = if g_chk_ev[i * 3] == EV_MUT { chk_view_lit(g_chk_ev[i * 3 + 1]) } else { -1 }
+        let def = if lit >= 0 { chk_lit_def(lit) } else { -1 }
+        if def >= 0 && !g_chk_no_drop.contains(def) && chk_kept_set(def, lit).len() > 0 { todo.push(def); todo.push(lit); todo.push(g_chk_ev[i * 3 + 2]) }
+    }
+    if todo.len() == 0 { return }
+    var q = rp_reach_new(ctxs)
+    for i in 0..todo.len() / 3 {
+        let set = chk_kept_set(todo[i * 3], todo[i * 3 + 1])
+        let call: i64 = todo[i * 3 + 2]
+        if !rp_may_set(mut q, ctxs, call, set) { continue }
+        diag_error("cannot_replace_borrowed", str.concat("this call may replace `", str.concat(sym_str(set[0]), "` of a struct that only borrows the value it has there")), g_n_start[call], g_n_end[call], "make a new struct instead, or give it a value of its own from the start")
+    }
+}
+
+// Whether the expression `x`, which is a closure, is a mere argument of a function that only calls it, or gives
+// another name to it. `to` says where expressions go, see `out_fa`.
+fn chk_only_called(x: i64, to: HashMap, keeps: HashSet, seen: HashSet) -> bool {
+    let at: i64 = if x >= 0 { to.get_or(x, -1) } else { -1 }
+    if at < 0 { return false }
+    let f: i64 = g_chk_fa[at + 1]
+    if f < 0 { return true }
+    // Counted from the last one, as the first may be `self`
+    var n: i64 = 0
+    while n < ast_clen(f) && g_n_kind[ast_child(f, n)] == NK_PARAM { n += 1 }
+    let i = n - g_chk_fa[at + 2]
+    i >= 0 && seen.contains(ast_child(f, i)) && !keeps.contains(ast_child(f, i))
+}
+
+// A closure that is only ever called by the function that made it, or by functions that it hands it to and which
+// do not keep it, is gone when that function ends: what it captured stays with the locals there.
+fn chk_find_local_closures() {
+    var to = HashMap.with_capacity(64)
+    var keeps = HashSet.with_capacity(64)
+    var seen = HashSet.with_capacity(64)
+    for i in 0..g_chk_fa.len() / 3 { to.insert(g_chk_fa[i * 3], i * 3) }
+    for i in 0..g_chk_fu.len() / 2 { if g_chk_fu[i * 2 + 1] == -2 { seen.insert(g_chk_fu[i * 2]) } }
+    var more = true
+    while more {
+        more = false
+        for i in 0..g_chk_fu.len() / 2 {
+            let p: i64 = g_chk_fu[i * 2]
+            if g_chk_fu[i * 2 + 1] == -2 || g_n_kind[p] != NK_PARAM || keeps.contains(p) || chk_only_called(g_chk_fu[i * 2 + 1], to, keeps, seen) { continue }
+            keeps.insert(p)
+            more = true
+        }
+    }
+    for i in 0..g_chk_fu.len() / 2 {
+        let e: i64 = g_chk_fu[i * 2]
+        if g_n_kind[e] != NK_CLOSURE { continue }
+        g_chk_closures.insert(e, g_chk_closures.get_or(e, 0) | CL_LOCAL | (if chk_only_called(g_chk_fu[i * 2 + 1], to, keeps, seen) { 0 } else { CL_VALUE }))
+    }
+}
+
+// Fills `g_chk_no_drop`. A struct has a destructor unless addresses are cast to it, or some view of that type goes
+// where nobody knows what it does not own.
+fn chk_find_no_drop() {
+    for i in 0..g_chk_ev.len() / 3 { if g_chk_ev[i * 3] == EV_RET && g_chk_ev[i * 3 + 1] >= 0 { let _ = chk_fn_view(g_chk_ev[i * 3 + 2]) } }
+    for i in 0..g_chk_views.len() / 2 {
+        let def: i64 = g_chk_views[i * 2]
+        let lit: i64 = g_chk_views[i * 2 + 1]
+        var bad = (g_chk_closures.get_or(lit, 0) & CL_VIEW) == 0
+        var why: i64 = 0
+        for j in 0..g_chk_ev.len() / 3 {
+            if bad { break }
+            let what: i64 = g_chk_ev[j * 3]
+            let d: i64 = g_chk_ev[j * 3 + 2]
+            // Every view made in a function that returns one has to be the kind that it returns
+            if what == EV_RET && g_n_mod[d] == g_n_mod[lit] && g_n_start[lit] >= g_n_start[d] && g_n_end[lit] <= g_n_end[d] && chk_fn_view(d) < 0 { bad = true; why = d + 1; break }
+            if what == EV_RET || what == EV_CALL || chk_view_lit(g_chk_ev[j * 3 + 1]) != lit { continue }
+            if what == EV_ESC && chk_kept_set(def, lit).len() > 0 { bad = true; why = -1 }
+        }
+        if !bad { continue }
+        // Addresses are cast to it: then it is managed by hand
+        let by_hand = g_chk_no_drop.contains(def)
+        g_chk_no_drop.insert(def)
+        if by_hand || g_mod_is_rt[g_n_mod[lit]] != 0 || diag_error_count() > 0 { continue }
+        var kept = ""
+        for j in 0..ast_clen(lit) { if str.len(kept) == 0 && ast_kept(g_n_i0[ast_child(lit, j)]) { kept = str.concat("`", str.concat(sym_str(g_n_sym0[ast_child(lit, j)]), "`")) } }
+        if str.len(kept) == 0 { continue }
+        let f = why
+        let rest = if f > 0 { str.concat(", but `", str.concat(sym_str(g_n_sym0[f - 1]), "` does not always return one like that, so the caller cannot tell what to drop")) }
+            else if why < 0 { str.concat(", and has other names through which ", str.concat(kept, " may be replaced")) }
+            else { ", and goes to something that would own it" }
+        diag_error("mixed_ownership", str.concat("this struct only borrows ", str.concat(kept, rest)), g_n_start[lit], g_n_end[lit], if f > 0 { "borrow the same fields in every struct that is returned, or clone" } else { "clone it" })
+    }
+    for i in 0..g_chk_ev.len() / 3 {
+        let at: i64 = g_chk_ev[i * 3 + 2]
+        let self_lit = if g_chk_ev[i * 3] == EV_SELF { chk_view_lit(g_chk_ev[i * 3 + 1]) } else { -1 }
+        if self_lit >= 0 && ast_item(self_lit, g_n_sym0[at]) >= 0 && !chk_keeps(self_lit, g_n_sym0[at]) && !g_chk_no_drop.contains(chk_lit_def(self_lit)) && chk_fld_owns(self_lit, g_n_sym0[at]) {
+            diag_error("cannot_move_borrowed", str.concat("`", str.concat(sym_str(g_n_sym0[at]), "` belongs to the struct that is replaced here, and is gone with it")), g_n_start[at], g_n_end[at], "clone it, or make a struct with another name")
+        }
+        let lit = if g_chk_ev[i * 3] == EV_SET { chk_view_lit(g_chk_ev[i * 3 + 1]) } else { -1 }
+        if lit >= 0 && chk_keeps(lit, g_n_sym0[at]) && !g_chk_no_drop.contains(chk_lit_def(lit)) {
+            diag_error("cannot_replace_borrowed", str.concat("cannot replace `", str.concat(sym_str(g_n_sym0[at]), "`: the struct was given a value there that it only borrows")), g_n_start[at], g_n_end[at], "make a new struct instead, or give it a value of its own from the start")
+        }
+    }
+    for i in 0..g_chk_ev.len() / 3 {
+        if g_chk_ev[i * 3] != EV_RET && g_chk_ev[i * 3] != EV_CALL { continue }
+        let f: i64 = g_chk_ev[i * 3 + 2]
+        let lit = chk_fn_view(f)
+        if lit >= 0 && chk_drops_fields(lit) { g_chk_ret_view.insert(if g_chk_ev[i * 3] == EV_RET { f } else { g_chk_ev[i * 3 + 1] }, lit) }
+    }
+}
+
+// Whether the destructor of the struct that `lit` makes has fields to drop, besides what a `__drop` that somebody
+// wrote for it frees by hand
+fn chk_drops_fields(lit: i64) -> bool {
+    let def = chk_lit_def(lit)
+    let own = g_struct_has_drop.get_or(def, -1)
+    if own < 0 { return true }
+    for i in 0..ast_clen(def) {
+        let f: i64 = g_n_sym0[ast_child(def, i)]
+        if !ast_frees(g_n_i2[own], f) && chk_fld_owns(lit, f) { return true }
+    }
+    false
+}
+
+// The literal that stands for what function `f` returns, or -1
+fn chk_fn_view(f: i64) -> i64 {
+    let have = g_chk_fn_views.get_or(f, -2)
+    if have != -2 { return have - 1 }
+    g_chk_fn_views.insert(f, 0)
+    var lit: i64 = -2
+    for i in 0..g_chk_ev.len() / 3 {
+        if g_chk_ev[i * 3] != EV_RET || g_chk_ev[i * 3 + 2] != f || lit == -1 { continue }
+        let x = chk_view_lit(g_chk_ev[i * 3 + 1])
+        lit = if x >= 0 && (lit == -2 || chk_same_kept(lit, x)) { x } else { -1 }
+    }
+    if lit < 0 { lit = -1 }
+    g_chk_fn_views.insert(f, lit + 1)
+    lit
+}
+
+// What happens to views, which do not own all they have: (EV_*, view, detail). A view is the literal that makes it,
+// or a call of a function that returns one.
+const EV_RET: i64 = 1 // function `detail` returns it, or something else when the view is -1
+const EV_SET: i64 = 2 // `detail`, a field of it, is assigned
+const EV_MUT: i64 = 3 // call `detail` may change it
+const EV_PART: i64 = 7 // one of its fields is in something else
+const EV_SELF: i64 = 6 // what is in `detail`, a field of it, goes to what replaces it
+const EV_CALL: i64 = 5 // it is a call of function `detail`
+const EV_ESC: i64 = 4 // it gets other names that this does not keep track of
+static mut g_chk_ev: Vec[i64] = 0
+static mut g_chk_fn_views: HashMap = 0 // function -> the view it returns + 1, 0 when it does not always return that, -1 while finding out
+static mut g_chk_set: HashSet = 0 // fields that are assigned: the type node of the field, or -1 - its name
+static mut g_chk_views: Vec[i64] = 0 // (struct, literal) of each literal that was given something borrowed
+static mut g_chk_cast: HashSet = 0 // structs that some address is cast to: their values are freed by hand, if at all
+static mut g_chk_kept: Vec[i64] = 0 // fields whose value goes into a struct but stays where it is
+
+// The fields that can contain a value of type `n` (elements `en`): symbol, and 1 when inside a container
+fn chk_fields_with(mut c: ChkCtx, n: i64, elem: i64, arg: i64) -> Vec[i64] {
+    var en = elem
+    var v = Vec[i64].new()
+    if n == PART_MADE {
+        for e in g_chk_kept {
+            var b = e
+            while g_n_start[e] >= g_n_start[en] && g_n_end[e] <= g_n_end[en] && b >= 0 && (g_n_kind[b] == NK_FIELD_ACCESS || g_n_kind[b] == NK_INDEX) {
+                if g_n_kind[b] == NK_FIELD_ACCESS { v.push(g_n_sym0[b]); v.push(0) }
+                b = g_n_i0[b]
+            }
+        }
+        return v
+    }
+    let plain = en == PART_PLAIN
+    if arg <= -101 { v.push(RW_ELEM); v.push(1) }
+    if plain { en = 0 }
+    if (n >= 1 && g_chk_cast.contains(n - 1)) || !chk_can_hold(mut c, arg, n, en) { return v }
+    for def in 0..g_n_kind.len() {
+        if g_n_kind[def] != NK_STRUCT || g_n_mod[def] < 0 || g_n_mod[def] >= g_mod_is_rt.len() || g_mod_is_rt[g_n_mod[def]] != 0 { continue }
+        for i in 0..ast_clen(def) {
+            let f = ast_child(def, i)
+            let fc = g_n_kind[f] == NK_FIELD && chk_tnode_from_type_node(mut c, g_n_i0[f]) <= -101
+            if g_n_kind[f] == NK_FIELD && (fc || !plain) && chk_node_has_part(mut c, g_n_i0[f], n, en, 0) {
+                v.push(g_n_sym0[f])
+                v.push(if fc { 1 } else { 0 })
+            }
+        }
+    }
+    v
+}
+
+fn chk_report_gone(ctxs: Vec[RpCtx]) {
+    var c = chk_ctx_new(0)
+    var with_n = Vec[i64].new()
+    var with_en = Vec[i64].new()
+    var with_arg = Vec[i64].new()
+    var with_f = Vec[Vec[i64]].new()
+    var q = rp_reach_new(ctxs)
+    var last: i64 = -1
+    var i: i64 = 0
+    while i + 5 < g_rp_gone.len() {
+        let u: i64 = g_rp_gone[i]
+        let call: i64 = g_rp_gone[i + 1]
+        let own: i64 = g_rp_gone[i + 3]
+        let how: i64 = g_rp_gone[i + 4]
+        let again = (how & GONE_AGAIN) != 0
+        if (how & GONE_PART) != 0 {
+            if !again && u == last { i += 6; continue }
+            let n: i64 = g_rp_gone[i + 2]
+            var w: i64 = 0
+            while w < with_n.len() && (with_n[w] != n || with_en[w] != own || with_arg[w] != g_rp_gone[i + 5]) { w += 1 }
+            if w == with_n.len() && n != PART_AT { with_n.push(n); with_en.push(own); with_arg.push(g_rp_gone[i + 5]); with_f.push(chk_fields_with(mut c, n, own, g_rp_gone[i + 5])) }
+            if if n == PART_AT { rp_may_replace(mut q, ctxs, call, g_rp_gone[i + 5], own, false, RW_ALL) } else { rp_may_set(mut q, ctxs, call, with_f[w]) } {
+                last = u
+                let what = if u >= 0 && g_n_kind[u] == NK_PATH { str.concat("`", str.concat(sym_str(g_n_sym0[u]), "`")) } else { "a local" }
+                if again { diag_error("use_after_move", "this call may replace something that a local has a part of, and the loop uses that again", g_n_start[call], g_n_end[call], "get it again in every iteration, or clone it") }
+                else { diag_error("use_after_move", str.concat(what, str.concat(" may be gone: it is or has a part of something that the call on line ", str.concat(chk_line_of(g_n_start[call]), " may replace"))), g_n_start[u], g_n_end[u], "use it before the call, or clone it") }
+            }
+            i += 6
+            continue
+        }
+        if (again || u != last) && rp_may_replace(mut q, ctxs, call, g_rp_gone[i + 2], own, (how & GONE_ITEM) != 0, if (how & GONE_VIEW) != 0 { RW_VIEW } else { RW_ALL }) {
+            if (how & GONE_COPY) != 0 { g_chk_view_copy.insert(if (how & GONE_ITEM) != 0 { g_rp_gone[i + 5] } else { own }); i += 6; continue }
+            last = u
+            let part = str.concat("`", str.concat(place_proj_key(own), "`"))
+            let help = "use it before the call, take it out first (`take x.field`, `.pop()`, `.remove(i)`), or clone it"
+            if again { diag_error("use_after_move", str.concat("this call may replace ", str.concat(part, ", which has another name that the loop uses again")), g_n_start[call], g_n_end[call], help) }
+            else { diag_error("use_after_move", str.concat("`", str.concat(sym_str(g_n_sym0[u]), str.concat("` may be gone: it names a part of ", str.concat(part, str.concat(", which the call on line ", str.concat(chk_line_of(g_n_start[call]), " may replace")))))), g_n_start[u], g_n_end[u], help) }
+        }
+        i += 6
     }
 }
 
@@ -10773,7 +13066,11 @@ fn chk_run_prover(n_tasks: i64, t_kind: Vec[i64], t_nid: Vec[i64], t_wt: Vec[i64
             })
             next.free()
         }
-        if pass == 0 { rp_solve_levels(ctxs) }
+        if pass == 0 {
+            rp_solve_levels(ctxs)
+            if g_rp_gone.len() > 0 { chk_report_gone(ctxs) }
+            chk_report_view_sets(ctxs)
+        }
         pass += 1
     }
     rp_finish(ctxs)
@@ -10959,20 +13256,20 @@ pub fn check_module(mod_node: i64) -> i64 {
         } else if k == NK_IMPL {
             let target_sym: i64 = g_n_sym0[it]
             let mn = ast_clen(it)
-            var has_drop = false
+            var drop_fn: i64 = -1
             var j: i64 = 0
             while j < mn {
                 let mf = ast_child(it, j)
                 let msym: i64 = g_n_sym0[mf]
-                if msym == SYM_DROP { has_drop = true }
+                if msym == SYM_DROP { drop_fn = mf }
                 let pair = sym_concat_dot(target_sym, msym)
                 g_impl_fn.insert((mid << 32) | (pair & 0xFFFFFFFF), mf)
                 j += 1
             }
-            if has_drop {
+            if drop_fn >= 0 {
                 let snode = mod_resolve_local_sym(mid, target_sym)
                 if snode >= 0 && g_n_kind[snode] == NK_STRUCT {
-                    g_struct_has_drop.insert(snode)
+                    g_struct_has_drop.insert(snode, drop_fn)
                 }
             }
         }
@@ -11034,6 +13331,8 @@ pub fn check_module(mod_node: i64) -> i64 {
 
     let tc1 = if prof { time.now_ns() } else { 0 }
 
+    find_lending_fns(mod_node)
+
     // Pass 2: build flat list of independent checking tasks (splitting impls per method)
     var t_kind = Vec[i64].with_capacity(n + 256)
     var t_nid = Vec[i64].with_capacity(n + 256)
@@ -11088,6 +13387,7 @@ pub fn check_module(mod_node: i64) -> i64 {
     }
 
     let n_tasks = t_kind.len()
+    chk_make_lit_types()
     rp_begin(n_tasks)
     i = 0
     while i < n { rp_note_names(ast_child(mod_node, i)); i += 1 }
@@ -11110,6 +13410,8 @@ pub fn check_module(mod_node: i64) -> i64 {
         var one = Vec[ChkCtx].with_capacity(1)
         one.push(c1)
         chk_merge_prover_inputs(one, n_tasks)
+        chk_find_no_drop()
+        chk_find_local_closures()
     } else {
         // 3-bucket LPT dispatch: huge items (>= 4096B) sorted descending first,
         // then medium (>= 512B) chunk=1, then small (< 512B) chunk=8.
@@ -11193,6 +13495,8 @@ pub fn check_module(mod_node: i64) -> i64 {
             total_diags += workers[wi].diag_task.len()
             wi += 1
         }
+        chk_find_no_drop()
+        chk_find_local_closures()
         if total_diags > 0 {
             var d_w = Vec[i64].with_capacity(total_diags)
             var d_i = Vec[i64].with_capacity(total_diags)

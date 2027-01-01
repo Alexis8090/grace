@@ -7,7 +7,7 @@
 | [`std.bits`](bits.md) | 43 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
 | [`std.bytes`](bytes.md) | 5 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
 | [`std.cli`](cli.md) | 31 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
-| [`std.collections`](collections.md) | 128 | Grace High-Performance Zero-RC Collections (`std.collections`). |
+| [`std.collections`](collections.md) | 130 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
 | [`std.compress`](compress.md) | 29 | Grace Pure-Grace Compression & Checksum Suite (`std.compress`). |
 | [`std.crypto`](crypto.md) | 47 | Grace Zero-Dependency Cryptographic Suite (`std.crypto`). |
@@ -56,7 +56,7 @@
 | [`std.url`](url.md) | 45 | URL parsing, reference resolution and query parameters in Grace. |
 | [`std.uuid`](uuid.md) | 45 | Grace Pure-Grace RFC 9562 UUID (v4 & v7) and Crockford Base32 ULID (`std.uuid`). |
 | [`std.verify`](verify.md) | 32 | Grace Bounded Finite-State Model Checker (`std.verify`). |
-| [`std.wasm_sandbox`](wasm_sandbox.md) | 8 | Pure-Grace In-Process Wasm32 SFI Sandbox Runtime (`std.wasm_sandbox`). |
+| [`std.wasm_sandbox`](wasm_sandbox.md) | 9 | Pure-Grace In-Process Wasm32 SFI Sandbox Runtime (`std.wasm_sandbox`). |
 | [`std.web`](web.md) | 40 | Grace SSR HTML, CSS, Markdown, Syntax Highlighting & WASM Islands (`std.web`). |
 | [`std.ws`](ws.md) | 34 | Pure-Grace RFC 6455 WebSockets (`std.ws`) with Hardware SIMD Masking. |
 | [`std.yaml`](yaml.md) | 43 | Grace Pure-Grace Zero-Copy SIMD YAML 1.2 Parser & Serializer (`std.yaml`). |

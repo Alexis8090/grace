@@ -120,7 +120,7 @@ grace build examples/wasm_math.grace --emit component -o build/math.component.wa
 grace build examples/fullstack_app.grace --target web --release -o build/web-app
 ```
 
-`wasm32` emits a standalone module for supported code such as exported numeric functions. `--emit component` wraps the module in a Wasm Component Model v13 binary with an embedded WIT interface custom section. `web` packages a browser application with a JavaScript host and can build a native server for `@server` functions. Use `--no-ssr` to skip prerendering or `--server` to request a server with a directory bundle. Neither target supports `--test-runner` or `--supercompile`.
+`wasm32` emits a standalone module that exports the public functions of the entry file. It supports the same language as `web`, leaves out every part of the runtime that the program does not use, and imports only the host functions that it calls. See [Standalone WebAssembly](./systems.md) for the exported types and the imports. `--emit component` wraps the module in a Wasm Component Model v13 binary with an embedded WIT interface custom section. `web` packages a browser application with a JavaScript host and can build a native server for `@server` functions. Use `--no-ssr` to skip prerendering or `--server` to request a server with a directory bundle. Neither target supports `--test-runner` or `--supercompile`.
 
 ## Benchmarking and profiling (`grace bench`, `grace profile`)
 

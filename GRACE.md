@@ -481,7 +481,7 @@ UnaryExpr    ::= ( '-' | '!' | '~' ) UnaryExpr
 
 PostfixExpr  ::= PrimaryExpr { PostfixOp }
 PostfixOp    ::= '.' IDENT [ GenericArgs ] [ '(' [ CallArgList ] ')' ] [ TrailingClosure ]
-               | '.' INT_LIT                                (* tuple projection *)
+               | '.' INT_LIT                                (* tuple projection; `t.0.1` is two *)
                | '.' '(' Expr ')'                           (* comptime field projection: val.(field) *)
                | GenericArgs '(' [ CallArgList ] ')' [ TrailingClosure ]
                | '(' [ CallArgList ] ')' [ TrailingClosure ]
@@ -713,7 +713,8 @@ Computed automatically from fields (cannot be hand-implemented, except via trust
 > - **Strings (`Str`, `StrSlice`, `str`):** `std.str` ships the **24-byte 23B-SSO `Str`** owned string and **16-byte zero-copy `StrSlice`** (with `s[a..b]`/`s[a..=b]` slicing and interior-NUL safety). Bare `str` remains a NUL-terminated UTF-8 pointer (with SIMD short-string fast paths and per-thread length caching in `std/rt_str.grace`) for zero-overhead C/runtime ABI interop.
 > - **`dyn Trait`:** Implemented via `compiler/mono.grace` as a **tagged dispatch struct** (`__dyn_<Trait> { __tag, __data }`) with switch dispatch (portable across x86-64, ARM64, and Wasm32).
 > - **Niche optimization & Enum RAII:** Two-variant enums whose first variant is unit and second carries a single non-null pointer payload (`Option[Struct]`, `Option[Vec[T]]`, `Option[LockGuard[T]]`, `Option[str]`, etc.) use a **zero-allocation direct pointer niche** (`None == 0`, `Some(ptr) == ptr`), and recursive 2-variant enums use arena-compatible niche packing. All non-recursive payload enums automatically synthesize deterministic `__drop` destructors and support ownership-transferring `match` / `let ... else` extraction.
-> - **SIMD & primitives:** `usize` and `isize` are implemented (`i64`/`u64` on 64-bit hosts, 32-bit on `wasm32`). `std.simd` ships concrete vector and mask types (`u8x16`..`f64x4`, `m8x16`..`m64x4`) lowering to AVX2/NEON/Wasm SIMD128. Generic `Simd[T, const N]` and primitive `i128`/`u128`/`f16` types are post-v0.5 (`f16` conversions exist via `math.f16_to_f32`/`f32_to_f16`); their type annotations are explicitly rejected with `error[post_v05_scalar_type]` rather than silently degraded to 64-bit.
+> - **`Vec[T]` elements:** Scalars of 1 to 8 bytes, `bool`, floats and plain structs are stored inline at their own size; `str`, nested `Vec`, tuples, enums, `dyn Trait` and function values take one word each. An element keeps its type through indexing, `for`, `pop`, patterns, closures and branches. An array literal takes the element type of its destination (annotation, parameter, field, variant payload, return type, assignment or `push`), and otherwise that of its first element, except that an unannotated literal of strings is a `StrVec`. The elements of a literal, `push`ed values, `v[i] = x` and whole vectors of another element type are rejected with `type_mismatch`; there is no implicit conversion between element types.
+> - **SIMD & primitives:** `usize` and `isize` are implemented (`i64`/`u64` on every target; the 32-bit form on `wasm32` is proposed). `std.simd` ships concrete vector and mask types (`u8x16`..`f64x4`, `m8x16`..`m64x4`) lowering to AVX2/NEON/Wasm SIMD128. Generic `Simd[T, const N]` and primitive `i128`/`u128`/`f16` types are post-v0.5 (`f16` conversions exist via `math.f16_to_f32`/`f32_to_f16`); their type annotations are explicitly rejected with `error[post_v05_scalar_type]` rather than silently degraded to 64-bit.
 > - **Generics & traits:** Generic functions, structs, enums, `impl[T]`, `[T, effect e]` effect-polymorphic generics, `[origin a]` provenance parameters, `Option[T]`/`Result[T, E]` helper methods, trait bounds, default trait methods, conditional generic impls, `std.ops` operator overloading traits, and structural `!Send` checking are all implemented. Associated types/consts and const generics remain post-v0.5 and fail closed with `error[post_v05_associated_types]` / `error[post_v05_const_generics]` instead of being silently ignored; use generic trait parameters (`Trait[Item]`) or explicit value parameters.
 
 ---
@@ -728,6 +729,10 @@ Computed automatically from fields (cannot be hand-implemented, except via trust
   - `x: T` — shared read borrow (default).
   - `mut x: T` — exclusive mutable borrow (call site writes `mut x`; dot-calls supply `mut` on `self` automatically).
   - `take x: T` — consumes ownership (call site writes `take x` for named non-`Copy` locals; temporaries and `Copy` values move implicitly).
+- **Giving a value away:** storing a value that owns memory moves it, as `take v` does: an enum constructor (`B.Full(v)`), struct literal, tuple, array literal, `push(v)`, field or element assignment, and an argument for a `take` parameter. `let w = v` is a second name for the value `v` owns. Borrowed parameters, container elements, second names, statics and values inside a map cannot be moved (`cannot_move_borrowed`).
+- **Names of parts:** a name for an element, a field, a loop item, a pattern payload or an `of(...)` result may not be used once its container was changed, or a call could have changed it (`use_after_move`). `let old = x.f; x.f = new` and a pattern name whose matched variable is assigned take the old value over.
+- **Structs that borrow:** a struct literal given a borrowed parameter borrows that field and owns the rest. It may be returned as `of(param)`. The borrowed field cannot be assigned (`cannot_replace_borrowed`), every returned struct has to borrow the same fields, and it cannot be stored where it would be owned (`mixed_ownership`).
+- **Blocks:** the value of a block may not borrow from a local of that block (`dangling_ref_escape`).
 - **No silent copy-on-mutate:** `let r = rows[i]` has type `ref Row`. Writing `r.n = 5` is a compile error (`cannot_mutate_ref`).
 
 ### 6.2 Provenance Lattice (`ref T of(...)`)
@@ -779,7 +784,7 @@ An `Arena` is an ordinary value whose allocator methods return `ref [T] of(self)
 Each form supports shared (`fn`), mutable (`mut fn`), and single-shot consuming (`once fn`) calling conventions.
 
 > **v0.5.5 Status (Ownership, Provenance & Arenas):**
-> - **Implemented:** `let` (immutable) vs `var` (mutable), `let &r = place` / `var &r = mut place` zero-copy references, `read`/`mut`/`take` parameter modes (`use_after_move`), `cannot_rebind_mut_handle`, signature-level split-borrow projections **`mut self.{f1, f2}`** (`split_borrow_violation` + disjoint call-site borrows), **`move ||`** moving closures + `cannot_mutate_captured_var`, modular return provenance `ref T of(...)` (`dangling_ref_escape`, `provenance_mismatch`), NLL borrow conflict checking (`borrow_conflict`), **Polonius CFG-aware early-return & mutually-exclusive branch loans**, **temporary `mut` holes** (`take x.f` + refill `x.f = new_val`, `partial_move_hole`), disjoint call-site field borrows, **first-class caller-passed arenas** (`mut arena: Arena`, `of(arena)`, `[origin a]`, `arena.alloc(val)`, `.reset()`, `.bytes_used`, `Arena.with_capacity`), block-scoped `with Arena.new() { ... }` (`arena_escape`), **storable callable qualifiers** (`own fn` with `own_fn_borrows_local`, `ref fn of(x)`, single-shot `once fn`), and defense-in-depth MIR CFG ownership verification (`compiler/mir_own.grace`).
+> - **Implemented:** `let` (immutable) vs `var` (mutable), `let &r = place` / `var &r = mut place` zero-copy references, `read`/`mut`/`take` parameter modes (`use_after_move`), **single ownership of stored values** (every store moves, `cannot_move_borrowed`; tracked through branches, loops, patterns, aliases and nested fields), **names of parts that end with the part** and **structs that borrow some fields** (`cannot_replace_borrowed`, `mixed_ownership`), closures that give a capture away callable once (`once_fn_expected`), `cannot_rebind_mut_handle`, signature-level split-borrow projections **`mut self.{f1, f2}`** (`split_borrow_violation` + disjoint call-site borrows), **`move ||`** moving closures + `cannot_mutate_captured_var`, modular return provenance `ref T of(...)` (`dangling_ref_escape`, `provenance_mismatch`), NLL borrow conflict checking (`borrow_conflict`), **Polonius CFG-aware early-return & mutually-exclusive branch loans**, **temporary `mut` holes** (`take x.f` + refill `x.f = new_val`, `partial_move_hole`), disjoint call-site field borrows, **first-class caller-passed arenas** (`mut arena: Arena`, `of(arena)`, `[origin a]`, `arena.alloc(val)`, `.reset()`, `.bytes_used`, `Arena.with_capacity`), block-scoped `with Arena.new() { ... }` (`arena_escape`), **storable callable qualifiers** (`own fn` with `own_fn_borrows_local`, `ref fn of(x)`, single-shot `once fn`), and defense-in-depth MIR CFG ownership verification (`compiler/mir_own.grace`).
 
 ---
 
@@ -812,7 +817,9 @@ Grace separates **automatic memory cleanup** from **mandatory protocol completio
 - Control-flow jumps (`return`, `break`, `continue`) out of a `defer`/`errdefer` block are rejected statically (`jump_out_of_defer`).
 
 > **v0.5.5 Status (Resource Tiers):**
-> - **Implemented:** `copy struct`, affine RAII `Drop` (automatic NLL cleanup of containers, manual and auto-synthesized struct **and payload enum** `__drop` destructors, stack-unboxed `Vec`/`Bytes`), **`Shared[T]`** atomic reference-counted owner with recursive RAII drop, **`must fn`** (`unused_must`), linear **`must struct` / `must enum`** obligations (`unconsumed_must`), **conditional-`Drop` linearity propagation through generics & containers** (`Option[Must]`, `Wrapper[Must]`, `Vec[Must]` rejecting `.clear()`/`.truncate()` with `error[cannot_drop_must]`, consuming `for take x in v`, and `match` consumption of `must` enums), checked **`use [mut] f = expr [on_close { e => ... }]`** scopes with LIFO `.close()` cleanup, `let pat = expr else { ... }` (`let_else_must_diverge`), `defer`, and `errdefer`.
+> - **Implemented:** `copy struct`, affine RAII `Drop` (automatic NLL cleanup of containers, manual and auto-synthesized struct, tuple, generic struct **and payload enum** `__drop` destructors, container elements, temporaries and the captures of closures that stay in their function; a user-written `__drop` runs before the fields are dropped; stack-unboxed `Vec`/`Bytes`), **`Shared[T]`** atomic reference-counted owner with recursive RAII drop, **`must fn`** (`unused_must`), linear **`must struct` / `must enum`** obligations (`unconsumed_must`), **conditional-`Drop` linearity propagation through generics & containers** (`Option[Must]`, `Wrapper[Must]`, `Vec[Must]` rejecting `.clear()`/`.truncate()` with `error[cannot_drop_must]`, consuming `for take x in v`, and `match` consumption of `must` enums), checked **`use [mut] f = expr [on_close { e => ... }]`** scopes with LIFO `.close()` cleanup, `let pat = expr else { ... }` (`let_else_must_diverge`), `defer`, and `errdefer`.
+> - **Kept for the rest of the program:** what a closure captured when the closure is returned or stored, and `str` text stored in fields, containers and enum payloads other than `Option[str]` (it may be shared; the owned `Str` of `std.str` is freed with its holder). `str` variables free what they replace, and functions hand text they built to their caller.
+> - **Casts:** casting a non-zero address to a struct type turns automatic destruction of that type off.
 
 ---
 
@@ -989,9 +996,10 @@ Parallel Lex & Parse ──▶ @derive, @tag_literal & Concrete comptime (`deriv
         ├── Direct x86-64 / ARM64 Native Codegen + ELF / Mach-O / PE Direct Linkers
         │     (Linux glibc/musl, macOS, Windows, iOS/iOS-sim ARM64, Android ARM64 PIE)
         ├── Optional `--supercompile` (Linux x86-64 pure closed-program ELF residualizer)
-        ├── Browser WebAssembly (`--target web`, `mir_wasm.grace` + SIMD128 + return_call + SSR/RPC)
-        ├── Wasm Component Model (`--emit component`, Component v13 binary + embedded WIT interface)
-        └── Standalone WebAssembly (`--target wasm32`, `wasm_codegen.grace`)
+        └── WebAssembly (`mir_wasm.grace` + SIMD128 + return_call)
+              ├── Browser application (`--target web`, JavaScript host + SSR/RPC)
+              ├── Standalone module (`--target wasm32`, same language, only the runtime and imports it uses)
+              └── Wasm Component Model (`--emit component`, Component v13 binary + embedded WIT interface)
 ```
 
 ### 13.2 CLI Surface

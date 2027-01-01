@@ -784,7 +784,8 @@ pub fn lex_source(source: str) {
                     val = val * 10 + (ch - 48)
                     pos += 1
                 }
-                if pos + 1 < len && src[pos] == 46 && is_digit(src[pos + 1]) {
+                let after_dot = g_tok_kind.len() > 0 && g_tok_kind[g_tok_kind.len() - 1] == TK_DOT
+                if !after_dot && pos + 1 < len && src[pos] == 46 && is_digit(src[pos + 1]) {
                     is_float = true
                     pos += 1
                     while pos < len && (is_digit(src[pos]) || src[pos] == 95) {
@@ -1538,7 +1539,9 @@ pub fn lex_source_range_into(src: Bytes, r_start: i64, r_end: i64, mut lx: LexBu
                     val = val * 10 + (ch - 48)
                     pos += 1
                 }
-                if pos + 1 < len && src[pos] == 46 && (lut[src[pos + 1]] & CC_DIGIT) != 0 {
+                // In `t.0.1` the digits after a dot are tuple fields, not the number `0.1`
+                let after_dot = lx.tok_len > 0 && lx.tok_kind[lx.tok_len - 1] == TK_DOT
+                if !after_dot && pos + 1 < len && src[pos] == 46 && (lut[src[pos + 1]] & CC_DIGIT) != 0 {
                     is_float = true
                     pos += 1
                     while pos < len && ((lut[src[pos]] & CC_DIGIT) != 0 || src[pos] == 95) { pos += 1 }
