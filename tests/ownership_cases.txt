@@ -371,3 +371,47 @@ ok ## var x = E.Two(mk(1), [mk(3)])\ng_316(mut x); g_316(mut x)\nrde(x) ## @noin
 ok ## var x = (mk(1), E.One(mk(2)))\nmatch x { (a, .One(b)) => { x = (mk(3), E.None0); rd(a); eat(b) }, _ => {} }
 ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) => { let f = || rd(y); x = Option.None; f() }, .None => {} }
 ok ## var x = Option.Some(mk(1))\nmatch x { .Some(y) if y.id == 1 => { x = Option.None; rd(y) }, .Some(y) => eat(y), .None => {} }
+ok ## let v = mk(1); let &e = v; rd(e)
+ok ## let v = [mk(1)]; let &e = v; acc += e.len(); rd(e[0])
+ok ## for i in 0..2 { let v = mk(i); let &e = v; rd(e) }
+ok ## let v = mk(1); if acc >= 0 { let &e = v; rd(e) }; rd(v)
+ok ## let v = mk(1); let &e = v; rd(e); eat(v)
+ok ## let v = mk(1); let &e = v; rd(e); let w = V { d: v, e: mk(4) }
+ok ## var v = mk(1); { let &e = v; rd(e) }; v = mk(2); rd(v)
+ok ## let t = (mk(1), 2); let (a, b) = t; rd(a)
+ok ## let t = (mk(1), mk(2)); let (a, b) = t; eat(a); rd(b)
+ok ## let t = (mk(1), mk(2)); let &u = t; rd(u.0); rd(u.1)
+ok ## let o = Option.Some(mk(1)); let &e = o; if e is .Some(q) { rd(q) }
+ok ## let v = mk(1); let &e = v; let &h = e; rd(h)
+ok ## let v = mk(1); let &e = v; let w = e; rd(w)
+ok ## let t = (mk(1), mk(2)); let (a, b) = t; eat(b)
+ok ## let t = (mk(1), mk(2)); let (a, b) = t; eat(a)
+ok ## let t = (mk(1), 2); let (a, b) = t; eat(a)
+ok ## let t = (mk(1), 2); let (a, b) = t; let w = V { d: a, e: mk(4) }
+ok ## let t = (mk(1), 2); let (a, b) = t; rd(t.0)
+ok ## let t = (mk(1), 2); let (a, b) = take t; eat(a)
+ok ## let (a, b) = (mk(1), 2); eat(a)
+ok ## let t = (mk(1), 2); let (a, b) = t; let c = a; rd(c)
+ok ## let w = (mk(1), (mk(2), 3)); let (a, (b, c)) = w; eat(b)
+ok ## var t = (mk(1), 2); let (a, b) = t; t = (mk(2), 4); rd(a)
+ok ## let t = (mk(1), mk(2)); let (a, b) = t; rd(a); rd(b)
+ok ## let t = (mk(1), mk(2)); let (a, b) = t; if acc < 0 { eat(a) } else { eat(b) }
+ok ## let t = (mk(1), mk(2)); let (a, b) = t; if acc < 0 { eat(a) }; rd(b)
+ok ## var t = (mk(1), mk(2)); var (a, b) = t; a = mk(4); rd(a); rd(b)
+ok ## var t = (mk(1), mk(2)); let (a, b) = t; eat(a); t = (mk(4), mk(5)); rd(t.0)
+ok ## let (c, n) = gt_929((mk(1), 2)); rd(c) ## @noinline fn gt_929(take t: (D, i64)) -> (D, i64) { let (a, b) = t\n (a, b) }
+ok ## rd(gt_930((mk(1), 2))) ## @noinline fn gt_930(take t: (D, i64)) -> D { let (a, b) = t\n a }
+ok ## let t = (mk(1), 2); gt_931(t); rd(t.0) ## @noinline fn gt_931(t: (D, i64)) { let (a, b) = t\n rd(a) }
+ok ## for i in 0..3 { let t = (mk(i), 2); let (a, b) = t; if i == 1 { eat(a) } }
+ok ## let ts = [(mk(1), 2)]; for take t in ts { let (a, b) = t; eat(a) }
+ok ## let t = Option.Some((mk(1), 2)); match t { .Some(q) => { let (a, b) = q; eat(a) }, .None => {} }
+ok ## let t = ([mk(1), mk(2)], 3); let (v, n) = t; for take d in v { eat(d) }
+ok ## let o = Option.Some((mk(1), 2)); let .Some((a, b)) = o else { return }; eat(a)
+ok ## let w = (mk(1), (mk(2), 3)); match w { (a, (b, c)) => { eat(b) } }
+ok ## var w = (mk(1), (mk(2), 3)); let (a, (b, c)) = w; w = (mk(3), (mk(4), 1)); rd(a); rd(b)
+ok ## var c = L_950.E\nfor i in 0..3 { c = L_950.C(mk(i), c) }\nif c is .C(a, n) { eat(a) } ## enum L_950 { E, C(D, L_950) }
+ok ## var c = L_951.E\nfor i in 0..200000 { c = L_951.C(mk(i), c) } ## enum L_951 { E, C(D, L_951) }
+ok ## let c = tr_952(6)\nlet d = T_952.K(T_952.K(T_952.Lf)) ## enum T_952 { Lf, N(T_952, D, T_952), M(D), K(T_952) }\n@noinline fn tr_952(n: i64) -> T_952 { if n == 0 { T_952.K(T_952.M(mk(1))) } else { T_952.N(tr_952(n - 1), mk(n), tr_952(n - 1)) } }
+ok ## var c = N_953 { d: mk(0), nx: 0 as N_953 }\nfor i in 1..200000 { c = N_953 { d: mk(i), nx: c } } ## struct N_953 { d: D, nx: N_953 }
+ok ## var h: Option[N_954] = Option.None\nfor i in 0..200000 { h = Option.Some(N_954 { a: Option.None, d: mk(i), b: h }) } ## struct N_954 { a: Option[N_954], d: D, b: Option[N_954] }
+ok ## let c = o_955(5) ## struct O_955 { a: Option[O_955], d: D, b: Option[O_955] }\n@noinline fn o_955(k: i64) -> O_955 { if k == 0 { O_955 { a: Option.None, d: mk(0), b: Option.None } } else { O_955 { a: Option.Some(o_955(k - 1)), d: mk(0), b: Option.Some(o_955(k - 1)) } } }

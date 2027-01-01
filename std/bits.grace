@@ -28,6 +28,8 @@ impl BitSet {
     pub fn union_with(mut self, other: BitSet)
     /// Computes bitwise AND `self &= other` in place.
     pub fn intersect_with(mut self, other: BitSet)
+    /// Returns an independent copy.
+    pub fn clone(self) -> BitSet
 }
 
 /// Maps signed 64-bit integer to unsigned ZigZag integer (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3`).

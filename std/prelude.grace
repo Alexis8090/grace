@@ -25,6 +25,9 @@ impl Vec {
     pub fn is_empty(self) -> bool
     /// Clears all elements without freeing capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy. Elements that own memory are copied with their own `clone`, and an
+    /// element type that has none is rejected (`error[missing_clone]`).
+    pub fn clone(self) -> Vec
 }
 
 /// Compact owned byte buffer (`u8` elements) with SIMD scanning and binary endian codecs.
@@ -108,6 +111,8 @@ impl Bytes {
     pub fn len(self) -> i64
     /// Clears all bytes without releasing capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy of the whole buffer.
+    pub fn clone(self) -> Bytes
 }
 
 /// Owned growable vector of UTF-8 strings (`["a", "b"]` literal type, RAII-freed at scope exit).
@@ -136,6 +141,8 @@ impl StrVec {
     pub fn join(self, sep: str) -> str
     /// Clears all strings without releasing buffer capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy, with its own copy of every string.
+    pub fn clone(self) -> StrVec
 }
 
 /// Zero-churn mutable UTF-8 string builder (RAII-freed at scope exit).
@@ -170,6 +177,8 @@ impl StringBuilder {
     pub fn clear(mut self)
     /// Returns the built string as an owned `str`.
     pub fn finish(self) -> str
+    /// Returns an independent builder with the same text in it.
+    pub fn clone(self) -> StringBuilder
 }
 
 /// Scoped bump-pointer memory arena (`with Arena.new() { ... }`), reclaimed in O(1) at scope exit.
@@ -189,6 +198,13 @@ pub enum Option[T] {
 }
 
 impl[T] Option[T] {
+    /// Returns an independent copy. The value is copied with its own `clone`.
+    pub fn clone(self) -> Option[T] {
+        match self {
+            .Some(v) => Option[T].Some(v.clone()),
+            .None => Option[T].None,
+        }
+    }
     pub fn is_some(self) -> bool {
         match self {
             .Some(_) => true,
@@ -225,6 +241,13 @@ pub enum Result[T, E] {
 }
 
 impl[T, E] Result[T, E] {
+    /// Returns an independent copy. The value or error is copied with its own `clone`.
+    pub fn clone(self) -> Result[T, E] {
+        match self {
+            .Ok(v) => Result[T, E].Ok(v.clone()),
+            .Err(e) => Result[T, E].Err(e.clone()),
+        }
+    }
     pub fn is_ok(self) -> bool {
         match self {
             .Ok(_) => true,

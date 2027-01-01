@@ -39,6 +39,8 @@ impl HashMap {
     pub fn clear(mut self)
     /// Returns the sum of all stored values.
     pub fn sum_values(self) -> i64
+    /// Returns an independent copy.
+    pub fn clone(self) -> HashMap
 }
 
 /// DoS-resistant 16-way SSE2 SwissTable map (`i64 -> i64`) using keyed SipHash-1-3 (RAII-freed).
@@ -65,6 +67,8 @@ impl SecureMap {
     pub fn clear(mut self)
     /// Returns the sum of all stored values.
     pub fn sum_values(self) -> i64
+    /// Returns an independent copy.
+    pub fn clone(self) -> SecureMap
 }
 
 /// 16-way SSE2 SwissTable set of `i64` keys (RAII-freed).
@@ -85,6 +89,8 @@ impl HashSet {
     pub fn len(self) -> i64
     /// Removes all elements while retaining allocated capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy.
+    pub fn clone(self) -> HashSet
 }
 
 /// String-keyed 16-way SSE2 SwissTable map (`str -> i64`, RAII-freed).
@@ -107,6 +113,8 @@ impl StrMap {
     pub fn len(self) -> i64
     /// Removes all entries while retaining allocated capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy.
+    pub fn clone(self) -> StrMap
 }
 
 /// String-to-string 16-way SSE2 SwissTable dictionary (`str -> str`, RAII-freed).
@@ -135,6 +143,8 @@ impl Dict {
     pub fn keys(self) -> StrVec
     /// Removes all entries while retaining allocated capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy.
+    pub fn clone(self) -> Dict
 }
 
 /// Power-of-2 ring-buffer double-ended queue of `i64` values with O(1) push/pop at both ends (RAII-freed).
@@ -161,6 +171,8 @@ impl Deque {
     pub fn len(self) -> i64
     /// Removes all elements while retaining allocated capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy.
+    pub fn clone(self) -> Deque
 }
 
 /// Cache-friendly 4-ary max-heap priority queue of `i64` values (RAII-freed).
@@ -181,6 +193,8 @@ impl BinaryHeap {
     pub fn len(self) -> i64
     /// Removes all elements while retaining allocated capacity.
     pub fn clear(mut self)
+    /// Returns an independent copy.
+    pub fn clone(self) -> BinaryHeap
 }
 
 /// Sums all `i64` elements in `v` (DBM proves loop bounds for AVX2 vectorization).
@@ -502,6 +516,37 @@ impl[K, V] Map[K, V] {
         acc
     }
 
+    /// Returns an independent copy. `str` keys and values get their own text, and values that own memory are
+    /// copied with their own `clone`.
+    pub fn clone(self) -> Map[K, V] {
+        let out = Map[K, V] {
+            ctrl: self.ctrl.clone(),
+            keys_buf: Vec[i64].zeroed(self.cap),
+            vals_buf: Vec[i64].zeroed(self.cap),
+            cap: self.cap,
+            count: self.count,
+            used: self.used,
+        }
+        let cp = __mem.load_i64(__mem.ptr_of(self.ctrl), 0)
+        let kp = __mem.load_i64(__mem.ptr_of(self.keys_buf), 0)
+        let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
+        let nkp = __mem.load_i64(__mem.ptr_of(out.keys_buf), 0)
+        let nvp = __mem.load_i64(__mem.ptr_of(out.vals_buf), 0)
+        var i: i64 = 0
+        while i < self.cap {
+            if __mem.load_u8(cp, i) >= 128 {
+                let ks = (kp + i * 8) as __MapKeySlot[K]
+                let vs = (vp + i * 8) as __MapValSlot[V]
+                var nks = (nkp + i * 8) as __MapKeySlot[K]
+                var nvs = (nvp + i * 8) as __MapValSlot[V]
+                nks.key = __mem.dup_if_str(ks.key)
+                nvs.val = vs.val.clone()
+            }
+            i += 1
+        }
+        out
+    }
+
     /// Drops and removes all entries while keeping allocated table capacity.
     pub fn clear(mut self) {
         if self.count == 0 && self.used == 0 { return }
@@ -721,6 +766,30 @@ impl[T] Set[T] {
         acc
     }
 
+    /// Returns an independent copy. `str` elements get their own text.
+    pub fn clone(self) -> Set[T] {
+        let out = Set[T] {
+            ctrl: self.ctrl.clone(),
+            keys_buf: Vec[i64].zeroed(self.cap),
+            cap: self.cap,
+            count: self.count,
+            used: self.used,
+        }
+        let cp = __mem.load_i64(__mem.ptr_of(self.ctrl), 0)
+        let kp = __mem.load_i64(__mem.ptr_of(self.keys_buf), 0)
+        let nkp = __mem.load_i64(__mem.ptr_of(out.keys_buf), 0)
+        var i: i64 = 0
+        while i < self.cap {
+            if __mem.load_u8(cp, i) >= 128 {
+                let ks = (kp + i * 8) as __MapKeySlot[T]
+                var nks = (nkp + i * 8) as __MapKeySlot[T]
+                nks.key = __mem.dup_if_str(ks.key)
+            }
+            i += 1
+        }
+        out
+    }
+
     /// Drops and removes all elements while keeping allocated capacity.
     pub fn clear(mut self) {
         if self.count == 0 && self.used == 0 { return }
@@ -884,7 +953,7 @@ impl[K, V] IndexMap[K, V] {
                 let ks = (kp + ei * 8) as __MapKeySlot[K]
                 if __mem.eq_val(ks.key, key) {
                     var vs = (vp + ei * 8) as __MapValSlot[V]
-                    __mem.drop_val(vs.val)
+                    __mem.drop_val_owned(vs.val)
                     vs.val = __mem.dup_if_str(take val)
                     return
                 }
@@ -915,7 +984,7 @@ impl[K, V] IndexMap[K, V] {
         if ei < 0 { return Option[V].None }
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
         let vs = (vp + ei * 8) as __MapValSlot[V]
-        Option[V].Some(vs.val)
+        Option[V].Some(__mem.dup_if_str(vs.val))
     }
 
     /// Borrows the value for `key` (read-only) and returns `Option.Some(f(val))`,
@@ -951,7 +1020,7 @@ impl[K, V] IndexMap[K, V] {
         assert idx >= 0 && idx < self.count, "IndexMap.val_at index out of bounds"
         let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
         let vs = (vp + idx * 8) as __MapValSlot[V]
-        vs.val
+        __mem.dup_if_str(vs.val)
     }
 
     /// Removes `key` while preserving the relative order of all remaining entries.
@@ -1012,6 +1081,35 @@ impl[K, V] IndexMap[K, V] {
         acc
     }
 
+    /// Returns an independent copy with the entries in the same order. `str` keys and values get their own text,
+    /// and values that own memory are copied with their own `clone`.
+    pub fn clone(self) -> IndexMap[K, V] {
+        let out = IndexMap[K, V] {
+            ctrl: self.ctrl.clone(),
+            slots: self.slots.clone(),
+            keys_buf: Vec[i64].zeroed(self.count),
+            vals_buf: Vec[i64].zeroed(self.count),
+            cap: self.cap,
+            count: self.count,
+            used: self.used,
+        }
+        let kp = __mem.load_i64(__mem.ptr_of(self.keys_buf), 0)
+        let vp = __mem.load_i64(__mem.ptr_of(self.vals_buf), 0)
+        let nkp = __mem.load_i64(__mem.ptr_of(out.keys_buf), 0)
+        let nvp = __mem.load_i64(__mem.ptr_of(out.vals_buf), 0)
+        var i: i64 = 0
+        while i < self.count {
+            let ks = (kp + i * 8) as __MapKeySlot[K]
+            let vs = (vp + i * 8) as __MapValSlot[V]
+            var nks = (nkp + i * 8) as __MapKeySlot[K]
+            var nvs = (nvp + i * 8) as __MapValSlot[V]
+            nks.key = __mem.dup_if_str(ks.key)
+            nvs.val = vs.val.clone()
+            i += 1
+        }
+        out
+    }
+
     /// Drops all entries while keeping table capacity.
     pub fn clear(mut self) {
         if self.count == 0 && self.used == 0 { return }
@@ -1022,7 +1120,7 @@ impl[K, V] IndexMap[K, V] {
             let ks = (kp + i * 8) as __MapKeySlot[K]
             let vs = (vp + i * 8) as __MapValSlot[V]
             __mem.drop_if_str(ks.key)
-            __mem.drop_val(vs.val)
+            __mem.drop_val_owned(vs.val)
             i += 1
         }
         self.keys_buf.clear()
@@ -1086,4 +1184,6 @@ impl[T] IndexSet[T] {
     }
 
     pub fn clear(mut self) { self.inner.clear() }
+    /// Returns an independent copy with the elements in the same order.
+    pub fn clone(self) -> IndexSet[T] { IndexSet { inner: self.inner.clone() } }
 }

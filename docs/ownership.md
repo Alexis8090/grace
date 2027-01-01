@@ -222,6 +222,35 @@ A `str` may be shared, so Grace frees text only where it can prove that nobody e
 - A function that returns text it built (`a + b`, `s[a..b]`, an interpolated string, or a local holding one) hands it to the caller, who frees it.
 - Text kept in a struct field or a container stays until the program ends. Use `std.str`'s `Str`, or an arena, for a long-running program that replaces a lot of stored text.
 
+### Copying a Value with `.clone()`
+
+When two places each need the value, copy it. `x.clone()` reads `x` and gives a new value with an owner of its own:
+
+```grace
+@derive(Clone)
+struct Order { id: i64, items: Vec[str] }
+
+fn main() -> i64 {
+    let orders = [Order { id: 1, items: ["tea"] }]
+    var draft = orders.clone()
+    draft[0].id = 2
+    draft[0].items.push("milk")
+    assert orders[0].id == 1 && orders[0].items.len() == 1
+    assert draft[0].id == 2 && draft[0].items.len() == 2
+
+    // An element stays with its vector, so taking it along means copying it
+    let first = orders[0].clone()
+    assert first.id == 1
+    0
+}
+```
+
+- It works on `Vec[T]` of every `T`, tuples, `Option`, `Result`, `Bytes`, `StrVec`, `StringBuilder`, and everything in `std.collections`. In a generic function, `x.clone()` works for a `T` of any of these types.
+- What owns memory is copied with its own `clone`: the one from `@derive(Clone)`, or the `fn clone(self) -> T` you wrote. A type that owns something and has neither is rejected with `error[missing_clone]`, which names the type. This includes every type with a `__drop`.
+- A struct or enum that owns nothing (numbers, `bool`, `str`, and other such types) can be cloned without a `clone` of its own.
+- The text in a `Vec[str]` is shared with the copy. Assigning `draft[0] = "new"` still leaves the original alone.
+- A `clone` that `throws` can be called directly, but not by copying a `Vec` of that type.
+
 ## 4. Lifetime-Free Modular Provenance (`ref T of(...)`)
 
 Instead of `'a` lifetime parameters, functions returning a reference declare the exact set of input parameters the reference may borrow from via `of(...)`:

@@ -32,8 +32,8 @@ Save the example as `inventory.grace` and run `grace run inventory.grace`. It pr
 | `std.iter` | Lazy zero-silent-clone iterator pipelines (`Iter[T]`, `EnumIter[T]`, `.map`, `.filter`, `.take`, `.skip`, `.enumerate`, `.fold`, `.collect`) and `for x in it` protocol |
 | `std.str` | 24-byte 23B-SSO `Str`, zero-copy 16-byte `StrSlice` (`s[a..b]`/`s[a..=b]`), UTF-8 validation, search, splitting, formatting and parsing. Use `StringBuilder` for incremental text and `StrVec` for lists of strings. |
 | `std.bytes` | Search, count, compare or fill bytes, and convert them to a checked `str` (`to_str_checked`). The built-in `Bytes` type also has endian-aware integer reads and writes, `copy_from` and `slice_copy`. |
-| `std.collections` | Generic `Map[K, V]`, `Set[T]`, insertion-order-preserving `IndexMap[K, V]` & `IndexSet[T]`, plus monomorphic `HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict`, `Deque` and `BinaryHeap`. Use `Vec[T]` for indexed sequences. |
-| `std.collections_ext` | `BTreeMap`, `BTreeSet`, `LruCache`, `RingBuf`, `BloomFilter` and `DynBitSet` |
+| `std.collections` | Generic `Map[K, V]`, `Set[T]`, insertion-order-preserving `IndexMap[K, V]` & `IndexSet[T]`, plus monomorphic `HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict`, `Deque` and `BinaryHeap`. Use `Vec[T]` for indexed sequences. All of them have `.clone()` for an independent copy. |
+| `std.collections_ext` | `BTreeMap`, `BTreeSet`, `LruCache`, `RingBuf`, `BloomFilter` and `DynBitSet`, each with `.clone()` |
 | `std.sort` | Ascending and descending integer, float and string sorts, comparator sorting, selection, binary search and lower and upper bounds |
 | `std.mem`, `std.bits` | Alignment and padding, integer rotations, byte swaps, wrapping arithmetic, carry and borrow, variable-length integers and `BitSet` |
 | `std.math`, `std.bigint` | Integer and floating-point math, conversions, transcendental functions and arbitrary-precision `BigInt` arithmetic |

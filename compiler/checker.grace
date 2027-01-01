@@ -12,7 +12,7 @@ use std.sys
 use compiler.par.*
 use compiler.ast.*
 use compiler.lends.*
-use compiler.mono.{mono_origin_tmpl_ro}
+use compiler.mono.{mono_origin_tmpl_ro, mono_plain_name}
 use compiler.view_dsl.*
 use compiler.relprove.*
 
@@ -29,6 +29,7 @@ static mut g_global_tn: HashMap  = 0 // (mid << 32) | sym -> tname SymId
 static mut g_global_tnode: HashMap = 0 // (mid << 32) | sym -> canonical tnode
 static mut g_global_tup: HashMap = 0 // (mid << 32) | sym -> tuple signature SymId
 static mut g_global_ity: HashMap = 0 // (mid << 32) | sym -> ITY_*
+static mut g_chk_clones: Vec[i64] = 0 // see `chk_report_no_clone`
 static mut g_lit_ty: HashMap     = 0 // `[..]`, `(..)` or a struct or enum -> a type node for it, filled in when the literal is checked
 static mut g_chk_fu: Vec[i64]    = 0 // see `out_fu`
 static mut g_chk_fa: Vec[i64]    = 0 // see `out_fa`
@@ -704,6 +705,9 @@ struct ChkCtx {
     out_cl: Vec[i64], // (closure, CL_*), see `g_chk_closures`
     as_callee: i64, // the name checked next is being called
     out_copy: Vec[i64], // see `g_chk_view_copy`
+    out_clone: Vec[i64], // see `chk_report_no_clone`
+    out_clone_runs: i64, // see `g_clone_runs`
+    cloned_early: Vec[i64], // locals: a `Vec` without a type that was cloned before anything was pushed
     left: Vec[i64], // (start, end) of each block that leaves the function at its end
     pt_uid: Vec[i64], // locals that are, or hold, a part of something else (`loc_prov` says of what), each with ...
     pt_n: Vec[i64], // ... what type that part has (`TNODE_*`)
@@ -910,6 +914,9 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         out_cl: Vec[i64].new(),
         as_callee: 0,
         out_copy: Vec[i64].new(),
+        out_clone: Vec[i64].new(),
+        out_clone_runs: 0,
+        cloned_early: Vec[i64].new(),
         left: Vec[i64].new(),
         pt_uid: Vec[i64].new(),
         pt_n: Vec[i64].new(),
@@ -1083,6 +1090,7 @@ fn chk_init() {
     g_chk_view_copy.clear()
     g_chk_closures.clear()
     g_chk_no_drop.clear()
+    g_chk_clones = Vec[i64].new()
     g_chk_kept = Vec[i64].new()
     g_chk_cast = HashSet.with_capacity(8)
     g_chk_set = HashSet.with_capacity(8)
@@ -6786,6 +6794,112 @@ fn chk_check_elems(mut c: ChkCtx, ty0: i64, e: i64, site: i64) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `x.clone()` for a type without a method of that name: the compiler copies the value (`ml_emit_clone_val`)
+// ---------------------------------------------------------------------------
+
+// The type in `tyn` that owns something but has no `clone`, as a TNODE_*, or 0 when all of it can be copied.
+// `e` is the call that copies it.
+fn chk_no_clone(mut c: ChkCtx, tyn: i64, e: i64) -> i64 {
+    if tyn < 0 { return 0 }
+    let t = chk_unwrap_type_alias(mut c, tyn)
+    let k: i64 = g_n_kind[t]
+    if k == NK_TY_REFINED { return chk_no_clone(mut c, g_n_i0[t], e) }
+    if k == NK_TY_TUPLE || (k == NK_TY_PATH && g_n_sym1[t] == SYM_VEC) {
+        for i in 0..ast_clen(t) {
+            let bad = chk_no_clone(mut c, ast_child(t, i), e)
+            if bad != 0 { return bad }
+        }
+        return 0
+    }
+    if k == NK_TY_ARRAY { return if chk_type_node_owns(mut c, g_n_i0[t]) { chk_tnode_from_type_node(mut c, g_n_i0[t]) } else { 0 } }
+    if k != NK_TY_PATH { return 0 }
+    chk_no_clone_def(mut c, chk_ty_from_type_node(mut c, t), chk_tname_from_type_node(mut c, t), chk_tnode_from_type_node(mut c, t), e)
+}
+
+fn chk_no_clone_def(mut c: ChkCtx, ty: i64, tn: i64, tnode: i64, e: i64) -> i64 {
+    if tnode == 0 - SYM_VEC - 100 || tnode == 0 - SYM_BYTES - 100 || tnode == 0 - SYM_STRVEC - 100 || tnode == 0 - SYM_SB - 100 { return 0 }
+    let f = if tnode < 1 { -1 } else if g_enum_clone.contains(tnode - 1) { g_enum_clone.get_or(tnode - 1, -1) } else { chk_impl_method_by_tnode(tnode, SYM_CLONE) }
+    if f < 0 { return if chk_type_owns(mut c, ty, tn, tnode, 0) { if tnode != 0 { tnode } else { 0 - tn - 100 } } else { 0 } }
+    if g_n_i2[f] < 0 { return 0 }
+    // Running it without a call in the source only works for `fn clone(self) -> T`
+    if g_n_i3[f] >= 0 || ast_clen(f) != 1 { return tnode }
+    c.out_clone_runs = 1
+    if g_mono_inst.contains(f) { c.out_clone.push(c.cur_fn_node); c.out_clone.push(e); c.out_clone.push(f); c.out_clone.push(0) }
+    0
+}
+
+// Checks call `e` of `clone` on a value of this type, and types the result: a new value that nobody else owns.
+// `idx`: the local it is called on, or -1
+fn chk_clone(mut c: ChkCtx, e: i64, idx: i64, ty: i64, tn: i64, tnode: i64, tup: i64, ity: i64, fty: i64) -> i64 {
+    var tyn = if fty >= 0 { chk_unwrap_type_alias(mut c, fty) } else { -1 }
+    if tyn >= 0 && g_n_kind[tyn] == NK_TY_REF { tyn = g_n_i1[tyn] }
+    let velem: i64 = if tyn < 0 && idx >= 0 && tn == SYM_VEC { c.loc_velem_tnode[idx] } else { 0 }
+    if c.cur_fn_is_generic_tmpl == 0 {
+        let bad = if tyn >= 0 { chk_no_clone(mut c, tyn, e) } else if velem != 0 { chk_no_clone_def(mut c, TY_NAMED, 0, velem, e) } else { chk_no_clone_def(mut c, ty, tn, tnode, e) }
+        if bad != 0 {
+            if c.cur_fn_node >= 0 && g_mono_inst.contains(c.cur_fn_node) { c.out_clone.push(c.cur_fn_node); c.out_clone.push(e); c.out_clone.push(-1); c.out_clone.push(bad) }
+            else { c_diag_error(mut c, "missing_clone", chk_no_clone_msg(bad), g_n_start[e], g_n_end[e], chk_no_clone_help(bad)) }
+        }
+        if velem >= 1 { chk_lit_elem_ty(mut c, e, 0, g_lit_ty.get_or(velem - 1, -1)) }
+        // What the elements are only shows later: see where `push` finds out
+        if tyn < 0 && velem == 0 && idx >= 0 && tn == SYM_VEC && c.loc_velem[idx] == TY_ANY { c.cloned_early.push(c.loc_uid[idx]) }
+    }
+    c.last_tn = tn
+    c.last_tnode = tnode
+    c.last_tup = tup
+    c.last_ity = ity
+    c.last_call_ty = if tyn >= 0 { tyn } else if velem >= 1 { chk_lit_ty(e) } else { -1 }
+    c.last_prov = 0
+    c.last_is_ref_val = 0
+    c.last_is_mut = 0
+    c.last_arena = if c.cur_arena_depth > 0 && chk_is_arena_alloc_type(ty, tn, tnode, tup) { c.cur_arena_depth } else { 0 }
+    ty
+}
+
+fn chk_cloned_early(c: ChkCtx, uid: i64) -> bool {
+    for u in c.cloned_early { if u == uid { return true } }
+    false
+}
+
+fn chk_no_clone_msg(bad: i64) -> str {
+    let n = if bad >= 1 { mono_plain_name(g_n_sym0[bad - 1]) } else { sym_str(0 - bad - 100) }
+    let f = chk_impl_method_by_tnode(bad, SYM_CLONE)
+    if f >= 0 { return str.concat("cannot clone this: ", str.concat(if g_n_i3[f] >= 0 || ast_clen(f) != 1 { "the `clone` of `" } else { "a fixed-size array holds `" }, str.concat(n, if g_n_i3[f] >= 0 || ast_clen(f) != 1 { "` can throw or has other parameters, so it has to be called for each element" } else { "`, which owns something" }))) }
+    str.concat("cannot clone this: `", str.concat(n, "` owns something and has no `clone`"))
+}
+
+fn chk_no_clone_help(bad: i64) -> str {
+    if bad < 1 || ast_clen(bad - 1) == 0 { return "make a new one, or share it with `Shared[T]`" }
+    if chk_impl_method_by_tnode(bad, SYM_CLONE) >= 0 { return "clone the elements one by one" }
+    let n = mono_plain_name(g_n_sym0[bad - 1])
+    str.concat("add `@derive(Clone)` to `", str.concat(n, str.concat("`, or write `fn clone(self) -> ", str.concat(n, "`"))))
+}
+
+// A generic function or method may copy a `T` that has no `clone`. That is only wrong for those who call it with
+// such a `T`. `g_chk_clones` has four values for each: the function, the call in it, and either -1 and the type
+// without `clone`, or the instance that is called and 0.
+fn chk_report_no_clone() {
+    let a = g_chk_clones
+    var bad = HashMap.with_capacity(8) // function -> the type that it cannot copy
+    for i in 0..a.len() / 4 { if a[i * 4 + 2] < 0 { bad.insert(a[i * 4], a[i * 4 + 3]) } }
+    var more = bad.len() > 0
+    while more {
+        more = false
+        for i in 0..a.len() / 4 {
+            let f = a[i * 4]
+            let t = if a[i * 4 + 2] >= 0 { bad.get_or(a[i * 4 + 2], 0) } else { 0 }
+            if t != 0 && f >= 0 && g_mono_inst.contains(f) && !bad.contains(f) { bad.insert(f, t); more = true }
+        }
+    }
+    if bad.len() == 0 { return }
+    for i in 0..a.len() / 4 {
+        let f = a[i * 4]
+        let t = if a[i * 4 + 2] >= 0 { bad.get_or(a[i * 4 + 2], 0) } else { 0 }
+        if t != 0 && (f < 0 || !g_mono_inst.contains(f)) { diag_error("missing_clone", chk_no_clone_msg(t), g_n_start[a[i * 4 + 1]], g_n_end[a[i * 4 + 1]], chk_no_clone_help(t)) }
+    }
+}
+
 // Type node of the elements of the vector held by local `idx` or field `fty`, or -1
 // Literals have no type in the source. Gives each a type node of its own before the workers start, as they cannot
 // add nodes, and one to each struct and enum for values made with a struct literal.
@@ -6808,6 +6922,15 @@ fn chk_make_lit_types() {
             g_n_cstart[t] = g_ch.len()
             g_n_clen[t] = len
             for j in 0..len { g_ch.push(-1) }
+            g_lit_ty.insert(i, t)
+        } else if k == NK_METHOD_CALL && g_n_sym0[i] == SYM_CLONE {
+            // `v.clone()` of a vector that has no type in the source either
+            g_ast_has_clone = 1
+            let t = ast_new_sym(NK_TY_PATH, g_n_start[i], g_n_start[i], 0, 0, 0, 0, SYM_VEC, SYM_VEC)
+            g_n_mod[t] = g_n_mod[i]
+            g_n_cstart[t] = g_ch.len()
+            g_n_clen[t] = 1
+            g_ch.push(-1)
             g_lit_ty.insert(i, t)
         }
     }
@@ -7592,7 +7715,7 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
         if pat_node >= 0 && g_n_kind[pat_node] == NK_PAT_TUPLE {
             let bm_tp = c.loc_flags.len()
             bind_tuple_pat_locals(mut c, pat_node, final_tup, k == NK_STMT_VAR)
-            chk_set_pat_owner(mut c, bm_tp, scrut_own, init_e, -1, -1)
+            chk_set_pat_owner(mut c, bm_tp, scrut_own, init_e, pat_node, -1)
             chk_pat_types(mut c, g_n_i3[st_id], if ty_node >= 0 { ty_node } else { init_ty_node }, bm_tp)
             for li in bm_tp..c.loc_flags.len() { chk_take_parts(mut c, li, parts0) }
         } else if bsym > 0 {
@@ -7642,6 +7765,10 @@ fn check_stmt_parts(mut c: ChkCtx, st_id: i64) {
             if final_tn == SYM_VEC {
                 var ve_ty = chk_vec_elem_ty_from_type(mut c, ty_node)
                 if ve_ty == TY_ANY { ve_ty = chk_vec_elem_ty_from_init(mut c, vec_e) }
+                if ve_ty == TY_ANY && vec_e >= 0 && g_n_kind[vec_e] == NK_METHOD_CALL && g_n_sym0[vec_e] == SYM_CLONE && g_n_kind[g_n_i0[vec_e]] == NK_PATH {
+                    let src = loc_find_sym(mut c, g_n_sym0[g_n_i0[vec_e]])
+                    if src >= 0 && src != lidx && c.loc_tname[src] == SYM_VEC { ve_ty = c.loc_velem[src] }
+                }
                 c.loc_velem[lidx] = ve_ty
                 c.loc_velem_tnode[lidx] = chk_vec_elem_tnode(mut c, ty_node, vec_e)
                 let at = if ty_node < 0 && vec_e >= 0 && g_n_kind[vec_e] == NK_ARRAY_LIT && ast_clen(vec_e) > 0 { c.lit_at.get_or(vec_e, -1) } else { -1 }
@@ -8255,6 +8382,7 @@ fn check_expr_typed(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             }
         }
         c.last_call_ty = -1
+        if g_rp_a[e] > 0 && g_mono_inst.contains(g_rp_a[e] - 1) { c.out_clone.push(c.cur_fn_node); c.out_clone.push(e); c.out_clone.push(g_rp_a[e] - 1); c.out_clone.push(0) }
         chk_call_parts(mut c, e, ty)
         for i in 0..ast_clen(e) {
             let a: i64 = g_n_i0[ast_child(e, i)]
@@ -9534,6 +9662,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let r_arena = c.last_arena
         let r_is_ref = c.last_is_ref_val
         let r_is_mut = c.last_is_mut
+        let r_tup = c.last_tup
+        let r_ity = c.last_ity
         var mod_fn_node: i64 = -1
         var static_impl_fn: i64 = -1
         var is_mod_call = false
@@ -9826,6 +9956,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         var mfcl: i64 = if chk_fn_node >= 0 { ast_clen(chk_fn_node) } else { 0 }
         chk_rp_method(mut c, e, recv_ty, r_tn, r_tnode, is_mod_call, is_ui_handle, chk_fn_node, impl_fn_node, static_impl_fn)
+        if msym == SYM_CLONE && nargs == 0 && chk_fn_node < 0 && static_impl_fn < 0 && !is_mod_call && !is_ui_handle && (recv_ty != TY_ANY || r_tn > 0) {
+            return chk_clone(mut c, e, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, recv_ty, r_tn, r_tnode, r_tup, r_ity, r_fty)
+        }
         if chk_fn_node >= 0 {
             var expected_params: i64 = 0
             var pi: i64 = 0
@@ -9983,6 +10116,9 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     if rli >= 0 && aty != TY_ANY {
                         let cur_ve: i64 = c.loc_velem[rli]
                         if cur_ve == TY_ANY {
+                            if c.cloned_early.len() > 0 && (g_n_kind[aval] == NK_ARRAY_LIT || (g_n_kind[aval] == NK_TUPLE && chk_lit_ty(aval) >= 0) || chk_type_owns(mut c, aty, atn, atnode, atup)) && chk_cloned_early(c, c.loc_uid[rli]) {
+                                c_diag_error(mut c, "missing_type", str.concat("`", str.concat(c_sym_str(c, recv_sym), "` was cloned before it was known what it holds")), g_n_start[aval], g_n_end[aval], "give it a type where it is declared: `Vec[T]`")
+                            }
                             c.loc_velem[rli] = aty
                             c.fn_has_velem = 1
                             if atnode >= 1 && g_n_kind[atnode - 1] == NK_STRUCT {
@@ -9991,6 +10127,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                                     c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
                                     c.out_vec_elem_vals.push(atnode)
                                 }
+                            } else if atnode >= 1 {
+                                c.loc_velem_tnode[rli] = atnode
                             } else if aty == TY_FLOAT && c.loc_stmt_id[rli] >= 0 {
                                 c.out_f64_vecs.push(c.loc_stmt_id[rli])
                             } else if aty == TY_BOOL && c.loc_stmt_id[rli] >= 0 {
@@ -12687,6 +12825,8 @@ fn chk_merge_worker_outputs(c: ChkCtx) {
     while i + 1 < c.out_cl.len() { g_chk_closures.insert(c.out_cl[i], g_chk_closures.get_or(c.out_cl[i], 0) | c.out_cl[i + 1]); i += 2 }
     i = 0
     while i < c.out_copy.len() { g_chk_view_copy.insert(c.out_copy[i]); i += 1 }
+    for x in c.out_clone { g_chk_clones.push(x) }
+    if c.out_clone_runs != 0 { g_clone_runs = 1 }
     i = 0
     while i < c.out_f64_vecs.len() { g_chk_f64_vecs.insert(c.out_f64_vecs[i]); i += 1 }
     i = 0
@@ -13548,6 +13688,7 @@ pub fn check_module(mod_node: i64) -> i64 {
     }
 
     let tc2 = if prof { time.now_ns() } else { 0 }
+    chk_report_no_clone()
     if diag_error_count() == 0 { chk_run_prover(n_tasks, t_kind, t_nid, t_wt, total_wt) }
 
     if prof {

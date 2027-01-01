@@ -1216,6 +1216,16 @@ pub fn grace_sb_finish(sb: i64) -> i64 {
     rt_str_dup_n(data, len)
 }
 
+pub fn grace_sb_clone(sb: i64) -> i64 {
+    let len = grace_sb_len(sb)
+    let out = grace_sb_with_capacity(if len > 32 { len } else { 32 })
+    if len > 0 {
+        __mem.memcpy(__mem.load_i64(out), __mem.load_i64(sb), len)
+        __mem.store_i64(out + 8, len)
+    }
+    out
+}
+
 pub fn grace_sb_free(sb: i64) {
     if sb == 0 { return }
     let data = __mem.load_i64(sb + 0)
@@ -1539,6 +1549,20 @@ pub fn grace_strvec_join(v: i64, sep: i64) -> i64 {
         i += 1
     }
     __mem.store_u8(out + pos, 0)
+    out
+}
+
+pub fn grace_strvec_clone(v: i64) -> i64 {
+    let len = grace_strvec_len(v)
+    let out = grace_strvec_with_capacity(len)
+    let src = if len > 0 { __mem.load_i64(v) } else { 0 }
+    let dst = __mem.load_i64(out)
+    var i: i64 = 0
+    while i < len {
+        __mem.store_i64(dst + (i << 3), grace_str_dup(__mem.load_i64(src + (i << 3))))
+        i += 1
+    }
+    __mem.store_i64(out + 8, len)
     out
 }
 

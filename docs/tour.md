@@ -117,6 +117,21 @@ fn main() {
 }
 ```
 
+`let w = v` is another name for the same vector. `v.clone()` makes an independent copy, elements included:
+
+```grace
+fn main() {
+    let v: Vec[Vec[i64]] = [[1, 2], [3]]
+    var w = v.clone()
+    w[0][0] = 9
+    w.push([4])
+    assert v[0][0] == 1 && v.len() == 2
+    assert w[0][0] == 9 && w.len() == 3
+}
+```
+
+An element type that owns memory needs a `clone` for that, which `@derive(Clone)` writes for you: see [Copying a Value](./ownership.html#copying-a-value-with-clone).
+
 ## 3. Control Flow, Loops & `match`
 
 `if` is an expression. `for` iterates over half-open ranges (`0..n`), inclusive ranges (`0..=n`), or directly over `Vec`, `StrVec`, `Bytes`, `str`, and array literals. `match` supports integers, strings, ranges (`300..=399`), OR patterns (`200 | 201`), and `is` checks:

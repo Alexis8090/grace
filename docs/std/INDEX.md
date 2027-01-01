@@ -4,10 +4,10 @@
 |---|---:|---|
 | [`std.ann`](ann.md) | 48 | Grace Pure-Grace SIMD Approximate Nearest Neighbor & Vector Search Engine (`std.ann`). |
 | [`std.bigint`](bigint.md) | 53 | Grace Arbitrary-Precision Signed Integers (`std.bigint`). |
-| [`std.bits`](bits.md) | 43 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
+| [`std.bits`](bits.md) | 44 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
 | [`std.bytes`](bytes.md) | 5 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
 | [`std.cli`](cli.md) | 31 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
-| [`std.collections`](collections.md) | 130 | Grace High-Performance Zero-RC Collections (`std.collections`). |
+| [`std.collections`](collections.md) | 141 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
 | [`std.compress`](compress.md) | 29 | Grace Pure-Grace Compression & Checksum Suite (`std.compress`). |
 | [`std.crypto`](crypto.md) | 47 | Grace Zero-Dependency Cryptographic Suite (`std.crypto`). |
@@ -33,7 +33,7 @@
 | [`std.net`](net.md) | 55 | Grace Zero-Dependency Async Networking & OS Event Loop (`std.net`). |
 | [`std.ops`](ops.md) | 12 | Grace Standard Algebraic Operator Overloading Traits (`std.ops`). |
 | [`std.postgres`](postgres.md) | 395 | PostgreSQL client using the version 3 wire protocol over std.net and std.tls. |
-| [`std.prelude`](prelude.md) | 96 | Grace Standard Library Prelude (`std.prelude`). |
+| [`std.prelude`](prelude.md) | 102 | Grace Standard Library Prelude (`std.prelude`). |
 | [`std.prop`](prop.md) | 22 | Grace Property-Based Testing with Choice-Tape Shrinking (`std.prop`). |
 | [`std.rand`](rand.md) | 12 | Grace Fast Deterministic PRNG (`std.rand`). |
 | [`std.regex`](regex.md) | 19 | Grace Extended Regular Expressions (`std.regex`). |

@@ -1108,6 +1108,24 @@ pub fn grace_map_values(m: i64) -> i64 {
     v
 }
 
+/// A copy of table header `h` of `hsz` bytes together with its one block of control bytes and entries of `esz` bytes
+fn rt_swiss_clone(h: i64, hsz: i64, esz: i64) -> i64 {
+    let out = rt_clone_mem(h, hsz)
+    let ctrl = __mem.load_i64(h + 0)
+    if ctrl != 0 {
+        let off = __mem.load_i64(h + 8) - ctrl
+        let raw = rt_clone_mem(ctrl, off + __mem.load_i64(h + 16) * esz)
+        __mem.store_i64(out + 0, raw)
+        __mem.store_i64(out + 8, raw + off)
+    }
+    out
+}
+
+/// Also for `SecureMap`: the copy keeps the hash key, as the entries are placed by it.
+pub fn grace_map_clone(m: i64) -> i64 {
+    if m == 0 { grace_map_new() } else { rt_swiss_clone(m, 64, 16) }
+}
+
 pub fn grace_map_free(m: i64) {
     if m == 0 { return }
     let ctrl = __mem.load_i64(m + 0)
@@ -1347,6 +1365,10 @@ pub fn grace_set_values(s: i64) -> i64 {
     __mem.store_i64(v + 8, out_i)
     __mem.store_i64(v + 16, len)
     v
+}
+
+pub fn grace_set_clone(s: i64) -> i64 {
+    if s == 0 { grace_set_new() } else { rt_swiss_clone(s, 40, 8) }
 }
 
 pub fn grace_set_free(s: i64) {
@@ -1662,6 +1684,24 @@ pub fn grace_strmap_keys(m: i64) -> i64 {
     v
 }
 
+pub fn grace_strmap_clone(m: i64) -> i64 {
+    if m == 0 { return grace_strmap_new() }
+    let out = rt_swiss_clone(m, 40, 24)
+    let ctrl = __mem.load_i64(out + 0)
+    if ctrl == 0 { return out }
+    let entries = __mem.load_i64(out + 8)
+    let cap = __mem.load_i64(out + 16)
+    var i: i64 = 0
+    while i < cap {
+        if (__mem.load_u8(ctrl + i) & 0x80) == 0 {
+            let e = entries + i * 24
+            __mem.store_i64(e, rt_clone_mem(__mem.load_i64(e), __mem.load_i64(e + 16) + 1))
+        }
+        i += 1
+    }
+    out
+}
+
 pub fn grace_strmap_free(m: i64) {
     if m == 0 { return }
     grace_strmap_clear(m)
@@ -1866,6 +1906,24 @@ pub fn grace_dict_clear(d: i64) {
     }
     __mem.store_i64(d + 8, 0)
     __mem.store_i64(d + 24, 0)
+}
+
+pub fn grace_dict_clone(d: i64) -> i64 {
+    if d == 0 { return grace_dict_new() }
+    let out = rt_clone_mem(d, 32)
+    let cap = __mem.load_i64(d + 16)
+    let slots = rt_clone_mem(__mem.load_i64(d + 0), cap << 5)
+    __mem.store_i64(out + 0, slots)
+    var i: i64 = 0
+    while i < cap {
+        let sl = slots + (i << 5)
+        if __mem.load_u8(sl + 24) == 1 {
+            __mem.store_i64(sl + 0, grace_str_dup(__mem.load_i64(sl + 0)))
+            __mem.store_i64(sl + 8, grace_str_dup(__mem.load_i64(sl + 8)))
+        }
+        i += 1
+    }
+    out
 }
 
 pub fn grace_dict_free(d: i64) {

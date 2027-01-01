@@ -344,6 +344,19 @@ pub fn grace_buf_reserve(v: i64, extra: i64, elem_sz: i64) {
     __mem.store_i64(v, 16, new_cap)
 }
 
+/// A copy of the vector, whose buffer is exactly as large as it has to be. Owned elements are still shared with
+/// `v`: the caller clones them.
+pub fn grace_buf_clone(v: i64, elem_sz: i64) -> i64 {
+    let out = grace_alloc(GRACE_VEC_SZ)
+    let len = if v == 0 { 0 } else { __mem.load_i64(v, 8) }
+    if elem_sz == 8 { grace_vec_init_cap(out, len) } else { grace_buf_init_cap(out, len, elem_sz) }
+    if len > 0 {
+        __mem.memcpy(__mem.load_i64(out, 0), __mem.load_i64(v, 0), len * elem_sz)
+        __mem.store_i64(out, 8, len)
+    }
+    out
+}
+
 /// Takes element `i` out of the buffer. The elements after it move down by one.
 pub fn grace_buf_close(v: i64, i: i64, elem_sz: i64) {
     let last = __mem.load_i64(v, 8) - 1
@@ -980,6 +993,13 @@ pub fn grace_bitset_intersect_with(dst: i64, src: i64) {
     }
 }
 
+pub fn grace_bitset_clone(bs: i64) -> i64 {
+    if bs == 0 { return grace_bitset_new(0) }
+    let out = rt_clone_mem(bs, GRACE_BITSET_SZ)
+    __mem.store_i64(out, 0, rt_clone_mem(__mem.load_i64(bs, 0), __mem.load_i64(bs, 16) * 8))
+    out
+}
+
 pub fn grace_bitset_free(bs: i64) {
     if bs == 0 { return }
     grace_free(__mem.load_i64(bs, 0))
@@ -1111,6 +1131,13 @@ pub fn grace_deque_clear(d: i64) {
         __mem.store_i64(d, 8, 0)
         __mem.store_i64(d, 16, 0)
     }
+}
+
+pub fn grace_deque_clone(d: i64) -> i64 {
+    if d == 0 { return grace_deque_new() }
+    let out = rt_clone_mem(d, GRACE_DEQUE_SZ)
+    __mem.store_i64(out, 0, rt_clone_mem(__mem.load_i64(d, 0), (__mem.load_i64(d, 24) + 1) * 8))
+    out
 }
 
 pub fn grace_deque_free(d: i64) {
@@ -2017,6 +2044,14 @@ pub fn grace_heap_clear(h: i64) {
         __mem.store_i64(m, 48, 0)
         __mem.store_i64(m, 56, 0)
     }
+}
+
+pub fn grace_heap_clone(h: i64) -> i64 {
+    if h == 0 { return grace_heap_new() }
+    let out = rt_clone_mem(h, GRACE_HEAP_SZ)
+    __mem.store_i64(out, 0, rt_clone_mem(__mem.load_i64(h, 0), __mem.load_i64(h, 16) * 8))
+    __mem.store_i64(out, 48, rt_clone_mem(__mem.load_i64(h, 48), HEAP_META_SZ))
+    out
 }
 
 pub fn grace_heap_free(h: i64) {

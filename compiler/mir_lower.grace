@@ -16,7 +16,9 @@ use compiler.ast.*
 use compiler.lends.*
 use compiler.mir.*
 use compiler.mir_rpc.{mir_rpc_call, mir_rpc_register}
+use compiler.mono.{mono_plain_name}
 use compiler.native_std.*
+use compiler.relprove.{g_rp_b, RPB_OTHER}
 use compiler.native_target.{NATIVE_WEB}
 use compiler.parser.{g_link_platform}
 use compiler.view_dsl.*
@@ -356,6 +358,9 @@ static mut g_ml_struct_fref: HashMap        = 0 // (st_sym<<32)|fsym -> 1 if fie
 static mut g_ml_synth_drop_st: HashMap      = 0 // synthetic drop fn_sym -> st_sym
 static mut g_ml_decl_at: HashMap            = 0 // name -> 1 + the last entry for it in `g_ml_decls`
 static mut g_ml_decls: Vec[i64]             = 0 // (declaration, 1 + previous entry) for every name that is declared somewhere
+static mut g_ml_synth_clone: HashMap        = 0 // function that gives a copied struct or enum its own parts -> its type tag
+static mut g_ml_clone_parts: HashMap        = 0 // ... and the other way round: twice the struct or enum, + 1 for one that copies text as well
+static mut g_ml_clone_fn: HashMap           = 0 // struct or enum -> the `clone` somebody wrote for it
 static mut g_ml_own_drop: HashMap           = 0 // struct -> the `__drop` somebody wrote for it, which the synthetic one calls first
 static mut g_ml_struct_no_autodrop: HashMap = 0 // st_sym -> 1 if unsafe to auto-synthesize __drop
 
@@ -968,6 +973,8 @@ pub struct MlCtx {
     tk_borrowed: i64, // the function type encoded next returns something that it does not own
     al_pairs: Vec[i64], // `let w = v`: w, v
     own_slots: Vec[i64], // slots to clear on entry, since not every path fills them
+    clone_e: i64, // the `clone` call being lowered, for messages
+    clone_text: i64, // ... copies text as well
     elem_e: i64, // call taking an element out of a vector whose result ...
     elem_how: i64, // ... may stay in the buffer (1) or go to the stack (2)
     idx_is_byte: i64,
@@ -1186,6 +1193,8 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         al_pairs: Vec[i64].new(),
         own_slots: Vec[i64].new(),
         elem_e: -1,
+        clone_e: 0,
+        clone_text: 0,
         elem_how: 0,
         idx_is_byte: 0,
         su_kind: 0,
@@ -1387,6 +1396,8 @@ fn ml_ctx_stub() -> MlCtx {
         al_pairs: Vec[i64].new(),
         own_slots: Vec[i64].new(),
         elem_e: -1,
+        clone_e: 0,
+        clone_text: 0,
         elem_how: 0,
         idx_is_byte: 0,
         su_kind: 0,
@@ -1787,6 +1798,9 @@ fn ml_init() {
         g_ml_own_drop.clear()
         g_ml_decl_at.clear()
         g_ml_decls.clear()
+        g_ml_synth_clone.clear()
+        g_ml_clone_parts.clear()
+        g_ml_clone_fn.clear()
         g_ml_struct_no_autodrop.clear()
         g_ml_enum_decl.clear()
         g_ml_enum_list.clear()
@@ -1896,6 +1910,9 @@ fn ml_init() {
     g_ml_own_drop           = HashMap.with_capacity(32)
     g_ml_decl_at            = HashMap.with_capacity(1024)
     g_ml_decls              = Vec[i64].with_capacity(4096)
+    g_ml_synth_clone        = HashMap.with_capacity(8)
+    g_ml_clone_parts        = HashMap.with_capacity(8)
+    g_ml_clone_fn           = HashMap.with_capacity(8)
     g_ml_struct_no_autodrop = HashMap.with_capacity(32)
     g_ml_enum_decl       = HashMap.with_capacity(32)
     g_ml_enum_list       = Vec[i64].with_capacity(32)
@@ -5455,6 +5472,7 @@ fn ml_infer_expr_velem(mut ml: MlCtx, e: i64) -> i64 {
         let r: i64 = g_n_i0[e]
         let msym: i64 = g_n_sym0[e]
         if ml_takes_elem(msym) && lk_is_any_vec(ml_infer_expr_kind(mut ml, r)) { return ml_ve_ve(mut ml, ml_infer_expr_velem(mut ml, r)) }
+        if msym == SYM_CLONE && ml_is_clone(mut ml, e) { return ml_infer_expr_velem(mut ml, r) }
         if r >= 0 && g_n_kind[r] == NK_INDEX {
             let ve = ml_velem_from_ctor_recv(mut ml, r)
             if ve != 0 && (msym == SYM_NEW || msym == SYM_WITH_CAPACITY || msym == SYM_ZEROED) {
@@ -5648,6 +5666,7 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
         let r: i64 = g_n_i0[e]
         let msym: i64 = g_n_sym0[e]
         if ml_takes_elem(msym) && lk_is_any_vec(ml_infer_expr_kind(mut ml, r)) { return ml_ve_tag(mut ml, ml_infer_expr_velem(mut ml, r)) }
+        if msym == SYM_CLONE && ml_is_clone(mut ml, e) { return ml_infer_expr_type_tag(mut ml, r) }
         if ast_clen(e) == 1 && ml_infer_expr_kind(mut ml, r) == LK_ARENA && str.eq(ml_sym_str(ml, msym), "alloc") {
             return ml_infer_expr_type_tag(mut ml, g_n_i0[ast_child(e, 0)])
         }
@@ -5846,6 +5865,7 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
     if k == NK_METHOD_CALL && ml_takes_elem(g_n_sym0[e]) && lk_is_any_vec(ml_infer_expr_kind(mut ml, g_n_i0[e])) {
         return ml_ve_tk(mut ml, ml_infer_expr_velem(mut ml, g_n_i0[e]))
     }
+    if k == NK_METHOD_CALL && g_n_sym0[e] == SYM_CLONE && ml_is_clone(mut ml, e) { return ml_infer_expr_tkinds(mut ml, g_n_i0[e]) }
     if k == NK_PATH {
         let sym: i64 = g_n_sym0[e]
         let lidx = ml_loc_find_sym(mut ml, sym)
@@ -6684,6 +6704,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             }
         }
         let rk = ml_infer_expr_kind(mut ml, r)
+        if msym == SYM_CLONE && ml_is_clone(mut ml, e) { return ml_clone_kind(mut ml, r, rk) }
         if rk >= LK_UI_APP && rk <= LK_UI_ROUTE_CTX {
             let usym = ml_ui_sym_id(mut ml, rk, msym)
             let decl = if usym > 0 { g_ml_ui_methods.get_or(usym, -1) } else { -1 }
@@ -7619,7 +7640,8 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
         if init_e >= 0 {
             let by_ref = g_n_i2[id] != 0 || (g_n_i0[id] >= 0 && g_n_kind[g_n_i0[id]] == NK_TY_REF)
             if lsym > 0 && lsym != SYM_UNDERSCORE && g_n_kind[init_e] == NK_PATH {
-                if by_ref || (g_n_i3[id] >= 0 && g_n_kind[g_n_i3[id]] != NK_PAT_IDENT) { ml_ret_var_mark(mut ml, g_n_sym0[init_e]) }
+                if ml_own_on(ml) && (by_ref || (g_n_i3[id] >= 0 && g_n_kind[g_n_i3[id]] != NK_PAT_IDENT)) { ml_no_unbox_mark(mut ml, g_n_sym0[init_e]) }
+                else if by_ref || (g_n_i3[id] >= 0 && g_n_kind[g_n_i3[id]] != NK_PAT_IDENT) { ml_ret_var_mark(mut ml, g_n_sym0[init_e]) }
                 else { ml.al_pairs.push(lsym); ml.al_pairs.push(g_n_sym0[init_e]) }
             }
             let fsym: i64 = if g_n_kind[init_e] == NK_FIELD_ACCESS { g_n_sym0[init_e] } else { 0 }
@@ -12803,7 +12825,8 @@ fn ml_queue_fn_sym(mut ml: MlCtx, mut m: MirMod, name_sym: i64) -> i64 {
     let f = g_ml_defined_fns.get_or(sym, -1)
     let synth_st = if f < 0 { g_ml_synth_drop_st.get_or(sym, 0) } else { 0 }
     let synth_en = if f < 0 && synth_st <= 0 { g_ml_synth_drop_en.get_or(sym, 0) } else { 0 }
-    if f < 0 && synth_st <= 0 && synth_en <= 0 { return -1 }
+    let synth_cl = f < 0 && synth_st <= 0 && synth_en <= 0 && g_ml_synth_clone.contains(sym)
+    if f < 0 && synth_st <= 0 && synth_en <= 0 && !synth_cl { return -1 }
     if ml.is_par != 0 {
         let seq = ml.cur_pfn_seq
         ml.cur_pfn_seq = seq + 1
@@ -12826,11 +12849,11 @@ fn ml_queue_fn_sym(mut ml: MlCtx, mut m: MirMod, name_sym: i64) -> i64 {
         if sym != name_sym { ml.pend_fn_map.insert(name_sym, tag) }
         return tag
     }
-    if synth_st > 0 || synth_en > 0 {
+    if synth_st > 0 || synth_en > 0 || synth_cl {
         let fid = mir_add_fn(mut m, ml_sym_str(ml, sym), 1, MT_VOID, 0)
         ml_sync_fid_vecs(fid)
         g_ml_fid_sym[fid] = sym
-        g_ml_fid_ast[fid] = if synth_st > 0 { -2 } else { -3 }
+        g_ml_fid_ast[fid] = if synth_st > 0 { -2 } else if synth_en > 0 { -3 } else { -4 }
         g_ml_fid_pmty_off[fid] = -1
         g_ml_fid_pcount[fid] = 1
         g_ml_fid_flags[fid] = 0
@@ -13431,6 +13454,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
         if g_fn_lends.contains(g_ml_defined_fns.get_or(sym, -1)) || g_chk_ret_view.contains(g_ml_defined_fns.get_or(sym, -1)) { g_ml_fn_ret_borrowed.insert(sym, 1) }
     }
     ml_prescan_synth_drops(mut ml, root)
+    ml_prescan_clones(mut ml)
 }
 
 // Whether the checker found that the local or field `e` gives its value to a new owner here
@@ -13626,15 +13650,34 @@ fn ml_prescan_synth_drops(mut ml: MlCtx, root: i64) {
     }
 }
 
+// The last payload of variant `v` that is of enum `en_sym` itself, or -1
+fn ml_last_self_payload(mut ml: MlCtx, v: i64, en_sym: i64, mid: i64) -> i64 {
+    var i: i64 = ast_clen(v) - 1
+    while i >= 0 {
+        let ty = g_n_i0[ast_child(v, i)]
+        if ty >= 0 && g_n_kind[ty] != NK_TY_REF && ml_resolve_type_tag_in(mut ml, ty, mid) == 0 - en_sym { break }
+        i -= 1
+    }
+    i
+}
+
 fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64) {
     ml_begin_fn(mut ml, mut m, fid)
-    let raw_v = mir_new_vreg(mut m, MT_I64)
-    ml.alloca_anchor = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_I64, 0, raw_v, -1, -1, -1, 0)
+    let arg = mir_new_vreg(mut m, MT_I64)
+    ml.alloca_anchor = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_I64, 0, arg, -1, -1, -1, 0)
     let edecl = g_ml_enum_decl.get_or(en_sym, -1)
     if edecl >= 0 {
         let emid = g_n_mod[edecl]
         ml.cur_mod = emid
         let niche = g_ml_enum_niche.get_or(en_sym, 0)
+        // A loop instead of a call for the last payload of the same type, as a list may be too long for the stack
+        let cur = ml_alloc_slot(mut ml, mut m, 8, 8)
+        ml_store_slot(mut ml, mut m, cur, MT_I64, 0, arg)
+        let head_bb = mir_add_bb(mut m, fid)
+        ml_emit_jmp(mut ml, mut m, head_bb)
+        ml_switch_bb(mut ml, head_bb)
+        let raw_v = ml_load_slot(mut ml, mut m, cur, MT_I64, 0)
+        ml_store_slot(mut ml, mut m, cur, MT_I64, 0, ml_const_i64(mut ml, mut m, 0))
         let done_bb = mir_add_bb(mut m, fid)
         let z = ml_const_i64(mut ml, mut m, 0)
         if niche == 2 {
@@ -13662,15 +13705,16 @@ fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64)
             ml_switch_bb(mut ml, drop_bb)
             let v1 = ast_child(edecl, 1)
             let np = ast_clen(v1)
+            let again = ml_last_self_payload(mut ml, v1, en_sym, emid)
             var pi: i64 = np - 1
             while pi >= 0 {
                 let pty = g_n_i0[ast_child(v1, pi)]
-                if pty >= 0 && g_n_kind[pty] != NK_TY_REF {
+                if pi != again && pty >= 0 && g_n_kind[pty] != NK_TY_REF {
                     let fk = ml_infer_type_node_kind(mut ml, pty)
                     let fst = ml_resolve_type_tag_in(mut ml, pty, emid)
                     var sub_sfn: i64 = 0
                     if fst > 0 { sub_sfn = g_ml_struct_drop_fn.get_or(fst, 0) }
-                    else if fst < 0 && (0 - fst) != en_sym {
+                    else if fst < 0 {
                         let ef = g_ml_enum_drop_fn.get_or(0 - fst, 0)
                         if ef > 0 { sub_sfn = 0 - ef }
                     }
@@ -13684,8 +13728,9 @@ fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64)
                 }
                 pi -= 1
             }
+            if again >= 0 { ml_store_slot(mut ml, mut m, cur, MT_I64, 0, ml_emit_field_load(mut ml, mut m, raw_v, again * 8, FT_I64, LK_SCALAR)) }
             let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_FREE, MT_VOID, ml_ensure_ty(mut ml, mut m, raw_v, MT_PTR))
-            ml_emit_jmp(mut ml, mut m, done_bb)
+            ml_emit_jmp(mut ml, mut m, if again >= 0 { head_bb } else { done_bb })
         } else {
             let not_zero = mir_add_bb(mut m, fid)
             let boxed_bb = mir_add_bb(mut m, fid)
@@ -13712,7 +13757,7 @@ fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64)
                             let fst = ml_resolve_type_tag_in(mut ml, pty, emid)
                             if (ml_drop_sym_id(fk) > 0 && fk != LK_OWNED_STR) ||
                                 (fst > 0 && g_ml_struct_drop_fn.contains(fst)) ||
-                                (fst < 0 && (0 - fst) != en_sym && g_ml_enum_drop_fn.contains(0 - fst)) ||
+                                (fst < 0 && g_ml_enum_drop_fn.contains(0 - fst)) ||
                                     (fk == LK_TUPLE && ml_tk_drops(mut ml, ml_type_detail(mut ml, pty, emid, fk)))
                             {
                                 has_d = true; break
@@ -13725,15 +13770,16 @@ fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64)
                         let nxt_bb = mir_add_bb(mut m, fid)
                         ml_emit_br_icmp(mut ml, mut m, CC_EQ, tag, ml_const_i64(mut ml, mut m, vi), hit_bb, nxt_bb)
                         ml_switch_bb(mut ml, hit_bb)
+                        let again = ml_last_self_payload(mut ml, vnode, en_sym, emid)
                         pi = np - 1
                         while pi >= 0 {
                             let pty = g_n_i0[ast_child(vnode, pi)]
-                            if pty >= 0 && g_n_kind[pty] != NK_TY_REF {
+                            if pi != again && pty >= 0 && g_n_kind[pty] != NK_TY_REF {
                                 let fk = ml_infer_type_node_kind(mut ml, pty)
                                 let fst = ml_resolve_type_tag_in(mut ml, pty, emid)
                                 var sub_sfn: i64 = 0
                                 if fst > 0 { sub_sfn = g_ml_struct_drop_fn.get_or(fst, 0) }
-                                else if fst < 0 && (0 - fst) != en_sym {
+                                else if fst < 0 {
                                     let ef = g_ml_enum_drop_fn.get_or(0 - fst, 0)
                                     if ef > 0 { sub_sfn = 0 - ef }
                                 }
@@ -13747,7 +13793,11 @@ fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64)
                             }
                             pi -= 1
                         }
-                        ml_emit_jmp(mut ml, mut m, free_bb)
+                        if again >= 0 {
+                            ml_store_slot(mut ml, mut m, cur, MT_I64, 0, ml_emit_field_load(mut ml, mut m, raw_v, (again + 1) * 8, FT_I64, LK_SCALAR))
+                            let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_FREE, MT_VOID, ml_ensure_ty(mut ml, mut m, raw_v, MT_PTR))
+                            ml_emit_jmp(mut ml, mut m, head_bb)
+                        } else { ml_emit_jmp(mut ml, mut m, free_bb) }
                         ml_switch_bb(mut ml, nxt_bb)
                     }
                 }
@@ -13764,13 +13814,41 @@ fn ml_lower_synth_enum_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, en_sym: i64)
     ml_finalize_fn_blocks(mut ml, mut m, fid)
 }
 
+// The struct that a value of enum `en_sym` is the address of, when it is not 0 for the variant without one. Or 0.
+fn ml_niche_struct(mut ml: MlCtx, en_sym: i64) -> i64 {
+    if g_ml_enum_niche.get_or(en_sym, 0) != 2 { return 0 }
+    let decl = g_ml_enum_decl.get_or(en_sym, -1)
+    if decl < 0 { return 0 }
+    let tag = ml_resolve_type_tag_in(mut ml, g_n_i0[ast_child(ast_child(decl, 1), 0)], g_n_mod[decl])
+    if tag > 0 { tag } else { 0 }
+}
+
 fn ml_lower_synth_struct_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, st_sym: i64) {
     ml_begin_fn(mut ml, mut m, fid)
-    let self_v = mir_new_vreg(mut m, MT_PTR)
-    ml.alloca_anchor = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_PTR, 0, self_v, -1, -1, -1, 0)
+    let arg = mir_new_vreg(mut m, MT_PTR)
+    ml.alloca_anchor = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_PTR, 0, arg, -1, -1, -1, 0)
     let decl = g_ml_struct_decl.get_or(st_sym, -1)
     let own = g_ml_own_drop.get_or(st_sym, 0)
     let own_body: i64 = if own > 0 { g_n_i2[g_ml_defined_fns.get_or(own, -1)] } else { -1 }
+    // As for enums, a loop for the last field that leads to another one of these. The caller frees the first.
+    var again: i64 = if decl >= 0 { ast_clen(decl) - 1 } else { -1 }
+    while again >= 0 {
+        let fsym: i64 = g_n_sym0[ast_child(decl, again)]
+        let key = ml_pack2(st_sym, fsym)
+        let fst = g_ml_struct_fstype.get_or(key, 0)
+        if (fst == st_sym || (fst < 0 && ml_niche_struct(mut ml, 0 - fst) == st_sym)) && !g_ml_struct_fref.contains(key) &&
+            !g_ml_struct_f_inline_st.contains(key) && !g_ml_struct_f_arr_len.contains(key) && !(own > 0 && ast_frees(own_body, fsym)) { break }
+        again -= 1
+    }
+    let cur = if again >= 0 { ml_alloc_slot(mut ml, mut m, 8, 8) } else { -1 }
+    let head_bb = if again >= 0 { mir_add_bb(mut m, fid) } else { -1 }
+    if again >= 0 {
+        ml_store_slot(mut ml, mut m, cur, MT_PTR, 0, arg)
+        ml_emit_jmp(mut ml, mut m, head_bb)
+        ml_switch_bb(mut ml, head_bb)
+    }
+    let self_v = if again >= 0 { ml_load_slot(mut ml, mut m, cur, MT_PTR, 0) } else { arg }
+    if again >= 0 { ml_store_slot(mut ml, mut m, cur, MT_PTR, 0, ml_zero_val(mut ml, mut m, MT_PTR, 0)) }
     if own > 0 { let _ = ml_emit_rt_call1(mut ml, mut m, own, MT_VOID, self_v) }
     if decl >= 0 {
         ml.cur_mod = g_n_mod[decl]
@@ -13778,11 +13856,11 @@ fn ml_lower_synth_struct_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, st_sym: i6
         while fi >= 0 {
             let fsym: i64 = g_n_sym0[ast_child(decl, fi)]
             let key = ml_pack2(st_sym, fsym)
-            if !g_ml_struct_fref.contains(key) && !g_ml_struct_f_inline_st.contains(key) && !g_ml_struct_f_arr_len.contains(key) && !(own > 0 && ast_frees(own_body, fsym)) {
+            if fi != again && !g_ml_struct_fref.contains(key) && !g_ml_struct_f_inline_st.contains(key) && !g_ml_struct_f_arr_len.contains(key) && !(own > 0 && ast_frees(own_body, fsym)) {
                 let fk = g_ml_struct_fkind.get_or(key, LK_SCALAR)
                 let fst = g_ml_struct_fstype.get_or(key, 0)
                 var sub_sfn: i64 = 0
-                if fst > 0 && fst != st_sym { sub_sfn = g_ml_struct_drop_fn.get_or(fst, 0) }
+                if fst > 0 { sub_sfn = g_ml_struct_drop_fn.get_or(fst, 0) }
                 else if fst < 0 {
                     let ef = g_ml_enum_drop_fn.get_or(0 - fst, 0)
                     if ef > 0 { sub_sfn = 0 - ef }
@@ -13800,8 +13878,368 @@ fn ml_lower_synth_struct_drop(mut ml: MlCtx, mut m: MirMod, fid: i64, st_sym: i6
             fi -= 1
         }
     }
+    if again >= 0 {
+        let off = g_ml_struct_foff.get_or(ml_pack2(st_sym, g_n_sym0[ast_child(decl, again)]), 0)
+        let z = ml_const_i64(mut ml, mut m, 0)
+        let next = ml_emit_field_load(mut ml, mut m, self_v, off, FT_I64, LK_SCALAR)
+        ml_emit_field_store(mut ml, mut m, self_v, off, FT_I64, z)
+        ml_store_slot(mut ml, mut m, cur, MT_PTR, 0, ml_ensure_ty(mut ml, mut m, next, MT_PTR))
+        let free_bb = mir_add_bb(mut m, fid)
+        let freed_bb = mir_add_bb(mut m, fid)
+        let done_bb = mir_add_bb(mut m, fid)
+        ml_emit_br_icmp(mut ml, mut m, CC_NE, self_v, arg, free_bb, freed_bb)
+        ml_switch_bb(mut ml, free_bb)
+        let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_FREE, MT_VOID, self_v)
+        ml_emit_jmp(mut ml, mut m, freed_bb)
+        ml_switch_bb(mut ml, freed_bb)
+        ml_emit_br_icmp(mut ml, mut m, CC_NE, next, z, head_bb, done_bb)
+        ml_switch_bb(mut ml, done_bb)
+    }
     let _ = mir_emit(mut m, ml.cur_bb, MOP_RET, MT_VOID, 0, -1, -1, -1, -1, 0)
     ml_finalize_fn_blocks(mut ml, mut m, fid)
+}
+
+// ===========================================================================
+// 9b. `.clone()` of types without a method of that name
+// ===========================================================================
+
+// A copy starts as the same bytes. Then `ml_emit_clone_word` gives it its own version of each word that two owners,
+// or two names, must not share: what has a destructor, and what can be changed in place. Structs and enums get a
+// function for that (`g_ml_synth_clone`), as they may contain themselves. A derived `clone` has the same result,
+// so only one that was written by hand (`g_ml_clone_fn`) is called.
+//
+// Text in a vector is shared with the copy, as it is never freed. A struct may have been given text that somebody
+// else frees, so `p.clone()` copies that too (`ml.clone_text`).
+fn ml_prescan_clones(mut ml: MlCtx) {
+    if g_ast_has_clone == 0 { return }
+    let suffix = ml_intern_local(mut ml, "_clone_parts")
+    let suffix_text = ml_intern_local(mut ml, "_clone_all")
+    for i in 0..g_ml_struct_list.len() + g_ml_enum_list.len() {
+        let is_st = i < g_ml_struct_list.len()
+        let st: i64 = if is_st { g_ml_struct_list[i] } else { g_ml_enum_list[i - g_ml_struct_list.len()] }
+        let decl = if is_st { g_ml_struct_decl.get_or(st, -1) } else { g_ml_enum_decl.get_or(st, -1) }
+        if decl < 0 || ast_clen(decl) == 0 { continue }
+        var f = g_ml_impl_mth.get_or(ml_pack2(st, SYM_CLONE), 0)
+        if f == 0 && g_enum_clone.contains(decl) { let n = g_enum_clone.get_or(decl, 0); f = ml_mod_mangle_sym(mut ml, g_n_mod[n], g_n_sym0[n]) }
+        let n = if f > 0 { g_ml_defined_fns.get_or(f, -1) } else { -1 }
+        let derived = n >= 0 && g_n_mod[n] == g_n_mod[decl] && ((g_n_start[n] == g_n_start[decl] && g_n_end[n] == g_n_end[decl]) || g_mod_key.get(g_n_mod[n]) == "std.prelude")
+        if n >= 0 && !derived { g_ml_clone_fn.insert(st, f) }
+        for text in 0..2 {
+            let sym = ml_sym_concat_und(mut ml, st, if text == 1 { suffix_text } else { suffix })
+            g_ml_synth_clone.insert(sym, if is_st { st } else { 0 - st })
+            g_ml_clone_parts.insert(st * 2 + text, sym)
+            g_ml_fn_ret_mtys.insert(sym, MT_VOID)
+            g_ml_fn_param_count.insert(sym, 1)
+        }
+    }
+}
+
+// The runtime function that copies a builtin value of kind `lk`, or ""
+fn ml_clone_rt(lk: i64) -> str {
+    if lk == LK_STRVEC { return "grace_strvec_clone" }
+    if lk == LK_SB { return "grace_sb_clone" }
+    if lk == LK_HASHMAP { return "grace_map_clone" }
+    if lk == LK_HASHSET { return "grace_set_clone" }
+    if lk == LK_STRMAP { return "grace_strmap_clone" }
+    if lk == LK_DICT { return "grace_dict_clone" }
+    if lk == LK_DEQUE { return "grace_deque_clone" }
+    if lk == LK_HEAP { return "grace_heap_clone" }
+    if lk == LK_BITSET { return "grace_bitset_clone" }
+    ""
+}
+
+// Whether a word of kind `lk`, type tag `tag` and detail `det` (see `ml_expr_detail`) cannot simply be shared
+fn ml_clone_need(mut ml: MlCtx, lk: i64, tag: i64, det: i64) -> bool {
+    if tag > 0 { return true }
+    // What an enum holds is never changed in place, unless it is a struct or a container
+    if tag < 0 { return ml_enum_drop_sym_id(0 - tag) > 0 || ml_clone_inner(mut ml, tag) }
+    if lk_is_str(lk) { ml.clone_text != 0 } else { lk == LK_TUPLE || ml_drop_sym_id(lk) > 0 }
+}
+
+// The same for the parts of a struct or enum
+fn ml_clone_inner(mut ml: MlCtx, tag: i64) -> bool {
+    var seen = Vec[i64].new()
+    ml_clone_find(mut ml, tag, mut seen)
+}
+
+fn ml_clone_find(mut ml: MlCtx, tag: i64, mut seen: Vec[i64]) -> bool {
+    let st = if tag > 0 { tag } else { 0 - tag }
+    if g_ml_clone_fn.contains(st) { return true }
+    for s in seen { if s == st { return false } }
+    seen.push(st)
+    let smod = ml.cur_mod
+    let decl = if tag > 0 { g_ml_struct_decl.get_or(st, -1) } else { g_ml_enum_decl.get_or(st, -1) }
+    if decl < 0 || (tag > 0 && g_ml_struct_is_copy.contains(st)) { return false }
+    ml.cur_mod = g_n_mod[decl]
+    var res = false
+    for i in 0..ast_clen(decl) {
+        let ch = ast_child(decl, i)
+        if tag > 0 {
+            let key = ml_pack2(st, g_n_sym0[ch])
+            if ml_clone_skips(key) { continue }
+            let fst = g_ml_struct_fstype.get_or(key, 0)
+            res = if fst < 0 && ml_enum_drop_sym_id(0 - fst) <= 0 { ml_clone_find(mut ml, fst, mut seen) } else { ml_clone_need(mut ml, ml_clone_field_lk(mut ml, st, ch), fst, 0) }
+        } else {
+            for j in 0..ast_clen(ch) {
+                let pty: i64 = g_n_i0[ast_child(ch, j)]
+                if res || pty < 0 || g_n_kind[pty] == NK_TY_REF { continue }
+                let pt = ml_resolve_type_tag_in(mut ml, pty, ml.cur_mod)
+                res = if pt < 0 && ml_enum_drop_sym_id(0 - pt) <= 0 { ml_clone_find(mut ml, pt, mut seen) } else { ml_clone_need(mut ml, ml_infer_type_node_kind(mut ml, pty), pt, 0) }
+            }
+        }
+        if res { break }
+    }
+    ml.cur_mod = smod
+    res
+}
+
+// Fields that are part of the struct's own bytes, or only point at something
+fn ml_clone_skips(key: i64) -> bool { g_ml_struct_fref.contains(key) || g_ml_struct_f_inline_st.contains(key) || g_ml_struct_f_arr_len.contains(key) }
+
+// The kind of field `f` of struct `st`. A `[T; N]` of numbers is a vector with eight bytes for each.
+fn ml_clone_field_lk(mut ml: MlCtx, st: i64, f: i64) -> i64 {
+    let ty = ml_unwrap_type_alias(mut ml, g_n_i0[f])
+    if g_n_kind[ty] == NK_TY_ARRAY {
+        let fl = ml_sym_flags(ml, if g_n_kind[g_n_i0[ty]] == NK_TY_PATH { g_n_sym1[g_n_i0[ty]] } else { 0 })
+        return if (fl & (SYMF_PRIM_INT | SYMF_PRIM_FLOAT)) != 0 { LK_VEC } else { LK_SCALAR }
+    }
+    g_ml_struct_fkind.get_or(ml_pack2(st, g_n_sym0[f]), LK_SCALAR)
+}
+
+// Replaces the word at `p + off` by its clone
+fn ml_emit_clone_word(mut ml: MlCtx, mut m: MirMod, p: i64, off: i64, lk: i64, tag: i64, det: i64) {
+    if ml.terminated != 0 || !ml_clone_need(mut ml, lk, tag, det) { return }
+    let v = ml_emit_clone_val(mut ml, mut m, ml_emit_field_load(mut ml, mut m, p, off, FT_I64, LK_SCALAR), lk, tag, det)
+    ml_emit_field_store(mut ml, mut m, p, off, FT_I64, ml_ensure_ty(mut ml, mut m, v, MT_I64))
+}
+
+// A new box of `size` bytes with what is at `p`. What has a destructor is freed by it, so that goes on the heap.
+fn ml_emit_clone_box(mut ml: MlCtx, mut m: MirMod, p: i64, size: i64, drops: bool) -> i64 {
+    let box = if drops { ml_emit_rt_call1(mut ml, mut m, ML_RT_ALLOC, MT_PTR, ml_const_i64(mut ml, mut m, size)) } else { ml_emit_alloc_struct(mut ml, mut m, size) }
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, box, ml_ensure_ty(mut ml, mut m, p, MT_PTR), ml_const_i64(mut ml, mut m, size), 0)
+    box
+}
+
+// A copy of `v` that nobody else owns
+fn ml_emit_clone_val(mut ml: MlCtx, mut m: MirMod, v: i64, lk: i64, tag: i64, det: i64) -> i64 {
+    if ml.terminated != 0 || !ml_clone_need(mut ml, lk, tag, det) { return v }
+    let p = ml_ensure_ty(mut ml, mut m, v, MT_PTR)
+    if tag == 0 && lk_is_any_vec(lk) {
+        let out = ml_emit_rt_call2(mut ml, mut m, ml_intern_local(mut ml, "grace_buf_clone"), MT_PTR, p, ml_const_i64(mut ml, mut m, ml_velem_size(det)))
+        let text = ml.clone_text
+        ml.clone_text = 0
+        ml_emit_clone_elems(mut ml, mut m, out, det)
+        ml.clone_text = text
+        return out
+    }
+    if tag == 0 && lk_is_bytes(lk) { return ml_emit_rt_call2(mut ml, mut m, ml_intern_local(mut ml, "grace_buf_clone"), MT_PTR, p, ml_const_i64(mut ml, mut m, 1)) }
+    if lk_is_str(lk) { return ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, p) }
+    if tag == 0 && lk != LK_TUPLE {
+        let f = ml_clone_rt(lk)
+        if str.len(f) == 0 { ml_no_clone(mut ml, 0); return p }
+        return ml_emit_rt_call1(mut ml, mut m, ml_intern_local(mut ml, f), MT_PTR, p)
+    }
+    let st = if tag > 0 { tag } else { 0 - tag }
+    let f = g_ml_clone_fn.get_or(st, 0)
+    if f > 0 { return ml_emit_rt_call1(mut ml, mut m, f, if tag > 0 { MT_PTR } else { MT_I64 }, v) }
+    if tag != 0 && !ml_has_clone(ml, tag) { ml_no_clone(mut ml, tag); return v }
+    let slot = ml_alloc_slot(mut ml, mut m, 8, 8)
+    ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, p)
+    if tag < 0 {
+        let _ = ml_emit_rt_call1(mut ml, mut m, g_ml_clone_parts.get_or(st * 2 + ml.clone_text, 0), MT_VOID, slot)
+        return ml_load_slot(mut ml, mut m, slot, MT_I64, 0)
+    }
+    let some = mir_add_bb(mut m, ml.fid)
+    let none = mir_add_bb(mut m, ml.fid)
+    ml_emit_br_icmp(mut ml, mut m, CC_NE, p, ml_const_i64(mut ml, mut m, 0), some, none)
+    ml_switch_bb(mut ml, some)
+    if tag > 0 {
+        let box = ml_emit_clone_box(mut ml, mut m, p, g_ml_struct_size.get_or(st, 8), ml_struct_drop_sym_id(mut ml, st) > 0)
+        ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, box)
+        if ml_clone_inner(mut ml, tag) { let _ = ml_emit_rt_call1(mut ml, mut m, g_ml_clone_parts.get_or(st * 2 + ml.clone_text, 0), MT_VOID, box) }
+    } else {
+        let tks = ml_sym_str(ml, det)
+        let n = ml_tk_len(tks)
+        let box = ml_emit_clone_box(mut ml, mut m, p, n * 8, false)
+        ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, box)
+        for i in 0..n {
+            if ml_tkinds_elem_num(tks, i, 38) != 0 { continue }
+            let elk = ml_tkinds_elem_lk(tks, i, LK_SCALAR)
+            ml_emit_clone_word(mut ml, mut m, box, i * 8, elk, ml_tkinds_elem_num(tks, i, 36), if elk == LK_TUPLE { ml_tkinds_elem_sub(mut ml, tks, i) } else { ml_tkinds_elem_num(tks, i, 64) })
+        }
+    }
+    ml_emit_jmp(mut ml, mut m, none)
+    ml_switch_bb(mut ml, none)
+    ml_load_slot(mut ml, mut m, slot, MT_PTR, 0)
+}
+
+// Vector `v` is a copy of another one, byte for byte. Gives it elements of its own.
+fn ml_emit_clone_elems(mut ml: MlCtx, mut m: MirMod, v: i64, ve: i64) {
+    let inl = ml_velem_is_struct(ve)
+    let lk = ml_ve_lk(mut ml, ve)
+    let tag = ml_ve_tag(mut ml, ve)
+    let det = ml_ve_detail(mut ml, ve)
+    if ml.terminated != 0 || (inl && !ml_clone_inner(mut ml, tag)) || (!inl && (ve < VE_NODE || !ml_clone_need(mut ml, lk, tag, det))) { return }
+    if tag != 0 && !ml_has_clone(ml, tag) { ml_no_clone(mut ml, tag); return }
+    let size = ml_velem_size(ve)
+    let len = ml_emit_field_load(mut ml, mut m, v, 8, FT_I64, LK_SCALAR)
+    let data = ml_load_slot(mut ml, mut m, v, MT_PTR, 0)
+    let ctr = ml_alloc_slot(mut ml, mut m, 8, 8)
+    ml_store_slot(mut ml, mut m, ctr, MT_I64, 0, ml_const_i64(mut ml, mut m, 0))
+    let head = mir_add_bb(mut m, ml.fid)
+    let body = mir_add_bb(mut m, ml.fid)
+    let done = mir_add_bb(mut m, ml.fid)
+    ml_emit_jmp(mut ml, mut m, head)
+    ml_switch_bb(mut ml, head)
+    let i = ml_load_slot(mut ml, mut m, ctr, MT_I64, 0)
+    ml_emit_br_icmp(mut ml, mut m, CC_SLT, i, len, body, done)
+    ml_switch_bb(mut ml, body)
+    let ep = mir_new_vreg(mut m, MT_PTR)
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_LEA, MT_PTR, 0, ep, data, ml_emit_arith_op(mut ml, mut m, BOP_MUL, i, ml_const_i64(mut ml, mut m, size)), 1, 0)
+    let f = if inl { g_ml_clone_fn.get_or(tag, 0) } else { 0 }
+    if f > 0 {
+        let box = ml_emit_rt_call1(mut ml, mut m, f, MT_PTR, ep)
+        let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, ep, box, ml_const_i64(mut ml, mut m, size), 0)
+        if ml_struct_drop_sym_id(mut ml, tag) > 0 { ml_emit_free_box(mut ml, mut m, box) }
+    } else if inl {
+        let _ = ml_emit_rt_call1(mut ml, mut m, g_ml_clone_parts.get_or(tag * 2, 0), MT_VOID, ep)
+    } else {
+        ml_emit_clone_word(mut ml, mut m, ep, 0, lk, tag, det)
+    }
+    ml_store_slot(mut ml, mut m, ctr, MT_I64, 0, ml_emit_arith_op(mut ml, mut m, BOP_ADD, i, ml_const_i64(mut ml, mut m, 1)))
+    ml_emit_jmp(mut ml, mut m, head)
+    ml_switch_bb(mut ml, done)
+}
+
+// Whether a struct or enum may be copied: it owns nothing, or somebody said how with `clone` or `@derive(Clone)`
+fn ml_has_clone(ml: MlCtx, tag: i64) -> bool {
+    let st = if tag > 0 { tag } else { 0 - tag }
+    let drops = if tag > 0 { g_ml_struct_drop_fn.contains(st) } else { g_ml_enum_drop_fn.contains(st) }
+    !drops || g_ml_impl_mth.contains(ml_pack2(st, SYM_CLONE)) || g_enum_clone.contains(if tag > 0 { -1 } else { g_ml_enum_decl.get_or(st, -1) })
+}
+
+// The checker may not have known what the elements are
+fn ml_no_clone(mut ml: MlCtx, tag: i64) {
+    let decl = if tag > 0 { g_ml_struct_decl.get_or(tag, -1) } else { g_ml_enum_decl.get_or(0 - tag, -1) }
+    let n = if decl >= 0 { mono_plain_name(g_n_sym0[decl]) } else { "this builtin type" }
+    ml_diag_error(mut ml, "missing_clone", str.concat("cannot clone this: `", str.concat(n, "` owns something and has no `clone`")), g_n_start[ml.clone_e], g_n_end[ml.clone_e],
+        if decl >= 0 { str.concat("add `@derive(Clone)` to `", str.concat(n, str.concat("`, or write `fn clone(self) -> ", str.concat(n, "`")))) } else { "" })
+}
+
+// The struct at the argument, or the enum in the word there, is a copy of another one, byte for byte. Gives it
+// parts of its own.
+fn ml_lower_synth_clone(mut ml: MlCtx, mut m: MirMod, fid: i64, tag: i64) {
+    ml_begin_fn(mut ml, mut m, fid)
+    let p = mir_new_vreg(mut m, MT_PTR)
+    ml.alloca_anchor = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_PTR, 0, p, -1, -1, -1, 0)
+    let st = if tag > 0 { tag } else { 0 - tag }
+    let decl = if tag > 0 { g_ml_struct_decl.get_or(st, -1) } else { g_ml_enum_decl.get_or(st, -1) }
+    ml.cur_mod = g_n_mod[decl]
+    ml.clone_e = decl
+    ml.clone_text = if g_ml_clone_parts.get_or(st * 2 + 1, 0) == g_ml_fid_sym[fid] { 1 } else { 0 }
+    if tag > 0 {
+        for i in 0..ast_clen(decl) {
+            let key = ml_pack2(st, g_n_sym0[ast_child(decl, i)])
+            if ml_clone_skips(key) { continue }
+            let fk = ml_clone_field_lk(mut ml, st, ast_child(decl, i))
+            ml_emit_clone_word(mut ml, mut m, p, g_ml_struct_foff.get_or(key, i * 8), fk, g_ml_struct_fstype.get_or(key, 0), if fk == LK_TUPLE { g_ml_struct_ftkinds.get_or(key, 0) } else { g_ml_struct_fvelem.get_or(key, 0) })
+        }
+    } else if g_ml_enum_niche.get_or(st, 0) == 2 {
+        // The word is the value itself, or 0
+        let some = mir_add_bb(mut m, fid)
+        let done = mir_add_bb(mut m, fid)
+        ml_emit_br_icmp(mut ml, mut m, CC_NE, ml_emit_field_load(mut ml, mut m, p, 0, FT_I64, LK_SCALAR), ml_const_i64(mut ml, mut m, 0), some, done)
+        ml_switch_bb(mut ml, some)
+        ml_emit_clone_payload(mut ml, mut m, p, 0, ast_child(decl, 1))
+        ml_emit_jmp(mut ml, mut m, done)
+        ml_switch_bb(mut ml, done)
+    } else {
+        // A box with the payload, after the number of the variant unless there is only one that has a payload
+        let head = if g_ml_enum_niche.get_or(st, 0) == 1 { 0 } else { 1 }
+        let drops = ml_enum_drop_sym_id(st) > 0
+        let done = mir_add_bb(mut m, fid)
+        let boxed = mir_add_bb(mut m, fid)
+        let v = ml_emit_field_load(mut ml, mut m, p, 0, FT_I64, LK_SCALAR)
+        let z = ml_const_i64(mut ml, mut m, 0)
+        ml_emit_br_icmp(mut ml, mut m, CC_NE, v, z, boxed, done)
+        ml_switch_bb(mut ml, boxed)
+        var num = -1
+        if head == 1 {
+            let even = mir_add_bb(mut m, fid)
+            let low = mir_new_vreg(mut m, MT_I64)
+            let _ = mir_emit(mut m, ml.cur_bb, MOP_AND, MT_I64, 0, low, v, ml_const_i64(mut ml, mut m, 1), -1, 0)
+            ml_emit_br_icmp(mut ml, mut m, CC_EQ, low, z, even, done)
+            ml_switch_bb(mut ml, even)
+            num = ml_emit_field_load(mut ml, mut m, v, 0, FT_I64, LK_SCALAR)
+        }
+        for vi in 0..ast_clen(decl) {
+            let vn = ast_child(decl, vi)
+            if ast_clen(vn) == 0 { continue }
+            let next = mir_add_bb(mut m, fid)
+            if head == 1 {
+                let hit = mir_add_bb(mut m, fid)
+                ml_emit_br_icmp(mut ml, mut m, CC_EQ, num, ml_const_i64(mut ml, mut m, vi), hit, next)
+                ml_switch_bb(mut ml, hit)
+            }
+            let box = ml_emit_clone_box(mut ml, mut m, v, (ast_clen(vn) + head) * 8, drops)
+            ml_emit_field_store(mut ml, mut m, p, 0, FT_I64, ml_ensure_ty(mut ml, mut m, box, MT_I64))
+            ml_emit_clone_payload(mut ml, mut m, box, head, vn)
+            ml_emit_jmp(mut ml, mut m, done)
+            if head == 0 { mir_mark_bb_dead(mut m, next); break }
+            ml_switch_bb(mut ml, next)
+        }
+        if ml.terminated == 0 { ml_emit_jmp(mut ml, mut m, done) }
+        ml_switch_bb(mut ml, done)
+    }
+    let _ = mir_emit(mut m, ml.cur_bb, MOP_RET, MT_VOID, 0, -1, -1, -1, -1, 0)
+    ml.clone_text = 0
+    ml_finalize_fn_blocks(mut ml, mut m, fid)
+}
+
+// `p` points at the payload of variant `vn`, `head` words in
+fn ml_emit_clone_payload(mut ml: MlCtx, mut m: MirMod, p: i64, head: i64, vn: i64) {
+    for i in 0..ast_clen(vn) {
+        let pty: i64 = g_n_i0[ast_child(vn, i)]
+        if pty < 0 || g_n_kind[pty] == NK_TY_REF { continue }
+        let lk = ml_infer_type_node_kind(mut ml, pty)
+        ml_emit_clone_word(mut ml, mut m, p, (i + head) * 8, lk, ml_resolve_type_tag_in(mut ml, pty, ml.cur_mod), ml_type_detail(mut ml, pty, ml.cur_mod, lk))
+    }
+}
+
+// Whether `e` is `x.clone()` and the compiler makes the copy
+fn ml_is_clone(mut ml: MlCtx, e: i64) -> bool {
+    if g_n_kind[e] != NK_METHOD_CALL || g_n_sym0[e] != SYM_CLONE || ast_clen(e) != 0 { return false }
+    let tag = ml_infer_expr_type_tag(mut ml, g_n_i0[e])
+    tag == 0 || g_ml_impl_mth.get_or(ml_pack2(if tag > 0 { tag } else { 0 - tag }, SYM_CLONE), 0) <= 0
+}
+
+// What `x.clone()` makes of an `x` of kind `lk`: always something new
+fn ml_clone_kind(mut ml: MlCtx, r: i64, lk: i64) -> i64 {
+    let tag = ml_infer_expr_type_tag(mut ml, r)
+    let own = lk_is_str(lk) || ml_drop_desc(mut ml, lk, tag, ml_expr_detail(mut ml, r, lk)) != 0
+    ml.infer_owned = if own { 1 } else { 0 }
+    if lk == LK_STR { LK_OWNED_STR } else if lk == LK_STACK_VEC { LK_VEC } else if lk == LK_STACK_FLAT_VEC { LK_FLAT_VEC } else if lk == LK_STACK_BYTES { LK_BYTES } else { lk }
+}
+
+fn ml_emit_clone(mut ml: MlCtx, mut m: MirMod, e: i64, v: i64, lk: i64) -> i64 {
+    let r: i64 = g_n_i0[e]
+    let tag = ml_infer_expr_type_tag(mut ml, r)
+    let fst = if g_n_kind[r] == NK_FIELD_ACCESS { ml_infer_expr_stype(mut ml, g_n_i0[r]) } else { 0 }
+    let fdecl = if fst > 0 { g_ml_struct_decl.get_or(fst, -1) } else { -1 }
+    if fdecl >= 0 && lk == LK_SCALAR {
+        for i in 0..ast_clen(fdecl) {
+            let f = ast_child(fdecl, i)
+            if g_n_sym0[f] != g_n_sym0[r] || g_n_kind[ml_unwrap_type_alias(mut ml, g_n_i0[f])] != NK_TY_ARRAY { continue }
+            // Inside an `extern struct` it is part of the bytes that are copied anyway
+            return if g_ml_struct_f_arr_len.contains(ml_pack2(fst, g_n_sym0[f])) { v } else { ml_emit_clone_val(mut ml, mut m, v, ml_clone_field_lk(mut ml, fst, f), 0, 0) }
+        }
+    }
+    if lk == LK_SCALAR && tag == 0 && (g_rp_b[e] & RPB_OTHER) == 0 { return ml_error(mut ml, mut m, e, "unresolved method .clone: the type of this value is not known here") }
+    ml.clone_e = e
+    ml.clone_text = 1
+    let res = ml_emit_clone_val(mut ml, mut m, v, lk, tag, ml_expr_detail(mut ml, r, lk))
+    ml.clone_text = 0
+    res
 }
 
 fn ml_begin_fn(mut ml: MlCtx, mut m: MirMod, fid: i64) {
@@ -13880,6 +14318,10 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
     if f == -3 {
         let en_sym = g_ml_synth_drop_en.get_or(g_ml_fid_sym[fid], 0)
         ml_lower_synth_enum_drop(mut ml, mut m, fid, en_sym)
+        return
+    }
+    if f == -4 {
+        ml_lower_synth_clone(mut ml, mut m, fid, g_ml_synth_clone.get_or(g_ml_fid_sym[fid], 0))
         return
     }
     ml_begin_fn(mut ml, mut m, fid)
@@ -15050,7 +15492,10 @@ fn ml_emit_stmt_nll_inner(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_id
         ml.mv_any = any0
         if ml.terminated == 0 {
             ml_settle_temps(mut ml, mut m, tm, b, true)
+            let bmark = ml.loc_kind.len()
             ml_bind_pat(mut ml, mut m, pat, v, tk)
+            // What a local has stays there until one of the names gives it away, as for `match`
+            if ml_own_on(ml) && g_n_kind[b] == NK_PATH && ml_tk_drops(mut ml, tk) { ml_take_payloads(mut ml, mut m, pat, v, b, 0, -1, -1, 0, bmark, -1, false, -1) }
             if owns && ml_tk_drops(mut ml, tk) { ml_own_pat(mut ml, mut m, pat, if s >= 0 { ml_load_slot(mut ml, mut m, s, MT_PTR, 0) } else { own }, tk) }
         }
         return
@@ -16655,6 +17100,7 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
         }
         }
     }
+    if msym == SYM_CLONE && ml_is_clone(mut ml, e) { return ml_emit_clone(mut ml, mut m, e, rv, rk) }
     if (rk >= LK_UI_APP && rk <= LK_UI_ROUTE_CTX) ||
         (rk == LK_UINODE && g_ml_ui_methods.contains(ml_ui_sym_id(mut ml, rk, msym))) {
         return ml_ui_method(mut ml, mut m, e, rk, rv)
@@ -17570,7 +18016,7 @@ fn ml_take_payloads(mut ml: MlCtx, mut m: MirMod, pat: i64, v: i64, scr: i64, sc
         if sk == NK_PAT_VARIANT || sk == NK_PAT_TUPLE {
             // Nested: the inner value sits in this one
             let pty: i64 = if vnode >= 0 && pi < ast_clen(vnode) { g_n_i0[ast_child(vnode, pi)] } else { -1 }
-            if (pty < 0 || g_n_kind[pty] != NK_TY_REF) && ml_pat_escapes(ml, psub, body, tail_escapes) {
+            if (pty < 0 || g_n_kind[pty] != NK_TY_REF) && (body < 0 || ml_pat_escapes(ml, psub, body, tail_escapes)) {
                 let tag = if pty >= 0 { ml_resolve_type_tag_in(mut ml, pty, mid) } else { 0 }
                 let inner = if off < 0 { v } else { ml_emit_field_load(mut ml, mut m, v, off + pi * 8, FT_I64, LK_SCALAR) }
                 if off < 0 { ml_take_payloads(mut ml, mut m, psub, inner, scr, if tag < 0 { 0 - tag } else { 0 }, tmp_slot, at, at_off, mark, body, tail_escapes, owned) }
@@ -20531,7 +20977,7 @@ pub fn mir_lower_module_sharded(
             var f: i64 = -1
             if fid < g_ml_fid_ast.len() { f = g_ml_fid_ast[fid] }
             else { f = g_ml_defined_fns.get_or(sym_intern_str(master_m.fn_names.get(fid)), -1) }
-            if (f >= 0 || f == -2 || f == -3) && master_m.fn_entry_bb[fid] < 0 { ml_lower_body(mut c0, mut master_m, fid, f, mod_node) }
+            if (f >= 0 || f < -1) && master_m.fn_entry_bb[fid] < 0 { ml_lower_body(mut c0, mut master_m, fid, f, mod_node) }
             fid += 1
         }
         g_ml_elided_bounds = c0.elided_bounds
@@ -20673,7 +21119,7 @@ pub fn mir_lower_module_sharded(
                     if w >= 4096 { big_q.push(fid) }
                     else if w >= 512 { med_q.push(fid) }
                     else { sml_q.push(fid) }
-                } else if f == -2 || f == -3 {
+                } else if f < -1 {
                     sml_q.push(fid)
                 }
             }

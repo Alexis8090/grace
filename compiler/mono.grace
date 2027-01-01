@@ -554,7 +554,10 @@ fn mono_mangle_ty(ty: i64, cur_mod: i64) -> str {
         let nid = mono_resolve_decl_for_ty(ty, cur_mod)
         if nid >= 0 && g_n_mod[nid] > 0 && g_mod_pfx_empty[g_n_mod[nid]] == 0 {
             let b = sym_str(g_n_sym0[nid])
-            if !str.starts_with(b, "__mono_") && !str.starts_with(b, "__dyn_") {
+            if (last_sym == SYM_VEC || last_sym == SYM_BYTES || last_sym == SYM_STRVEC || last_sym == SYM_SB || last_sym == SYM_ARENA) && g_mod_key.get(g_n_mod[nid]) == "std.prelude" {
+                // Every module has these, whether or not it can see where they are declared
+                base = b
+            } else if !str.starts_with(b, "__mono_") && !str.starts_with(b, "__dyn_") {
                 base = mod_mangle(g_n_mod[nid], b)
             } else {
                 base = b
@@ -1042,12 +1045,23 @@ fn mono_maybe_coerce_dyn(expr: i64, expected_ty: i64, cur_mod: i64) -> i64 {
 // ---------------------------------------------------------------------------
 // Trait Bounds Checking & Default Trait Method Injection
 // ---------------------------------------------------------------------------
+// `Clone` also holds without an `impl Clone`: for builtin types, and for those with a derived `clone` or a plain
+// method of that name
+fn mono_can_clone(trait_node: i64, ty: i64, cur_mod: i64) -> bool {
+    if sym_str(g_n_sym0[trait_node]) != "Clone" || g_mod_key.get(g_n_mod[trait_node]) != "std.prelude" || ast_is_dyn_ty(ty) { return false }
+    let st = mono_is_struct_ty(ty, cur_mod)
+    if st >= 0 { return g_m_conc_impl_mth.contains(mono_key(g_n_sym0[st], SYM_CLONE)) }
+    let en = mono_is_enum_ty(ty, cur_mod)
+    en < 0 || g_enum_clone.contains(en) || g_m_conc_impl_mth.contains(mono_key(g_n_sym0[en], SYM_CLONE))
+}
+
 fn mono_type_implements_trait(conc_ty: i64, trait_node: i64, cur_mod: i64) -> bool {
     if conc_ty < 0 || trait_node < 0 { return false }
     let tk_str = mono_trait_key_str(trait_node)
     let cmangle = mono_mangle_ty(conc_ty, cur_mod)
     let key = str.concat(tk_str, str.concat("|", cmangle))
     if g_m_trait_impls.contains(key) { return true }
+    if mono_can_clone(trait_node, conc_ty, cur_mod) { return true }
 
     // Check generic trait impls: `impl[T: ...] Trait for Box[T]`
     if g_m_bound_depth >= 16 { return false }
@@ -1278,6 +1292,7 @@ fn mono_lower_nonstruct_impl(impl_node: i64, target_ty: i64, cur_mod: i64) {
 
                 g_m_ns_mth_sym.insert(mkey, fn_sym)
                 g_m_ns_mth_node.insert(mkey, new_fn)
+                mono_note_clone(target_ty, cur_mod, msym, new_fn)
                 g_m_fn_by_sym.insert(fn_sym, new_fn)
                 g_m_generated_items.push(new_fn)
                 mono_register_generated_sym(imp_mod, fn_sym, new_fn)
@@ -1588,6 +1603,23 @@ pub fn mono_origin_tmpl_ro(csym: i64) -> i64 {
     g_m_origin_tmpl.get_or(csym, -1)
 }
 
+// The name of a concrete type as the source writes it: `Box[i64]`
+pub fn mono_plain_name(csym: i64) -> str {
+    let tmpl = mono_origin_tmpl_ro(csym)
+    if tmpl < 0 { return sym_str(csym) }
+    var sb = StringBuilder.with_capacity(32)
+    sb.push_str(sym_str(g_n_sym0[tmpl]))
+    let at = g_m_origin_ast.get_or(csym, 0)
+    for i in 0..g_m_origin_alen.get_or(csym, 0) {
+        sb.push_str(if i == 0 { "[" } else { ", " })
+        let t: i64 = g_m_origin_args[at + i]
+        let s: i64 = if t >= 0 && g_n_kind[t] == NK_TY_PATH { g_n_sym1[t] } else { 0 }
+        sb.push_str(if s > 0 && mono_origin_tmpl_ro(s) >= 0 { mono_plain_name(s) } else { mono_human_ty(t) })
+    }
+    if g_m_origin_alen.get_or(csym, 0) > 0 { sb.push_str("]") }
+    sb.finish()
+}
+
 fn mono_record_origin(csym: i64, tmpl_id: i64, cargs: Vec) {
     let st = g_m_origin_args.len()
     var i: i64 = 0
@@ -1793,8 +1825,15 @@ fn mono_clone_fn_header(tmpl_fn: i64, new_name_sym: i64, new_owner_sym: i64, def
     let fn_node = ast_new_sym(NK_FN, g_n_start[tmpl_fn], g_n_end[tmpl_fn], g_n_i0[tmpl_fn] | FN_PUB, new_rty, -1, new_tty, new_name_sym, new_owner_sym)
     ast_set_children(fn_node, kids)
     if g_ast_tail_fns.contains(tmpl_fn) { g_ast_tail_fns.insert(fn_node, 1) }
+    g_mono_inst.insert(fn_node)
     g_cur_parse_mod = saved
     fn_node
+}
+
+// Method `msym` of `ty` is now function `f`. Copying a vector of such enums has to find their `clone`.
+fn mono_note_clone(ty: i64, cur_mod: i64, msym: i64, f: i64) {
+    let en = if msym == SYM_CLONE { mono_is_enum_ty(ty, cur_mod) } else { -1 }
+    if en >= 0 { g_enum_clone.insert(en, f) }
 }
 
 fn mono_instantiate_one_impl(imp: i64, conc_ty: i64, use_mod: i64, pnames: Vec, bound: Vec) {
@@ -1917,6 +1956,8 @@ fn mono_instantiate_one_impl(imp: i64, conc_ty: i64, use_mod: i64, pnames: Vec, 
 
                     g_m_ns_mth_sym.insert(mkey, fn_sym)
                     g_m_ns_mth_node.insert(mkey, free_fn)
+                    g_mono_inst.insert(free_fn)
+                    mono_note_clone(conc_ty, use_mod, msym, free_fn)
                     g_m_fn_by_sym.insert(fn_sym, free_fn)
                     g_m_generated_items.push(free_fn)
                     mono_register_generated_sym(imp_mod, fn_sym, free_fn)
@@ -2474,6 +2515,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
             if rt >= 0 && g_n_kind[rt] == NK_TY_PATH {
                 let rs: i64 = g_n_sym1[rt]
                 let mf = g_m_conc_impl_mth.get_or(mono_key(rs, msym), -1)
+                if msym == SYM_CLONE && ast_clen(e) == 0 && mf >= 0 && g_n_i2[mf] < 0 { return rt }
                 if mf >= 0 { return g_n_i1[mf] }
                 if rs == SYM_VEC && (msym == SYM_POP || msym == SYM_REMOVE || msym == SYM_SWAP_REMOVE) && ast_clen(rt) > 0 { return ast_child(rt, 0) }
                 if rs == SYM_STRVEC && (msym == SYM_GET || msym == SYM_POP) { return g_m_ty_str }
@@ -2481,6 +2523,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
             let cm = mono_mangle_ty(rty, cur_mod)
             let nsf = g_m_ns_mth_node.get_or(str.concat(cm, str.concat(".", sym_str(msym))), -1)
             if nsf >= 0 { return g_n_i1[nsf] }
+            if msym == SYM_CLONE && ast_clen(e) == 0 { return rt }
         }
         // Standard method return hints
         let mfl = sym_flags(msym)

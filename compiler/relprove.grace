@@ -523,7 +523,7 @@ fn rp_init_syms() {
     rp_cat("reserve", 1); rp_cat("fill", 1); rp_cat("copy_from", 1); rp_cat("find_byte", 1)
     rp_cat("count_byte", 1); rp_cat("eq", 1); rp_cat("to_str", 1); rp_cat("slice_str", 1)
     rp_cat("slice_eq", 1); rp_cat("slice_eq_str", 1); rp_cat("slice_copy", 1); rp_cat("slice_hash", 1)
-    rp_cat("slice_parse_i64", 1); rp_cat("set", 1)
+    rp_cat("slice_parse_i64", 1); rp_cat("set", 1); rp_cat("clone", 1)
     rp_cat("read_u16_le", 1); rp_cat("read_u16_be", 1); rp_cat("read_u32_le", 1); rp_cat("read_u32_be", 1)
     rp_cat("read_u64_le", 1); rp_cat("read_u64_be", 1); rp_cat("read_i16_le", 1); rp_cat("read_i32_le", 1)
     rp_cat("read_i64_le", 1); rp_cat("read_f32_le", 1); rp_cat("read_f64_le", 1)
@@ -663,6 +663,8 @@ fn rp_ptr_of_arg(mut c: RpCtx, n: i64) -> i64 {
     if li >= 0 && rp_cls(c, li) == RC_STR { return -1 }
     x
 }
+
+fn rp_is_clone(f: i64) -> bool { g_n_sym0[f] == SYM_CLONE || str.ends_with(sym_str(g_n_sym0[f]), "__clone") }
 
 // Effect of a builtin container method on the receiver's length: 0 keep, 1 grow, 2 anything
 @inline
@@ -4927,7 +4929,7 @@ pub fn rp_solve_levels(ctxs: Vec[RpCtx]) {
                 let s: i64 = g_n_sym0[f]
                 if s == RPS_EQ || s == RPS_HASH { g_rp_eqlvl = rp_lvl_max(g_rp_eqlvl, g_rp_lvl[f] & (3 | RPI_SYNC | RPI_FR)) }
                 // A destructor can run inside any call
-                if s == SYM_DROP && (g_rp_lvl[f] & RPI_FR) != 0 { dropfr = true }
+                if (g_rp_lvl[f] & RPI_FR) != 0 && (s == SYM_DROP || (g_clone_runs != 0 && rp_is_clone(f))) { dropfr = true }
             }
         }
         if g_rp_eqlvl != e0 {
@@ -4947,14 +4949,14 @@ pub fn rp_solve_levels(ctxs: Vec[RpCtx]) {
             }
         }
     }
-    // Destructors run at places that have no call in the source. What another thread did becomes
+    // Destructors, and each `clone` that copying a vector may run, run at places that have no call in the source. What another thread did becomes
     // visible at a lock or join, but facts about memory shared with a running thread can only have
     // been established while holding its lock, so releasing one in a destructor is harmless.
     g_rp_implicit = 0
     for c in ctxs {
         for f in c.g_node {
             let l: i64 = g_rp_lvl[f]
-            if g_n_sym0[f] == SYM_DROP && (l & 3) != 0 {
+            if (l & 3) != 0 && (g_n_sym0[f] == SYM_DROP || (g_clone_runs != 0 && rp_is_clone(f))) {
                 g_rp_implicit = 1
                 if debug { eprintln(str.concat("rp-drop ", ast_format_loc_ro(g_n_start[f]))) }
             }
