@@ -3681,7 +3681,13 @@ fn parse_item_attrs(mut p: ParseCtx) -> i64 {
         } else if asym == SYM_LINK && p_at(p, TK_LPAREN) {
             p.pos += 1
             if p_at(p, TK_STR) {
-                p.last_link_lib_sym = p_intern_str(mut p, p_text(p))
+                let lib_txt = p_text(p)
+                if p.last_link_lib_sym > 0 {
+                    let prev_txt = p_sym_str(p, p.last_link_lib_sym)
+                    p.last_link_lib_sym = p_intern_str(mut p, str.concat(prev_txt, str.concat("\n", lib_txt)))
+                } else {
+                    p.last_link_lib_sym = p_intern_str(mut p, lib_txt)
+                }
                 p.pos += 1
             }
             while !p_at(p, TK_RPAREN) && !p_eof(p) { p_bump(mut p) }

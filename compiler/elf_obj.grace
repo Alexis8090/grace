@@ -1,4 +1,4 @@
-// compiler/elf_obj.grace — ELF-64 x86-64 Relocatable Object (.o) & GNU ar (.a) Reader.
+// compiler/elf_obj.grace — ELF-64 (x86-64 & AArch64) Relocatable Object (.o) & GNU ar (.a) Reader.
 //
 // Parses ELF-64 ET_REL objects and GNU `!<arch>\n` static archives directly in
 // pure Grace with zero external linker or archiver tools. Supports selective
@@ -16,7 +16,8 @@ pub const OBJ_SEG_BSS:  i64 = 4
 
 // ELF-64 object constants
 const ELF_ET_REL:         i64 = 1
-const ELF_EM_X86_64:      i64 = 62
+pub const ELF_EM_X86_64:  i64 = 62
+pub const ELF_EM_AARCH64: i64 = 183
 const ELF_SHT_PROGBITS:   i64 = 1
 const ELF_SHT_SYMTAB:     i64 = 2
 const ELF_SHT_STRTAB:     i64 = 3
@@ -55,6 +56,29 @@ pub const R_X86_64_32S:           i64 = 11
 pub const R_X86_64_PC64:          i64 = 24
 pub const R_X86_64_GOTPCRELX:     i64 = 41
 pub const R_X86_64_REX_GOTPCRELX: i64 = 42
+
+// AArch64 ELF relocation types
+pub const R_AARCH64_NONE:                  i64 = 0
+pub const R_AARCH64_ABS64:                 i64 = 257
+pub const R_AARCH64_PREL64:                i64 = 260
+pub const R_AARCH64_PREL32:                i64 = 261
+pub const R_AARCH64_PREL16:                i64 = 262
+pub const R_AARCH64_ADR_PREL_LO21:         i64 = 274
+pub const R_AARCH64_ADR_PREL_PG_HI21:      i64 = 275
+pub const R_AARCH64_ADR_PREL_PG_HI21_NC:   i64 = 276
+pub const R_AARCH64_ADD_ABS_LO12_NC:       i64 = 277
+pub const R_AARCH64_LDST8_ABS_LO12_NC:     i64 = 278
+pub const R_AARCH64_JUMP26:                i64 = 282
+pub const R_AARCH64_CALL26:                i64 = 283
+pub const R_AARCH64_LDST16_ABS_LO12_NC:    i64 = 284
+pub const R_AARCH64_LDST32_ABS_LO12_NC:    i64 = 285
+pub const R_AARCH64_LDST64_ABS_LO12_NC:    i64 = 286
+pub const R_AARCH64_LDST128_ABS_LO12_NC:   i64 = 299
+pub const R_AARCH64_ADR_GOT_PAGE:          i64 = 311
+pub const R_AARCH64_LD64_GOT_LO12_NC:      i64 = 312
+pub const R_AARCH64_GLOB_DAT:              i64 = 1025
+pub const R_AARCH64_JUMP_SLOT:             i64 = 1026
+pub const R_AARCH64_RELATIVE:              i64 = 1027
 
 /// Flat struct-of-arrays collection of selected ELF-64 x86-64 `.o` objects
 /// ready for section layout and relocation patching by `compiler/elf_linker.grace`.
@@ -180,7 +204,8 @@ pub fn elf_static_set_empty(ok: bool) -> ElfStaticSet {
 }
 
 pub fn elf_is_static_path(path: str) -> bool {
-    str.ends_with(path, ".o") || str.ends_with(path, ".a")
+    str.ends_with(path, ".o") || str.ends_with(path, ".a") ||
+    str.ends_with(path, ".obj") || str.ends_with(path, ".lib")
 }
 
 fn read_u16_le_at(b: Bytes, off: i64) -> i64 {
@@ -205,7 +230,7 @@ pub fn elf_span_is_archive(buf: Bytes, off: i64, len: i64) -> bool {
     buf[off + 4] == 99 && buf[off + 5] == 104 && buf[off + 6] == 62 && buf[off + 7] == 10
 }
 
-pub fn elf_span_is_rel_x64(buf: Bytes, off: i64, len: i64) -> bool {
+pub fn elf_span_is_rel_machine(buf: Bytes, off: i64, len: i64, machine: i64) -> bool {
     if len < 64 || off < 0 || off + 64 > buf.len() { return false }
     if buf[off] != 0x7F || buf[off + 1] != 0x45 || buf[off + 2] != 0x4C || buf[off + 3] != 0x46 {
         return false
@@ -213,7 +238,15 @@ pub fn elf_span_is_rel_x64(buf: Bytes, off: i64, len: i64) -> bool {
     if buf[off + 4] != 2 || buf[off + 5] != 1 { return false } // ELFCLASS64, ELFDATA2LSB
     let e_type = read_u16_le_at(buf, off + 16)
     let e_machine = read_u16_le_at(buf, off + 18)
-    e_type == ELF_ET_REL && e_machine == ELF_EM_X86_64
+    e_type == ELF_ET_REL && e_machine == machine
+}
+
+pub fn elf_span_is_rel_x64(buf: Bytes, off: i64, len: i64) -> bool {
+    elf_span_is_rel_machine(buf, off, len, ELF_EM_X86_64)
+}
+
+pub fn elf_span_is_rel_arm64(buf: Bytes, off: i64, len: i64) -> bool {
+    elf_span_is_rel_machine(buf, off, len, ELF_EM_AARCH64)
 }
 
 fn parse_ar_dec(buf: Bytes, off: i64, width: i64) -> i64 {
@@ -236,12 +269,13 @@ fn parse_ar_dec(buf: Bytes, off: i64, width: i64) -> i64 {
     val
 }
 
-// Appends all ELF-64 x86-64 ET_REL member spans inside a GNU `ar` archive span
+// Appends all ELF-64 `machine` ET_REL member spans inside a GNU `ar` archive span
 // into `(out_offs, out_lens)`. Returns `false` if the archive is malformed.
 fn ar_scan_members(
     buf: Bytes,
     ar_off: i64,
     ar_len: i64,
+    machine: i64,
     mut out_offs: Vec[i64],
     mut out_lens: Vec[i64],
 ) -> bool {
@@ -253,7 +287,7 @@ fn ar_scan_members(
         let msize = parse_ar_dec(buf, pos + 48, 10)
         if msize < 0 || pos + 60 + msize > ar_end { return false }
         let body_off = pos + 60
-        if elf_span_is_rel_x64(buf, body_off, msize) {
+        if elf_span_is_rel_machine(buf, body_off, msize, machine) {
             out_offs.push(body_off)
             out_lens.push(msize)
         }
@@ -269,11 +303,12 @@ fn index_ar_member_defs(
     buf: Bytes,
     off: i64,
     len: i64,
+    machine: i64,
     member_id: i64,
     mut sym_to_member: StrMap,
     mut sym_is_strong: StrMap,
 ) -> bool {
-    if !elf_span_is_rel_x64(buf, off, len) { return false }
+    if !elf_span_is_rel_machine(buf, off, len, machine) { return false }
     let e_shoff = buf.read_u64_le(off + 40)
     let e_shentsize = read_u16_le_at(buf, off + 58)
     let e_shnum = read_u16_le_at(buf, off + 60)
@@ -322,16 +357,17 @@ fn index_ar_member_defs(
     true
 }
 
-// Parses one ELF-64 x86-64 ET_REL object from `src_buf[off .. off + len]` into `out`,
+// Parses one ELF-64 `machine` ET_REL object from `src_buf[off .. off + len]` into `out`,
 // appending any newly referenced undefined global/weak symbol names to `undef_wl`.
 fn append_rel_obj(
     mut out: ElfStaticSet,
     src_buf: Bytes,
     off: i64,
     len: i64,
+    machine: i64,
     mut undef_wl: StrVec,
 ) -> bool {
-    if !elf_span_is_rel_x64(src_buf, off, len) { return false }
+    if !elf_span_is_rel_machine(src_buf, off, len, machine) { return false }
     let e_shoff = src_buf.read_u64_le(off + 40)
     let e_shentsize = read_u16_le_at(src_buf, off + 58)
     let e_shnum = read_u16_le_at(src_buf, off + 60)
@@ -530,6 +566,18 @@ pub fn elf_resolve_static_blobs(
     seed_undefs: StrVec,
     grace_exports: StrVec,
 ) -> ElfStaticSet {
+    elf_resolve_static_blobs_for(static_data, static_offs, static_lens, seed_undefs, grace_exports, ELF_EM_X86_64)
+}
+
+/// Machine-parameterized ELF-64 static `.o`/`.a` resolver (`ELF_EM_X86_64` or `ELF_EM_AARCH64`).
+pub fn elf_resolve_static_blobs_for(
+    static_data: Bytes,
+    static_offs: Vec[i64],
+    static_lens: Vec[i64],
+    seed_undefs: StrVec,
+    grace_exports: StrVec,
+    machine: i64,
+) -> ElfStaticSet {
     let nblobs = static_offs.len()
     if nblobs == 0 { return elf_static_set_empty(true) }
 
@@ -558,20 +606,20 @@ pub fn elf_resolve_static_blobs(
     while bi < nblobs {
         let boff = static_offs[bi]
         let blen = static_lens[bi]
-        if elf_span_is_rel_x64(static_data, boff, blen) {
-            if !append_rel_obj(mut out, static_data, boff, blen, mut undef_wl) {
+        if elf_span_is_rel_machine(static_data, boff, blen, machine) {
+            if !append_rel_obj(mut out, static_data, boff, blen, machine, mut undef_wl) {
                 return elf_static_set_empty(false)
             }
         } else if elf_span_is_archive(static_data, boff, blen) {
             let first_m = ar_member_offs.len()
-            if !ar_scan_members(static_data, boff, blen, mut ar_member_offs, mut ar_member_lens) {
+            if !ar_scan_members(static_data, boff, blen, machine, mut ar_member_offs, mut ar_member_lens) {
                 return elf_static_set_empty(false)
             }
             var mi = first_m
             while mi < ar_member_offs.len() {
                 if !index_ar_member_defs(
                     static_data, ar_member_offs[mi], ar_member_lens[mi],
-                    mi, mut ar_sym_member, mut ar_sym_strong,
+                    machine, mi, mut ar_sym_member, mut ar_sym_strong,
                 ) {
                     return elf_static_set_empty(false)
                 }
@@ -596,7 +644,7 @@ pub fn elf_resolve_static_blobs(
             let mid = ar_sym_member.get_or(nm, -1)
             if mid >= 0 && ar_loaded[mid] == 0 {
                 ar_loaded[mid] = 1
-                if !append_rel_obj(mut out, static_data, ar_member_offs[mid], ar_member_lens[mid], mut undef_wl) {
+                if !append_rel_obj(mut out, static_data, ar_member_offs[mid], ar_member_lens[mid], machine, mut undef_wl) {
                     return elf_static_set_empty(false)
                 }
             }
