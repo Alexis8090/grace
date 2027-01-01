@@ -99,6 +99,7 @@ fn fnv1a_str(s: str) -> i64 {
 /// Ordered map from `i64` to `i64` backed by a cache-friendly B-Tree (`B = 16`, up to
 /// 31 keys per node) stored in flat Structure-of-Arrays (SoA) `Vec[i64]` pools with
 /// free-list node reclamation and full CLRS split/borrow/merge balancing.
+@derive(Clone)
 pub struct BTreeMap {
     root: i64,
     count: i64,
@@ -841,6 +842,7 @@ impl BTreeMap {
 // ===========================================================================
 
 /// Ordered set of unique `i64` keys backed by `BTreeMap`.
+@derive(Clone)
 pub struct BTreeSet {
     map: BTreeMap,
 }
@@ -911,6 +913,7 @@ impl BTreeSet {
 /// O(1) Least-Recently-Used (LRU) cache (`i64 -> i64`) combining a SwissTable `HashMap`
 /// index with an intrusive doubly-linked list stored in flat `Vec[i64]` pools and a
 /// free list for zero per-entry heap allocation.
+@derive(Clone)
 pub struct LruCache {
     cap: i64,
     count: i64,
@@ -1101,6 +1104,7 @@ impl LruCache {
 /// Power-of-2 bitmask ring buffer (`i64`) supporting O(1) `push_back`, `push_front`,
 /// `pop_front`, `pop_back`, `peek_front`, `peek_back`, random-access `get`/`set`,
 /// wrap-around indexing via single-instruction `& mask`, and in-place power-of-2 doubling.
+@derive(Clone)
 pub struct RingBuf {
     buf: Vec[i64],
     head: i64,
@@ -1272,6 +1276,7 @@ impl RingBuf {
 /// Space-efficient probabilistic membership filter using Kirsch-Mitzenmacher double
 /// hashing (`h_i = (wyhash + i * (fnv1a | 1)) mod m`) over dense 64-bit `Vec[i64]` words.
 /// Guarantees zero false negatives and tunable low false-positive rates.
+@derive(Clone)
 pub struct BloomFilter {
     words: Vec[i64],
     nbits: i64,
@@ -1397,6 +1402,7 @@ impl BloomFilter {
 /// Dynamically growable 64-bit word bitset with hardware `popcnt`/`ctz`/`clz` scans
 /// and full in-place set algebra (`union_with`, `intersect_with`, `xor_with`,
 /// `difference_with`, `invert`). Unused tail bits `>= nbits` are always kept zero.
+@derive(Clone)
 pub struct DynBitSet {
     words: Vec[i64],
     nbits: i64,

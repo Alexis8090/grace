@@ -1220,6 +1220,14 @@ pub fn grace_free(ptr: i64) {
     grace_trap(__mem.ptr_of("alloc"), __mem.ptr_of("invalid pointer or double free in grace_free"))
 }
 
+/// A new block with the `n` bytes at `p`, or 0 when there is nothing to copy
+pub fn rt_clone_mem(p: i64, n: i64) -> i64 {
+    if p == 0 || n <= 0 { return 0 }
+    let out = grace_alloc(n)
+    __mem.memcpy(out, p, n)
+    out
+}
+
 /// Resizes an existing allocation to `new_bytes`, preserving `min(old_cap, new_bytes)` bytes.
 /// Uses O(1) in-place retention for same-class resizes and `os_remap` for large blocks.
 pub fn grace_realloc(ptr: i64, new_bytes: i64) -> i64 {

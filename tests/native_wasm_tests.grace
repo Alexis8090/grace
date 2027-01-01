@@ -101,6 +101,16 @@ test "Wasm init, loop phi swaps and repeated calls from JavaScript" {
     run_source("fib.grace", program, 3, checks)
 }
 
+test "Wasm clones of vectors, structs and deques are independent" {
+    let program = "use std.collections.{Deque}\nstatic mut dropped: i64 = 0\nstruct D { id: i64, v: Vec[i64] }\n" +
+        "impl D { fn __drop(mut self) { dropped += 1 } fn clone(self) -> D { D { id: self.id, v: self.v.clone() } } }\n" +
+        "fn go() -> i64 { let v = [[D { id: 1, v: [2, 3] }], []]; var w = v.clone(); w[0][0].v[1] = 40; w[1].push(D { id: 5, v: [] })\n" +
+        "  var m = Deque.new(); m.push_back(100); var n = m.clone(); n.push_back(200); let s = [\"a\", \"b\"].clone()\n" +
+        "  v[0][0].v[1] + w[0][0].v[1] + v[1].len() + w[1].len() + m.peek_back() + n.peek_back() + s.len() }\n" +
+        "fn main() -> i64 { go() * 10 + dropped }"
+    for level in [0, 3] { run_source("clone.grace", program, level, start_checks() + "assert.equal(e.start(),3463n)") }
+}
+
 test "Wasm SIMD across both halves, packed bytes, masks, widening and reductions" {
     run_source("simd.grace", include_str("tests/native_arm64_simd.grace"), 3, start_checks() + "assert.equal(e.start(),0n)")
 }

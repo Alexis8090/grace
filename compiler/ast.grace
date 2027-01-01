@@ -435,6 +435,7 @@ pub static mut SYM_PUSH: i64 = 0
 pub static mut SYM_POP: i64 = 0
 pub static mut SYM_REMOVE: i64 = 0
 pub static mut SYM_SWAP_REMOVE: i64 = 0
+pub static mut SYM_CLONE: i64 = 0
 pub static mut SYM_GET: i64 = 0
 pub static mut SYM_SET: i64 = 0
 pub static mut SYM_MOD_STD_STR: i64 = 0
@@ -680,6 +681,10 @@ pub static mut g_chk_closures: HashMap     = 0 // node -> CL_*
 pub static mut g_chk_view_copy: HashSet    = 0 // `v[i]` in a `let`, or a `for`, whose struct must be copied: `v` changes while it is in use
 pub static mut g_chk_vec_elems: HashMap    = 0
 pub static mut g_chk_ran: i64              = 0
+pub static mut g_ast_has_clone: i64        = 0 // something calls a method `clone`
+pub static mut g_clone_runs: i64           = 0 // copying a vector or another builtin value may run a `clone` from the source
+pub static mut g_mono_inst: HashSet        = 0 // functions made from a generic one, or a method of a generic type
+pub static mut g_enum_clone: HashMap       = 0 // enum -> its `clone`, when mono turned that into a function
 
 // Lightweight side tables for user generics, trait bounds, explicit type args, and `dyn Trait`
 // (zero cost when empty; existing AST node layouts remain completely unchanged)
@@ -1130,6 +1135,7 @@ pub fn sym_init() {
     SYM_POP = sym_intern_str("pop")
     SYM_REMOVE = sym_intern_str("remove")
     SYM_SWAP_REMOVE = sym_intern_str("swap_remove")
+    SYM_CLONE = sym_intern_str("clone")
     SYM_GET = sym_intern_str("get")
     SYM_SET = sym_intern_str("set")
     SYM_MOD_STD_STR = sym_intern_str("std.str")
@@ -1720,6 +1726,10 @@ pub fn ast_init() {
         g_chk_closures.clear()
         g_chk_no_drop.clear()
         g_chk_ran = 0
+        g_ast_has_clone = 0
+        g_clone_runs = 0
+        g_mono_inst.clear()
+        g_enum_clone.clear()
         if g_ast_has_derive != 0 {
             g_derive_map.clear()
             g_derive_len.clear()
@@ -1872,6 +1882,8 @@ pub fn ast_init() {
     g_chk_closures     = HashMap.with_capacity(8)
     g_chk_no_drop      = HashSet.with_capacity(8)
     g_chk_ran          = 0
+    g_mono_inst        = HashSet.with_capacity(64)
+    g_enum_clone       = HashMap.with_capacity(8)
     g_ast_has_derive       = 0
     g_ast_has_derive_json  = 0
     g_ast_has_comptime_for = 0

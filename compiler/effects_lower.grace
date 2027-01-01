@@ -696,6 +696,7 @@ fn el_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
                 }
             }
         }
+        if msym == SYM_CLONE && ast_clen(e) == 0 { return el_infer_expr_ty(r, cur_mod) }
         let mfl = sym_flags(msym)
         if (mfl & SYMF_MTH_RET_STR) != 0 { return el_mk_ty_path(ES_STR, st, en) }
         if (mfl & SYMF_MTH_RET_BOOL) != 0 { return el_mk_ty_path(ES_BOOL, st, en) }

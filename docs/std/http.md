@@ -29,7 +29,7 @@ pub struct HttpServer
 
 Multi-route high-concurrency async HTTP/1.1, HTTPS (TLS 1.3), HTTP/2, WebSocket & SSE server.
 
-### `Request` · [L110](https://github.com/egoist/grace/blob/master/std/http.grace#L110)
+### `Request` · [L111](https://github.com/egoist/grace/blob/master/std/http.grace#L111)
 
 ```grace
 pub struct Request
@@ -37,7 +37,7 @@ pub struct Request
 
 Incoming HTTP/1.1 or HTTP/2 request passed to route handlers.
 
-### `Response` · [L142](https://github.com/egoist/grace/blob/master/std/http.grace#L142)
+### `Response` · [L143](https://github.com/egoist/grace/blob/master/std/http.grace#L143)
 
 ```grace
 pub struct Response
@@ -45,7 +45,7 @@ pub struct Response
 
 Fluent HTTP response builder returned from route handlers.
 
-### `HttpResp` · [L168](https://github.com/egoist/grace/blob/master/std/http.grace#L168)
+### `HttpResp` · [L169](https://github.com/egoist/grace/blob/master/std/http.grace#L169)
 
 ```grace
 pub struct HttpResp
@@ -53,7 +53,7 @@ pub struct HttpResp
 
 Response returned by HTTP/HTTPS/HTTP2 clients (`http.get`, `http.post`, `http.request`, `HttpClient`).
 
-### `HttpClient` · [L585](https://github.com/egoist/grace/blob/master/std/http.grace#L585)
+### `HttpClient` · [L586](https://github.com/egoist/grace/blob/master/std/http.grace#L586)
 
 ```grace
 pub struct HttpClient {
@@ -69,7 +69,7 @@ Reusable HTTP/HTTPS/HTTP2 client with configurable TLS, default headers, auth, t
 
 ## Functions
 
-### `serve_dir` · [L749](https://github.com/egoist/grace/blob/master/std/http.grace#L749)
+### `serve_dir` · [L750](https://github.com/egoist/grace/blob/master/std/http.grace#L750)
 
 ```grace
 pub fn serve_dir(port: i64, root_dir: str) -> i64 with net.Listen + fs.Read
@@ -79,7 +79,7 @@ pub fn serve_dir(port: i64, root_dir: str) -> i64 with net.Listen + fs.Read
 
 Serves static directory `root_dir` on `127.0.0.1:port`.
 
-### `get` · [L754](https://github.com/egoist/grace/blob/master/std/http.grace#L754)
+### `get` · [L755](https://github.com/egoist/grace/blob/master/std/http.grace#L755)
 
 ```grace
 pub fn get(url: str) -> HttpResp
@@ -87,7 +87,7 @@ pub fn get(url: str) -> HttpResp
 
 Performs an HTTP/HTTPS/HTTP2 GET request (`http://` or pure-Grace TLS 1.3 `https://`).
 
-### `post` · [L762](https://github.com/egoist/grace/blob/master/std/http.grace#L762)
+### `post` · [L763](https://github.com/egoist/grace/blob/master/std/http.grace#L763)
 
 ```grace
 pub fn post(url: str, body: str, content_type: str) -> HttpResp
@@ -95,7 +95,7 @@ pub fn post(url: str, body: str, content_type: str) -> HttpResp
 
 Performs an HTTP/HTTPS/HTTP2 POST request with `body` and `content_type`.
 
-### `post_json` · [L770](https://github.com/egoist/grace/blob/master/std/http.grace#L770)
+### `post_json` · [L771](https://github.com/egoist/grace/blob/master/std/http.grace#L771)
 
 ```grace
 pub fn post_json(url: str, body: str) -> HttpResp
@@ -103,7 +103,7 @@ pub fn post_json(url: str, body: str) -> HttpResp
 
 Performs an HTTP/HTTPS/HTTP2 POST request with `application/json` content type.
 
-### `request` · [L778](https://github.com/egoist/grace/blob/master/std/http.grace#L778)
+### `request` · [L779](https://github.com/egoist/grace/blob/master/std/http.grace#L779)
 
 ```grace
 pub fn request(method: str, url: str, body: str, content_type: str, headers: str) -> HttpResp
@@ -111,7 +111,7 @@ pub fn request(method: str, url: str, body: str, content_type: str, headers: str
 
 Performs an HTTP/HTTPS/HTTP2 request with custom `method`, `body`, `content_type`, and optional extra `headers`.
 
-### `get_sse` · [L786](https://github.com/egoist/grace/blob/master/std/http.grace#L786)
+### `get_sse` · [L787](https://github.com/egoist/grace/blob/master/std/http.grace#L787)
 
 ```grace
 pub fn get_sse(url: str) -> SseStream
@@ -119,7 +119,7 @@ pub fn get_sse(url: str) -> SseStream
 
 Opens a streaming GET Server-Sent Events connection (`http://` or `https://`).
 
-### `post_sse` · [L791](https://github.com/egoist/grace/blob/master/std/http.grace#L791)
+### `post_sse` · [L792](https://github.com/egoist/grace/blob/master/std/http.grace#L792)
 
 ```grace
 pub fn post_sse(url: str, json_body: str, headers: str) -> SseStream
@@ -127,7 +127,7 @@ pub fn post_sse(url: str, json_body: str, headers: str) -> SseStream
 
 Opens a streaming POST JSON Server-Sent Events connection (`http://` or `https://`, ideal for LLM token streaming).
 
-### `ws_connect` · [L796](https://github.com/egoist/grace/blob/master/std/http.grace#L796)
+### `ws_connect` · [L797](https://github.com/egoist/grace/blob/master/std/http.grace#L797)
 
 ```grace
 pub fn ws_connect(url: str) -> WsConn
@@ -135,7 +135,7 @@ pub fn ws_connect(url: str) -> WsConn
 
 Connects to a WebSocket endpoint (`ws://` or `wss://`).
 
-### `url_encode` · [L801](https://github.com/egoist/grace/blob/master/std/http.grace#L801)
+### `url_encode` · [L802](https://github.com/egoist/grace/blob/master/std/http.grace#L802)
 
 ```grace
 pub fn url_encode(s: str) -> str
@@ -143,7 +143,7 @@ pub fn url_encode(s: str) -> str
 
 Percent-encodes `s` per RFC 3986.
 
-### `url_decode` · [L806](https://github.com/egoist/grace/blob/master/std/http.grace#L806)
+### `url_decode` · [L807](https://github.com/egoist/grace/blob/master/std/http.grace#L807)
 
 ```grace
 pub fn url_decode(s: str) -> str
@@ -361,7 +361,7 @@ pub fn tls_pem(mut self, cert_pem: str, key_pem: str) -> bool
 
 Enables pure-Grace TLS 1.3 + automatic ALPN HTTP/2 (`h2`) & HTTP/1.1 using in-memory PEM certificate chain and private key (Ed25519 or ECDSA P-256).
 
-### `HttpServer.tls` · [L96](https://github.com/egoist/grace/blob/master/std/http.grace#L96)
+### `HttpServer.tls` · [L97](https://github.com/egoist/grace/blob/master/std/http.grace#L97)
 
 ```grace
 pub fn tls(mut self, cert_path: str, key_path: str) -> bool with fs.Read
@@ -371,7 +371,7 @@ pub fn tls(mut self, cert_path: str, key_path: str) -> bool with fs.Read
 
 Enables pure-Grace TLS 1.3 + automatic ALPN HTTP/2 (`h2`) & HTTP/1.1 from PEM files on disk.
 
-### `HttpServer.listen_tls` · [L103](https://github.com/egoist/grace/blob/master/std/http.grace#L103)
+### `HttpServer.listen_tls` · [L104](https://github.com/egoist/grace/blob/master/std/http.grace#L104)
 
 ```grace
 pub fn listen_tls(mut self, port: i64, cert_path: str, key_path: str) -> i64 with net.Listen + fs.Read
@@ -381,7 +381,7 @@ pub fn listen_tls(mut self, port: i64, cert_path: str, key_path: str) -> i64 wit
 
 Loads TLS 1.3 certificate + key from PEM files and blocks serving HTTPS + HTTP/2 on `127.0.0.1:port`.
 
-### `Request.method` · [L114](https://github.com/egoist/grace/blob/master/std/http.grace#L114)
+### `Request.method` · [L115](https://github.com/egoist/grace/blob/master/std/http.grace#L115)
 
 ```grace
 pub fn method(self) -> str
@@ -389,7 +389,7 @@ pub fn method(self) -> str
 
 Returns HTTP method (`"GET"`, `"POST"`, …).
 
-### `Request.path` · [L116](https://github.com/egoist/grace/blob/master/std/http.grace#L116)
+### `Request.path` · [L117](https://github.com/egoist/grace/blob/master/std/http.grace#L117)
 
 ```grace
 pub fn path(self) -> str
@@ -397,7 +397,7 @@ pub fn path(self) -> str
 
 Returns URL-decoded request path.
 
-### `Request.raw_query` · [L118](https://github.com/egoist/grace/blob/master/std/http.grace#L118)
+### `Request.raw_query` · [L119](https://github.com/egoist/grace/blob/master/std/http.grace#L119)
 
 ```grace
 pub fn raw_query(self) -> str
@@ -405,7 +405,7 @@ pub fn raw_query(self) -> str
 
 Returns raw query string (without leading `?`).
 
-### `Request.body` · [L120](https://github.com/egoist/grace/blob/master/std/http.grace#L120)
+### `Request.body` · [L121](https://github.com/egoist/grace/blob/master/std/http.grace#L121)
 
 ```grace
 pub fn body(self) -> str
@@ -413,7 +413,7 @@ pub fn body(self) -> str
 
 Returns request body as UTF-8 string.
 
-### `Request.body_bytes` · [L122](https://github.com/egoist/grace/blob/master/std/http.grace#L122)
+### `Request.body_bytes` · [L123](https://github.com/egoist/grace/blob/master/std/http.grace#L123)
 
 ```grace
 pub fn body_bytes(self) -> Bytes
@@ -421,7 +421,7 @@ pub fn body_bytes(self) -> Bytes
 
 Returns raw binary request body bytes (NUL-safe).
 
-### `Request.remote_addr` · [L124](https://github.com/egoist/grace/blob/master/std/http.grace#L124)
+### `Request.remote_addr` · [L125](https://github.com/egoist/grace/blob/master/std/http.grace#L125)
 
 ```grace
 pub fn remote_addr(self) -> str
@@ -429,7 +429,7 @@ pub fn remote_addr(self) -> str
 
 Returns client remote IP address.
 
-### `Request.param` · [L126](https://github.com/egoist/grace/blob/master/std/http.grace#L126)
+### `Request.param` · [L127](https://github.com/egoist/grace/blob/master/std/http.grace#L127)
 
 ```grace
 pub fn param(self, name: str) -> str
@@ -437,7 +437,7 @@ pub fn param(self, name: str) -> str
 
 Returns named route parameter `:name` or wildcard `*name`.
 
-### `Request.query` · [L128](https://github.com/egoist/grace/blob/master/std/http.grace#L128)
+### `Request.query` · [L129](https://github.com/egoist/grace/blob/master/std/http.grace#L129)
 
 ```grace
 pub fn query(self, name: str) -> str
@@ -445,7 +445,7 @@ pub fn query(self, name: str) -> str
 
 Returns query parameter `name`, or `""` if absent.
 
-### `Request.query_or` · [L130](https://github.com/egoist/grace/blob/master/std/http.grace#L130)
+### `Request.query_or` · [L131](https://github.com/egoist/grace/blob/master/std/http.grace#L131)
 
 ```grace
 pub fn query_or(self, name: str, default_val: str) -> str
@@ -453,7 +453,7 @@ pub fn query_or(self, name: str, default_val: str) -> str
 
 Returns query parameter `name`, or `default_val` if absent.
 
-### `Request.query_i64` · [L132](https://github.com/egoist/grace/blob/master/std/http.grace#L132)
+### `Request.query_i64` · [L133](https://github.com/egoist/grace/blob/master/std/http.grace#L133)
 
 ```grace
 pub fn query_i64(self, name: str, default_val: i64) -> i64
@@ -461,7 +461,7 @@ pub fn query_i64(self, name: str, default_val: i64) -> i64
 
 Parses query parameter `name` as `i64`, falling back to `default_val`.
 
-### `Request.header` · [L134](https://github.com/egoist/grace/blob/master/std/http.grace#L134)
+### `Request.header` · [L135](https://github.com/egoist/grace/blob/master/std/http.grace#L135)
 
 ```grace
 pub fn header(self, name: str) -> str
@@ -469,7 +469,7 @@ pub fn header(self, name: str) -> str
 
 Returns request header `name` (case-insensitive), or `""`.
 
-### `Request.cookie` · [L136](https://github.com/egoist/grace/blob/master/std/http.grace#L136)
+### `Request.cookie` · [L137](https://github.com/egoist/grace/blob/master/std/http.grace#L137)
 
 ```grace
 pub fn cookie(self, name: str) -> str
@@ -477,7 +477,7 @@ pub fn cookie(self, name: str) -> str
 
 Returns cookie value `name` from the `Cookie` header, or `""`.
 
-### `Request.json` · [L138](https://github.com/egoist/grace/blob/master/std/http.grace#L138)
+### `Request.json` · [L139](https://github.com/egoist/grace/blob/master/std/http.grace#L139)
 
 ```grace
 pub fn json(self) -> JsonDoc
@@ -485,7 +485,7 @@ pub fn json(self) -> JsonDoc
 
 Parses the request body into a `JsonDoc`.
 
-### `Response.new` · [L146](https://github.com/egoist/grace/blob/master/std/http.grace#L146)
+### `Response.new` · [L147](https://github.com/egoist/grace/blob/master/std/http.grace#L147)
 
 ```grace
 pub fn new(status: i64, content_type: str, body: str) -> Response
@@ -493,7 +493,7 @@ pub fn new(status: i64, content_type: str, body: str) -> Response
 
 Creates a response with HTTP `status`, `content_type`, and `body`.
 
-### `Response.bytes` · [L148](https://github.com/egoist/grace/blob/master/std/http.grace#L148)
+### `Response.bytes` · [L149](https://github.com/egoist/grace/blob/master/std/http.grace#L149)
 
 ```grace
 pub fn bytes(status: i64, content_type: str, body: Bytes) -> Response
@@ -501,7 +501,7 @@ pub fn bytes(status: i64, content_type: str, body: Bytes) -> Response
 
 Creates a binary-safe response with HTTP `status`, `content_type`, and raw `Bytes` body.
 
-### `Response.html` · [L150](https://github.com/egoist/grace/blob/master/std/http.grace#L150)
+### `Response.html` · [L151](https://github.com/egoist/grace/blob/master/std/http.grace#L151)
 
 ```grace
 pub fn html(status: i64, body: str) -> Response
@@ -509,7 +509,7 @@ pub fn html(status: i64, body: str) -> Response
 
 Creates an HTML response (`Response.html(body)` defaults to 200, or `Response.html(status, body)`).
 
-### `Response.json` · [L152](https://github.com/egoist/grace/blob/master/std/http.grace#L152)
+### `Response.json` · [L153](https://github.com/egoist/grace/blob/master/std/http.grace#L153)
 
 ```grace
 pub fn json(status: i64, body: str) -> Response
@@ -517,7 +517,7 @@ pub fn json(status: i64, body: str) -> Response
 
 Creates a JSON response (`Response.json(body)` defaults to 200, or `Response.json(status, body)`).
 
-### `Response.text` · [L154](https://github.com/egoist/grace/blob/master/std/http.grace#L154)
+### `Response.text` · [L155](https://github.com/egoist/grace/blob/master/std/http.grace#L155)
 
 ```grace
 pub fn text(status: i64, body: str) -> Response
@@ -525,7 +525,7 @@ pub fn text(status: i64, body: str) -> Response
 
 Creates a plain-text response (`Response.text(body)` defaults to 200, or `Response.text(status, body)`).
 
-### `Response.empty` · [L156](https://github.com/egoist/grace/blob/master/std/http.grace#L156)
+### `Response.empty` · [L157](https://github.com/egoist/grace/blob/master/std/http.grace#L157)
 
 ```grace
 pub fn empty(status: i64) -> Response
@@ -533,7 +533,7 @@ pub fn empty(status: i64) -> Response
 
 Creates an empty response (`Response.empty()` defaults to 204, or `Response.empty(status)`).
 
-### `Response.redirect` · [L158](https://github.com/egoist/grace/blob/master/std/http.grace#L158)
+### `Response.redirect` · [L159](https://github.com/egoist/grace/blob/master/std/http.grace#L159)
 
 ```grace
 pub fn redirect(location: str, status: i64) -> Response
@@ -541,7 +541,7 @@ pub fn redirect(location: str, status: i64) -> Response
 
 Creates an HTTP redirect (`Response.redirect(location)` defaults to 302, or `Response.redirect(location, status)`).
 
-### `Response.status` · [L160](https://github.com/egoist/grace/blob/master/std/http.grace#L160)
+### `Response.status` · [L161](https://github.com/egoist/grace/blob/master/std/http.grace#L161)
 
 ```grace
 pub fn status(mut self, code: i64) -> Response
@@ -549,7 +549,7 @@ pub fn status(mut self, code: i64) -> Response
 
 Overrides the HTTP status code and returns `self` for chaining.
 
-### `Response.header` · [L162](https://github.com/egoist/grace/blob/master/std/http.grace#L162)
+### `Response.header` · [L163](https://github.com/egoist/grace/blob/master/std/http.grace#L163)
 
 ```grace
 pub fn header(mut self, name: str, value: str) -> Response
@@ -557,7 +557,7 @@ pub fn header(mut self, name: str, value: str) -> Response
 
 Adds response header `name: value` and returns `self` for chaining.
 
-### `Response.cookie` · [L164](https://github.com/egoist/grace/blob/master/std/http.grace#L164)
+### `Response.cookie` · [L165](https://github.com/egoist/grace/blob/master/std/http.grace#L165)
 
 ```grace
 pub fn cookie(mut self, name: str, value: str) -> Response
@@ -565,7 +565,7 @@ pub fn cookie(mut self, name: str, value: str) -> Response
 
 Adds a `Set-Cookie: name=value` header and returns `self` for chaining.
 
-### `HttpResp.status` · [L172](https://github.com/egoist/grace/blob/master/std/http.grace#L172)
+### `HttpResp.status` · [L173](https://github.com/egoist/grace/blob/master/std/http.grace#L173)
 
 ```grace
 pub fn status(self) -> i64
@@ -573,7 +573,7 @@ pub fn status(self) -> i64
 
 Returns HTTP status code (e.g. `200`, `404`), or `0` on connection/TLS error.
 
-### `HttpResp.ok` · [L174](https://github.com/egoist/grace/blob/master/std/http.grace#L174)
+### `HttpResp.ok` · [L175](https://github.com/egoist/grace/blob/master/std/http.grace#L175)
 
 ```grace
 pub fn ok(self) -> bool
@@ -581,7 +581,7 @@ pub fn ok(self) -> bool
 
 Returns `true` if `200 <= status() < 300`.
 
-### `HttpResp.body` · [L176](https://github.com/egoist/grace/blob/master/std/http.grace#L176)
+### `HttpResp.body` · [L177](https://github.com/egoist/grace/blob/master/std/http.grace#L177)
 
 ```grace
 pub fn body(self) -> str
@@ -589,7 +589,7 @@ pub fn body(self) -> str
 
 Returns decoded response body (handles HTTP/2 & HTTP/1.1 chunked transfer encoding automatically).
 
-### `HttpResp.body_bytes` · [L178](https://github.com/egoist/grace/blob/master/std/http.grace#L178)
+### `HttpResp.body_bytes` · [L179](https://github.com/egoist/grace/blob/master/std/http.grace#L179)
 
 ```grace
 pub fn body_bytes(self) -> Bytes
@@ -597,7 +597,7 @@ pub fn body_bytes(self) -> Bytes
 
 Returns raw decoded response body bytes (NUL-safe).
 
-### `HttpResp.header` · [L180](https://github.com/egoist/grace/blob/master/std/http.grace#L180)
+### `HttpResp.header` · [L181](https://github.com/egoist/grace/blob/master/std/http.grace#L181)
 
 ```grace
 pub fn header(self, name: str) -> str
@@ -605,7 +605,7 @@ pub fn header(self, name: str) -> str
 
 Returns response header `name` (case-insensitive), or `""`.
 
-### `HttpResp.json` · [L182](https://github.com/egoist/grace/blob/master/std/http.grace#L182)
+### `HttpResp.json` · [L183](https://github.com/egoist/grace/blob/master/std/http.grace#L183)
 
 ```grace
 pub fn json(self) -> JsonDoc
@@ -613,7 +613,7 @@ pub fn json(self) -> JsonDoc
 
 Parses the response body into a `JsonDoc`.
 
-### `HttpClient.new` · [L595](https://github.com/egoist/grace/blob/master/std/http.grace#L595)
+### `HttpClient.new` · [L596](https://github.com/egoist/grace/blob/master/std/http.grace#L596)
 
 ```grace
 pub fn new() -> HttpClient
@@ -621,7 +621,7 @@ pub fn new() -> HttpClient
 
 Creates an `HttpClient` with OS Root CA verification, TLS 1.3 + HTTP/2 ALPN (`h2,http/1.1`), auto gzip/deflate decompression, and 15s timeout.
 
-### `HttpClient.with_decompress` · [L606](https://github.com/egoist/grace/blob/master/std/http.grace#L606)
+### `HttpClient.with_decompress` · [L607](https://github.com/egoist/grace/blob/master/std/http.grace#L607)
 
 ```grace
 pub fn with_decompress(take self, enabled: bool) -> HttpClient
@@ -629,7 +629,7 @@ pub fn with_decompress(take self, enabled: bool) -> HttpClient
 
 Enables or disables automatic `Content-Encoding: gzip` / `deflate` response decompression.
 
-### `HttpClient.with_timeout` · [L612](https://github.com/egoist/grace/blob/master/std/http.grace#L612)
+### `HttpClient.with_timeout` · [L613](https://github.com/egoist/grace/blob/master/std/http.grace#L613)
 
 ```grace
 pub fn with_timeout(take self, timeout_ms: i64) -> HttpClient
@@ -637,7 +637,7 @@ pub fn with_timeout(take self, timeout_ms: i64) -> HttpClient
 
 Sets connect/read timeout in milliseconds.
 
-### `HttpClient.with_header` · [L618](https://github.com/egoist/grace/blob/master/std/http.grace#L618)
+### `HttpClient.with_header` · [L619](https://github.com/egoist/grace/blob/master/std/http.grace#L619)
 
 ```grace
 pub fn with_header(take self, name: str, value: str) -> HttpClient
@@ -645,7 +645,7 @@ pub fn with_header(take self, name: str, value: str) -> HttpClient
 
 Appends a default request header sent on every HTTP, SSE, and WebSocket call.
 
-### `HttpClient.with_bearer` · [L627](https://github.com/egoist/grace/blob/master/std/http.grace#L627)
+### `HttpClient.with_bearer` · [L628](https://github.com/egoist/grace/blob/master/std/http.grace#L628)
 
 ```grace
 pub fn with_bearer(take self, token: str) -> HttpClient
@@ -653,7 +653,7 @@ pub fn with_bearer(take self, token: str) -> HttpClient
 
 Sets `Authorization: Bearer <token>` on every request.
 
-### `HttpClient.with_ca_pem` · [L632](https://github.com/egoist/grace/blob/master/std/http.grace#L632)
+### `HttpClient.with_ca_pem` · [L633](https://github.com/egoist/grace/blob/master/std/http.grace#L633)
 
 ```grace
 pub fn with_ca_pem(take self, ca_pem: str) -> HttpClient
@@ -661,7 +661,7 @@ pub fn with_ca_pem(take self, ca_pem: str) -> HttpClient
 
 Pins TLS verification to a custom PEM Root CA bundle.
 
-### `HttpClient.with_insecure_tls` · [L639](https://github.com/egoist/grace/blob/master/std/http.grace#L639)
+### `HttpClient.with_insecure_tls` · [L640](https://github.com/egoist/grace/blob/master/std/http.grace#L640)
 
 ```grace
 pub fn with_insecure_tls(take self, skip_verify: bool) -> HttpClient
@@ -669,7 +669,7 @@ pub fn with_insecure_tls(take self, skip_verify: bool) -> HttpClient
 
 Disables or re-enables peer certificate verification (local dev/tests only).
 
-### `HttpClient.with_http2` · [L645](https://github.com/egoist/grace/blob/master/std/http.grace#L645)
+### `HttpClient.with_http2` · [L646](https://github.com/egoist/grace/blob/master/std/http.grace#L646)
 
 ```grace
 pub fn with_http2(take self, enabled: bool) -> HttpClient
@@ -677,7 +677,7 @@ pub fn with_http2(take self, enabled: bool) -> HttpClient
 
 Enables (`"h2,http/1.1"`) or disables (`"http/1.1"`) HTTP/2 ALPN negotiation.
 
-### `HttpClient.with_redirects` · [L652](https://github.com/egoist/grace/blob/master/std/http.grace#L652)
+### `HttpClient.with_redirects` · [L653](https://github.com/egoist/grace/blob/master/std/http.grace#L653)
 
 ```grace
 pub fn with_redirects(take self, max_hops: i64) -> HttpClient
@@ -685,7 +685,7 @@ pub fn with_redirects(take self, max_hops: i64) -> HttpClient
 
 Enables automatic redirect following up to `max_hops` (e.g. `5`).
 
-### `HttpClient.request` · [L664](https://github.com/egoist/grace/blob/master/std/http.grace#L664)
+### `HttpClient.request` · [L665](https://github.com/egoist/grace/blob/master/std/http.grace#L665)
 
 ```grace
 pub fn request(self, method: str, url: str, body: str, content_type: str, extra_headers: str) -> HttpResp
@@ -693,25 +693,25 @@ pub fn request(self, method: str, url: str, body: str, content_type: str, extra_
 
 Sends an HTTP/HTTPS/HTTP2 request with custom method, body, content-type, and extra headers.
 
-### `HttpClient.get` · [L711](https://github.com/egoist/grace/blob/master/std/http.grace#L711)
+### `HttpClient.get` · [L712](https://github.com/egoist/grace/blob/master/std/http.grace#L712)
 
 ```grace
 pub fn get(self, url: str) -> HttpResp
 ```
 
-### `HttpClient.post` · [L715](https://github.com/egoist/grace/blob/master/std/http.grace#L715)
+### `HttpClient.post` · [L716](https://github.com/egoist/grace/blob/master/std/http.grace#L716)
 
 ```grace
 pub fn post(self, url: str, body: str, content_type: str) -> HttpResp
 ```
 
-### `HttpClient.post_json` · [L719](https://github.com/egoist/grace/blob/master/std/http.grace#L719)
+### `HttpClient.post_json` · [L720](https://github.com/egoist/grace/blob/master/std/http.grace#L720)
 
 ```grace
 pub fn post_json(self, url: str, json_body: str) -> HttpResp
 ```
 
-### `HttpClient.get_sse` · [L724](https://github.com/egoist/grace/blob/master/std/http.grace#L724)
+### `HttpClient.get_sse` · [L725](https://github.com/egoist/grace/blob/master/std/http.grace#L725)
 
 ```grace
 pub fn get_sse(self, url: str) -> SseStream
@@ -719,7 +719,7 @@ pub fn get_sse(self, url: str) -> SseStream
 
 Opens a streaming GET Server-Sent Events connection using this client's headers and TLS config.
 
-### `HttpClient.post_sse` · [L729](https://github.com/egoist/grace/blob/master/std/http.grace#L729)
+### `HttpClient.post_sse` · [L730](https://github.com/egoist/grace/blob/master/std/http.grace#L730)
 
 ```grace
 pub fn post_sse(self, url: str, json_body: str) -> SseStream
@@ -727,7 +727,7 @@ pub fn post_sse(self, url: str, json_body: str) -> SseStream
 
 Sends a POST JSON request and returns an incremental SSE token stream (ideal for OpenAI/Anthropic APIs).
 
-### `HttpClient.ws` · [L734](https://github.com/egoist/grace/blob/master/std/http.grace#L734)
+### `HttpClient.ws` · [L735](https://github.com/egoist/grace/blob/master/std/http.grace#L735)
 
 ```grace
 pub fn ws(self, url: str) -> WsConn
@@ -735,7 +735,7 @@ pub fn ws(self, url: str) -> WsConn
 
 Connects a WebSocket (`ws://` or `wss://`) using this client's headers and TLS config.
 
-### `HttpClient.open_h2` · [L739](https://github.com/egoist/grace/blob/master/std/http.grace#L739)
+### `HttpClient.open_h2` · [L740](https://github.com/egoist/grace/blob/master/std/http.grace#L740)
 
 ```grace
 pub fn open_h2(self, host: str, port: i64) -> H2Client

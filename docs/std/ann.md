@@ -440,7 +440,7 @@ pub fn compact(mut self)
 Packs inverted lists into contiguous CSR memory layout for sequential L1-hot ADC scanning,
 preserving any previously compacted or deserialized CSR entries and releasing staging RAM.
 
-### `IvfPqIndex.search` · [L2408](https://github.com/egoist/grace/blob/master/std/ann.grace#L2408)
+### `IvfPqIndex.search` · [L2406](https://github.com/egoist/grace/blob/master/std/ann.grace#L2406)
 
 ```grace
 pub fn search(mut self, query: Vec[f32], q_off: i64, k: i64, nprobe0: i64) -> Vec[SearchHit]
@@ -448,7 +448,7 @@ pub fn search(mut self, query: Vec[f32], q_off: i64, k: i64, nprobe0: i64) -> Ve
 
 Asymmetric Distance Computation (ADC) search over the top `nprobe` Voronoi cells.
 
-### `IvfPqIndex.search_rerank` · [L2578](https://github.com/egoist/grace/blob/master/std/ann.grace#L2578)
+### `IvfPqIndex.search_rerank` · [L2576](https://github.com/egoist/grace/blob/master/std/ann.grace#L2576)
 
 ```grace
 pub fn search_rerank(
@@ -458,7 +458,7 @@ pub fn search_rerank(
 
 Two-stage IVF-PQ search + exact `f32x8` rerank on top `rerank_k` candidates using `raw_vecs`.
 
-### `IvfPqIndex.to_bytes` · [L2600](https://github.com/egoist/grace/blob/master/std/ann.grace#L2600)
+### `IvfPqIndex.to_bytes` · [L2598](https://github.com/egoist/grace/blob/master/std/ann.grace#L2598)
 
 ```grace
 pub fn to_bytes(mut self) -> Bytes
@@ -466,7 +466,7 @@ pub fn to_bytes(mut self) -> Bytes
 
 Serializes the trained IVF-PQ index (centroids, codebooks, CSR codes & IDs) to `.gann` bytes.
 
-### `IvfPqIndex.from_bytes` · [L2632](https://github.com/egoist/grace/blob/master/std/ann.grace#L2632)
+### `IvfPqIndex.from_bytes` · [L2630](https://github.com/egoist/grace/blob/master/std/ann.grace#L2630)
 
 ```grace
 pub fn from_bytes(buf: Bytes) -> IvfPqIndex

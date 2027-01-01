@@ -1,0 +1,174 @@
+// `.clone()` gives an independent copy of every type, and a type that owns something but has no `clone` is rejected.
+// `tests/clone_tests.grace` turns every row into a program. Shared helpers come first, then one row per case,
+// columns separated by ` ## `:
+//   want ## name ## statements ## extra declarations (optional)
+// `want` is what the statements print, lines joined by `|`, or `error[code]` when `grace check` must reject the
+// program. Every value of type `D` made by a case is dropped exactly once. `\n` is a line break.
+use std.str
+use std.prelude.{Option, Result, Clone}
+use std.collections.{Map, Set, IndexMap, IndexSet, HashMap, SecureMap, HashSet, StrMap, Dict, Deque, BinaryHeap}
+static mut made: i64 = 0
+static mut dropped: i64 = 0
+struct D { id: i64, k: i64 }
+impl D { fn __drop(mut self) { dropped += 1 } fn clone(self) -> D { mk(self.id) } }
+fn mk(i: i64) -> D { made += 1; D { id: i, k: 1 } }
+struct P { name: str, n: i64 }
+struct Q { p: P, k: i64, e: E }
+copy struct C { x: i32, y: f64 }
+enum E { A, B(i64), C(str) }
+@derive(Clone)
+enum F { A, B(Vec[i64]), C(D), G(str, D, i64) }
+@derive(Clone)
+struct S { a: i64, b: str, v: Vec[i64], d: D, vd: Vec[D], sv: StrVec, by: Bytes, vv: Vec[Vec[i64]], o: Option[Vec[i64]], t: (i64, Vec[i64]), f: F, od: Option[D], p: P, m: Map[str, D], sb: StringBuilder }
+fn mks(i: i64) -> S {
+  var m: Map[str, D] = Map.new()
+  m.insert("k" + str.from_i64(i), mk(i))
+  var sb = StringBuilder.new()
+  sb.push_str("sb")
+  S { a: i, b: "x", v: [1,2], d: mk(1), vd: [mk(i), mk(2)], sv: StrVec.new(), by: Bytes.zeroed(3), vv: [[1,2],[3]], o: Option.Some([5]), t: (1, [7,8]), f: F.G("g", mk(4), 9), od: Option.Some(mk(8)), p: P { name: "n", n: 3 }, m: m, sb: sb }
+}
+static mut g_i: Vec[i64] = 0
+static mut g_e: Vec[D] = 0
+fn mkv() -> Vec[D] { [mk(1), mk(2)] }
+fn dupv(v: Vec[D]) -> Vec[D] { v.clone() }
+fn pick(v: Vec[D], b: bool) -> Vec[D] { if b { return v.clone() }; let w = v.clone(); w }
+fn addto(mut v: Vec[D]) { let w = v.clone(); for take d in w { v.push(d) } }
+fn dup[T](x: T) -> T { x.clone() }
+struct Box2[T] { items: Vec[T], one: T }
+impl[T] Box2[T] { fn copy(self) -> Box2[T] { Box2[T] { items: self.items.clone(), one: self.one.clone() } } }
+enum Tree { Leaf, Node(Tree, i64, Tree) }
+@derive(Clone)
+enum T2 { L, N(T2, D, T2) }
+fn t2(n: i64) -> T2 { if n == 0 { return T2.L }; T2.N(t2(n - 1), mk(n), t2(n - 1)) }
+@derive(Clone)
+struct Plain { n: i64, s: str }
+struct Hold { v: Vec[D], d: D }
+fn rd(v: Vec[D]) -> i64 { v.len() }
+fn eat(take v: Vec[D]) { }
+fn first(v: Vec[D]) -> i64 { let w = v.clone(); if w.len() == 0 { return -1 }; for d in w { if d.id == 1 { return d.id } }; 0 }
+fn dd(d: D) -> D { mk(d.id) }
+@derive(Clone)
+struct G[T] { v: Vec[T], t: T, o: Option[T] }
+@derive(Clone)
+enum M[K, V] { N, S(K), B(Vec[V], str) }
+@derive(Clone)
+struct U { g: G[D], m: M[i64, D] }
+fn need[T: Clone](x: T) -> T { x.clone() }
+struct No { id: i64 }
+impl No { fn __drop(mut self) { } }
+struct NoV { v: Vec[i64] }
+enum NoE { A, B(No) }
+fn no() -> No { No { id: 1 } }
+struct H[T] { t: Vec[T] }
+impl[T] H[T] { fn new() -> H[T] { H[T] { t: [] } } fn cp(self) -> H[T] { H[T] { t: self.t.clone() } } fn cp2(self) -> H[T] { self.cp() } }
+// ---
+1 3 9 4 ## i64 ## var v: Vec[i64] = [1,2,3]; var w = v.clone(); w[0] = 9; w.push(4); println("${v[0]} ${v.len()} ${w[0]} ${w.len()}")
+1 3 255 4 ## u8 ## var v: Vec[u8] = [1,2,255]; var w = v.clone(); w[0] = 9; w.push(4); println("${v[0]} ${v.len()} ${w[2]} ${w.len()}")
+2 -1 9 ## i8 ## var v: Vec[i8] = [-1,2]; var w = v.clone(); w[1] = 9; println("${v[1]} ${w[0]} ${w[1]}")
+2 -1 9 ## i16 ## var v: Vec[i16] = [-1,2]; var w = v.clone(); w[1] = 9; println("${v[1]} ${w[0]} ${w[1]}")
+2 -1 9 ## i32 ## var v: Vec[i32] = [-1,2]; var w = v.clone(); w[1] = 9; println("${v[1]} ${w[0]} ${w[1]}")
+2 4000000000 9 ## u32 ## var v: Vec[u32] = [4000000000,2]; var w = v.clone(); w[1] = 9; println("${v[1]} ${w[0]} ${w[1]}")
+2.5 1.5 9.5 ## f32 ## var v: Vec[f32] = [1.5,2.5]; var w = v.clone(); w[1] = 9.5; println("${v[1]} ${w[0]} ${w[1]}")
+2.5 1.5 9.5 ## f64 ## var v = [1.5,2.5]; var w = v.clone(); w[1] = 9.5; println("${v[1]} ${w[0]} ${w[1]}")
+false true true ## bool ## var v = [true,false]; var w = v.clone(); w[1] = true; println("${v[1]} ${w[0]} ${w[1]}")
+b a c d ## str ## var v: Vec[str] = ["a","b"]; var w = v.clone(); w[1] = "c"; w.push("d"); println("${v[1]} ${w[0]} ${w[1]} ${w[2]}")
+b a c d ## strlit ## var v = ["a","b"]; var w = v.clone(); w[1] = "c"; w.push("d"); println("${v[1]} ${w[0]} ${w[1]} ${w[2]}")
+1 a 2 z ## plain ## var v = [P { name: "a", n: 1 }]; var w = v.clone(); w[0].n = 2; w[0].name = "z"; println("${v[0].n} ${v[0].name} ${w[0].n} ${w[0].name}")
+1 2|4 ## nested ## var v = [Q { p: P { name: "a", n: 1 }, k: 1, e: E.B(4) }]; var w = v.clone(); w[0].p.n = 2; w[0].e = E.A; println("${v[0].p.n} ${w[0].p.n}"); if v[0].e is .B(x) { println(x) }
+1 2 2.5 ## copyst ## var v = [C { x: 1, y: 2.5 }]; var w = v.clone(); w[0].x = 2; println("${v[0].x} ${w[0].x} ${w[0].y}")
+1 9 2 5 ## drops ## var v = [mk(1), mk(2)]; var w = v.clone(); w[0].id = 9; w.push(mk(3)); println("${v[0].id} ${w[0].id} ${w[1].id} ${made}")
+1|7|q ## enum1 ## var v = [E.B(1), E.A, E.C("q")]; var w = v.clone(); w[0] = E.B(7); if v[0] is .B(x) { println(x) }; if w[0] is .B(x) { println(x) }; if w[2] is .C(x) { println(x) }
+1|7|s 4 5 ## enum2 ## var v = [F.B([1]), F.A, F.C(mk(3)), F.G("s", mk(4), 5)]; var w = v.clone(); if w[0] is .B(mut x) { x[0] = 7 }; if v[0] is .B(x) { println(x[0]) }; if w[0] is .B(x) { println(x[0]) }; if w[3] is .G(a, b, c) { println("${a} ${b.id} ${c}") }
+1 2 5 6 4 ## tup ## var v = [(1, [2, 3], mk(4))]; var w = v.clone(); w[0].0 = 5; w[0].1[0] = 6; println("${v[0].0} ${v[0].1[0]} ${w[0].0} ${w[0].1[0]} ${w[0].2.id}")
+3 6 ## tupt ## var v: Vec[(i64, Vec[D])] = []; v.push((1, [mk(3)])); var w = v.clone(); w[0].1[0].id = 6; println("${v[0].1[0].id} ${w[0].1[0].id}")
+2 6 4 ## tuploc ## let t = (1, [2, 3], mk(4)); var u = t.clone(); u.1[0] = 6; println("${t.1[0]} ${u.1[0]} ${u.2.id}")
+1 0 7 1 3 ## vecvec ## var v: Vec[Vec[D]] = [[mk(1)], [], [mk(2), mk(3)]]; var w = v.clone(); w[0][0].id = 7; w[1].push(mk(9)); println("${v[0][0].id} ${v[1].len()} ${w[0][0].id} ${w[1].len()} ${w[2][1].id}")
+a b ## vvstr ## var v: Vec[Vec[str]] = [["a"]]; var w = v.clone(); w[0][0] = "b"; println("${v[0][0]} ${w[0][0]}")
+1|true ## opt ## var v: Vec[Option[Vec[i64]]] = [Option.Some([1]), Option.None]; var w = v.clone(); if w[0] is .Some(mut x) { x[0] = 3 }; if v[0] is .Some(x) { println(x[0]) }; println("${w[1].is_none()}")
+1|true ## optd ## var v: Vec[Option[D]] = [Option.Some(mk(1)), Option.None]; var w = v.clone(); if w[0] is .Some(mut x) { x.id = 3 }; if v[0] is .Some(x) { println(x.id) }; println("${w[1].is_none()}")
+1|4 ## opti ## var v: Vec[Option[i64]] = [Option.Some(1), Option.None]; var w = v.clone(); w[0] = Option.Some(4); if v[0] is .Some(x) { println(x) }; if w[0] is .Some(x) { println(x) }
+1|a5 ## optl ## let o: Option[D] = Option.Some(mk(1)); let p = o.clone(); let q: Option[str] = Option.Some("a" + str.from_i64(5)); let r = q.clone(); if p is .Some(x) { println(x.id) }; if r is .Some(x) { println(x) }
+1|3 ## res ## let o: Result[D, Vec[i64]] = Result.Ok(mk(1)); let p = o.clone(); let q: Result[D, Vec[i64]] = Result.Err([3]); let r = q.clone(); if p is .Ok(x) { println(x.id) }; if r is .Err(x) { println(x[0]) }
+5|1 1 5 0 0 1 7 3 sb 1 2 sb!|5 ## derive ## let s = mks(5); var t = s.clone(); t.v[0] = 50; t.d.id = 51; t.vd[0].id = 52; t.sv.push("z"); t.by[0] = 53; t.vv[0][0] = 54; t.t.1[0] = 55; t.p.n = 56; t.sb.push_str("!"); t.m.insert("q", mk(1)); if t.o is .Some(mut x) { x[0] = 57 }; if s.o is .Some(x) { println(x[0]) }; println("${s.v[0]} ${s.d.id} ${s.vd[0].id} ${s.sv.len()} ${s.by[0]} ${s.vv[0][0]} ${s.t.1[0]} ${s.p.n} ${s.sb.finish()} ${s.m.len()} ${t.m.len()} ${t.sb.finish()}"); let _ = t.m.with_get("k5", |d| println(d.id))
+2 9 2 3 2 ## derivev ## let v = [mks(1), mks(2)]; var w = v.clone(); w[0].vd[1].id = 9; w[1].vv[0].push(3); println("${v[0].vd[1].id} ${w[0].vd[1].id} ${v[1].vv[0].len()} ${w[1].vv[0].len()} ${w[1].vd[0].id}")
+1 7 ## untyped ## var v = Vec.new(); v.push(mk(1)); v.push(mk(2)); var w = v.clone(); w[0].id = 7; println("${v[0].id} ${w[0].id}")
+1 7 ## untyped2 ## var v = Vec.new(); v.push([1]); v.push([2]); var w = v.clone(); w[0][0] = 7; println("${v[0][0]} ${w[0][0]}")
+0|1|2 ## untyped4 ## var v = Vec.new(); for i in 0..3 { let w = v.clone(); println(w.len()); v.push(i) }
+1 ## untyped5 ## var v = Vec.new(); v.push(F.C(mk(1))); let w = v.clone(); if w[0] is .C(d) { println(d.id) }
+0 1 0 1 ## empty ## let v: Vec[D] = []; var w = v.clone(); w.push(mk(1)); let a: Vec[i64] = []; var b = a.clone(); b.push(1); println("${v.len()} ${w.len()} ${a.len()} ${b.len()}")
+49999 300000 299999 7 ## large ## var v: Vec[D] = []; for i in 0..50000 { v.push(mk(i)) }; let w = v.clone(); var a: Vec[i64] = []; for i in 0..300000 { a.push(i) }; var b = a.clone(); b.push(7); println("${w[49999].id} ${a.len()} ${b[299999]} ${b[300000]}")
+7 3 8 4 ## bytes ## var b = Bytes.zeroed(3); b[1] = 7; var c = b.clone(); c[1] = 8; c.push(1); println("${b[1]} ${b.len()} ${c[1]} ${c.len()}")
+a 2 z bb 3 ## strvec ## var b = StrVec.new(); b.push("a"); b.push("bb"); var c = b.clone(); c.set(0, "z"); c.push("c"); println("${b.get(0)} ${b.len()} ${c.get(0)} ${c.get(1)} ${c.len()}")
+ab 103|0 ## sb ## var b = StringBuilder.new(); b.push_str("ab"); var c = b.clone(); c.push_str("cd"); for i in 0..99 { c.push_byte(65) }; println("${b.finish()} ${c.len()}"); let e = StringBuilder.new(); let f = e.clone(); println(f.len())
+5 1.5 x5 true ## scalars ## let a = 5; let b = a.clone(); let c = 1.5; let d = c.clone(); let s = "x" + str.from_i64(b); let t = s.clone(); let f = true; println("${b} ${d} ${t} ${f.clone()}")
+1 5|3 ## plainloc ## let p = P { name: "a", n: 1 }; var q = p.clone(); q.n = 5; println("${p.n} ${q.n}"); let e = E.B(3); let g = e.clone(); if g is .B(x) { println(x) }
+1 9|2|7|2 ## field ## let s = mks(1); var v = s.vd.clone(); v[0].id = 9; println("${s.vd[0].id} ${v[0].id}"); let x = s.vv[0].clone(); println(x[1]); let y = s.t.1.clone(); println(y[0]); let z = s.vd[1].clone(); println(z.id)
+2|2 ## temp ## println([mk(1), mk(2)].clone().len()); println(mkv().clone()[1].id)
+2 2 ## store ## let v = mkv(); var o: Vec[Vec[D]] = []; o.push(v.clone()); o.push(v.clone()); let h = F.G("a", v[0].clone(), 1); o[0] = v.clone(); println("${o[0].len()} ${o[1][1].id}")
+2|2 ## ret ## let v = mkv(); let w = dupv(v); println(w[1].id); let x = pick(v, true); println(x.len())
+1 ## loopc ## let v = mkv(); for i in 0..1000 { let w = v.clone(); if i == 999 { println(w[0].id) } }
+2 2 ## closure ## let v = mkv(); let f = move || v.clone().len(); println("${f()} ${f()}")
+4 ## param ## var v = mkv(); addto(mut v); println(v.len())
+5|q|1.5|2|3|4|7|6 ## gen ## println(dup(5)); println(dup("q")); println(dup(1.5)); let v = dup(mkv()); println(v[1].id); println(dup(mk(3)).id); let o = dup(Option[D].Some(mk(4))); if o is .Some(d) { println(d.id) }; println(dup(P { name: "a", n: 7 }).n); if dup(F.C(mk(6))) is .C(d) { println(d.id) }
+9|9 ## ifs ## let v = mkv(); let w = if v.len() > 5 { v.clone() } else { [mk(9)] }; println(w[0].id); let x = match w.len() { 1 => w.clone(), _ => v.clone() }; println(x[0].id)
+49 49 true false false|5|99 ## map ## var m: Map[str, D] = Map.new(); for i in 0..50 { m.insert("k" + str.from_i64(i), mk(i)) }; let _ = m.remove("k3"); var n = m.clone(); let _ = n.with_get_mut("k5", |mut d| d.id = 99); n.insert("z", mk(1)); let _ = n.remove("k7"); println("${m.len()} ${n.len()} ${m.contains("k7")} ${n.contains("k7")} ${n.contains("k3")}"); let _ = m.with_get("k5", |d| println(d.id)); let _ = n.with_get("k5", |d| println(d.id))
+2|3 ## mapv ## var m: Map[i64, Vec[i64]] = Map.new(); m.insert(1, [1,2]); var n = m.clone(); let _ = n.with_get_mut(1, |mut v| v.push(3)); let _ = m.with_get(1, |v| println(v.len())); let _ = n.with_get(1, |v| println(v.len()))
+b1|q ## mapss ## var m: Map[str, str] = Map.new(); m.insert("a", "b" + str.from_i64(1)); let n = m.clone(); m.insert("a", "q"); println(n.get_or("a", "?")); println(m.get_or("a", "?"))
+1|5 ## mapp ## var m: Map[i64, P] = Map.new(); m.insert(1, P { name: "x", n: 1 }); var n = m.clone(); let _ = n.with_get_mut(1, |mut p| p.n = 5); let _ = m.with_get(1, |p| println(p.n)); let _ = n.with_get(1, |p| println(p.n))
+30 29 true true ## set ## var m: Set[str] = Set.new(); for i in 0..30 { let _ = m.insert("k" + str.from_i64(i)) }; var n = m.clone(); let _ = n.remove("k1"); println("${m.len()} ${n.len()} ${m.contains("k1")} ${n.contains("k2")}")
+30 30 k0 k1 q|9 ## imap ## var m: IndexMap[str, D] = IndexMap.new(); for i in 0..30 { m.insert("k" + str.from_i64(i), mk(i)) }; var n = m.clone(); let _ = n.remove("k0"); n.insert("q", mk(4)); println("${m.len()} ${n.len()} ${m.key_at(0)} ${n.key_at(0)} ${n.key_at(29)}"); let _ = n.with_get("k9", |d| println(d.id))
+2 b ## iset ## var m: IndexSet[str] = IndexSet.new(); let _ = m.insert("a"); let _ = m.insert("b"); var n = m.clone(); let _ = n.remove("a"); println("${m.len()} ${n.at(0)}")
+10 1 99 100 false|0 ## hmap ## var m = HashMap.new(); for i in 0..100 { m.insert(i, i * 2) }; let _ = m.remove(4); var n = m.clone(); n.insert(5, 1); n.insert(1000, 1); println("${m.get_or(5, 0)} ${n.get_or(5, 0)} ${m.len()} ${n.len()} ${n.contains(4)}"); let e = HashMap.new().clone(); println(e.len())
+10 1 198 ## smap ## var m = SecureMap.new(); for i in 0..100 { m.insert(i, i * 2) }; var n = m.clone(); n.insert(5, 1); println("${m.get_or(5, 0)} ${n.get_or(5, 0)} ${n.get_or(99, 0)}")
+true false 99 ## hset ## var m = HashSet.new(); for i in 0..100 { let _ = m.insert(i) }; var n = m.clone(); let _ = n.remove(5); println("${m.contains(5)} ${n.contains(5)} ${n.len()}")
+5 1 99 false ## strmap ## var m = StrMap.new(); for i in 0..100 { m.insert("k" + str.from_i64(i), i) }; let _ = m.remove("k9"); var n = m.clone(); n.insert("k5", 1); println("${m.get_or("k5", 0)} ${n.get_or("k5", 0)} ${n.len()} ${n.contains("k9")}")
+v w 99 false ## dict ## var m = Dict.new(); for i in 0..100 { m.set("k" + str.from_i64(i), "v") }; let _ = m.remove("k9"); var n = m.clone(); n.set("k5", "w"); println("${m.get("k5")} ${n.get("k5")} ${n.len()} ${n.contains("k9")}")
+20 19 100 1 19|4 ## deque ## var m = Deque.new(); for i in 0..20 { m.push_back(i) }; let _ = m.pop_front(); m.push_front(100); var n = m.clone(); let _ = n.pop_front(); println("${m.len()} ${n.len()} ${m.peek_front()} ${n.peek_front()} ${n.peek_back()}"); var e = Deque.new().clone(); e.push_back(4); println(e.pop_front())
+39998 39997 39999 39999|799900010|39998 ## heap ## var m = BinaryHeap.new(); for i in 0..40000 { m.push(i) }; let _ = m.pop(); var n = m.clone(); let _ = n.pop(); n.push(7); println("${m.peek()} ${n.peek()} ${m.len()} ${n.len()}"); var s = 0; while n.len() > 0 { s += n.pop() }; println(s); println(m.pop())
+1 0 ## vecmap ## var v: Vec[Map[str, D]] = []; var m: Map[str, D] = Map.new(); m.insert("a", mk(1)); v.push(m); var w = v.clone(); let _ = w[0].remove("a"); println("${v[0].len()} ${w[0].len()}")
+2 3 ## vechm ## var v: Vec[HashMap] = []; var m = HashMap.new(); m.insert(1, 2); v.push(m); var w = v.clone(); w[0].insert(1, 3); println("${v[0].get_or(1, 0)} ${w[0].get_or(1, 0)}")
+0 3|x y ## vecby ## var v: Vec[Bytes] = [Bytes.zeroed(2)]; var w = v.clone(); w[0][1] = 3; println("${v[0][1]} ${w[0][1]}"); var a: Vec[StrVec] = []; var s = StrVec.new(); s.push("x"); a.push(s); var b = a.clone(); b[0].set(0, "y"); println("${a[0].get(0)} ${b[0].get(0)}")
+1 8 2|1 ## generic ## let b = Box2[D] { items: [mk(1)], one: mk(2) }; var c = b.copy(); c.items[0].id = 8; println("${b.items[0].id} ${c.items[0].id} ${c.one.id}"); let v = [Box2[D] { items: [mk(1)], one: mk(2) }]; println(v.len())
+3|a|1 3 a ## derivedstatic ## let s = F.C(mk(3)); let t = F.clone(s); if t is .C(d) { println(d.id) }; let p = Plain { n: 1, s: "a" }; let q = Plain.clone(p); println(q.s); let vs = [Plain { n: 1, s: "a" }]; var ws = vs.clone(); ws[0].n = 3; println("${vs[0].n} ${ws[0].n} ${ws[0].s}")
+4 ## arena ## let v = mkv(); let n = with Arena.new() { let w = v.clone(); let i: Vec[i64] = [1, 2]; let j = i.clone(); w.len() + j.len() }; println(n)
+1|-1 ## early2 ## let v = mkv(); println(first(v)); println(first([]))
+2|2 ## coalesce ## let o: Option[Vec[D]] = Option.None; let v = mkv(); let w = o.clone() ?? v.clone(); println(w.len()); let u = (if v.len() > 1 { v } else { w }).clone(); println(u.len())
+1 ## r2 ## var v = mkv(); var &e = mut v[0]; let x = e.clone(); println(x.id)
+1 ## r3 ## var v = mkv(); let &e = v[0]; let x = e.clone(); println(x.id)
+1 ## r4 ## let v: Vec[Vec[i64]] = [[1]]; let &e = v[0]; var x = e.clone(); x[0] = 4; println(v[0][0])
+1 5|0 ## static ## g_i = [1]; var w = g_i.clone(); w[0] = 5; println("${g_i[0]} ${w[0]}"); let e = g_e.clone(); println(e.len())
+1|2|3 ## tree ## let t = Tree.Node(Tree.Node(Tree.Leaf, 1, Tree.Leaf), 2, Tree.Leaf); let u = [t].clone(); let v = [T2.N(T2.L, mk(3), T2.L)]; let w = v.clone(); println(w.len()); if u[0] is .Node(l, n, r) { println(n) }; if w[0] is .N(a, d, b) { println(d.id) }
+2|1 9 2|5 z|k|2 ## gderive ## let g = G[i64] { v: [1, 2], t: 4, o: Option.None }; let h = g.clone(); println(h.v[1]); let u = U { g: G[D] { v: [mk(1)], t: mk(2), o: Option.Some(mk(3)) }, m: M[i64, D].B([mk(5)], "z") }; var w = u.clone(); w.g.v[0].id = 9; println("${u.g.v[0].id} ${w.g.v[0].id} ${w.g.t.id}"); if w.m is .B(a, b) { println("${a[0].id} ${b}") }; let q = M[str, i64].S("k").clone(); if q is .S(s) { println(s) }; let e: Vec[M[i64, D]] = [M[i64, D].B([mk(7)], "q"), M[i64, D].N]; let f = e.clone(); println(f.len())
+5|3|8 ## bound ## println(need(5)); println(need([1, 2, 3]).len()); if need(F.C(mk(8))) is .C(d) { println(d.id) }
+1 2 ## prove ## let v = [1, 2]; let w = v.clone(); var i = 0; while i < v.len() { let x = v[i]; i += 1 }; println("${w[0]} ${w[1]}")
+7 1 2 ## selfref ## var v = [mk(1), mk(2)]; v = v.clone(); let w = v.clone(); v[0].id = 7; println("${v[0].id} ${w[0].id} ${w[1].id}")
+1|2 ## throwing ## let t = T { n: 1 }; let u = t.clone() catch { _ => T { n: 9 } }; println(u.n); let v = [1, 2]; println(v.clone().len()) ## struct T { n: i64 }\nimpl T { fn clone(self) -> T throws str { if self.n < 0 { throw "no" }; T { n: self.n } } }
+9 5 ## borrowed ## let p = nested(P { name: "a", n: 5 }); println("${p.n + 4} ${p.n}") ## fn nested(p: P) -> P { p.clone() }
+error[missing_clone] ## e_vec ## let v = [no()]; let w = v.clone()
+error[missing_clone] ## e_one ## let v = no(); let w = v.clone()
+error[missing_clone] ## e_cont ## let v: Vec[NoV] = []; let w = v.clone()
+error[missing_clone] ## e_enum ## let v: Vec[NoE] = []; let w = v.clone()
+error[missing_clone] ## e_enumu ## var v = Vec.new(); v.push(NoE.B(no())); let w = v.clone()
+error[missing_clone] ## e_nested ## let v: Vec[Vec[No]] = []; let w = v.clone()
+error[missing_clone] ## e_nestedl ## let v = [[no()]]; let w = v.clone()
+error[missing_clone] ## e_tup ## let v: Vec[(i64, No)] = []; let w = v.clone()
+error[missing_clone] ## e_tupl ## let v = (1, no()); let w = v.clone()
+error[missing_clone] ## e_opt ## let v: Vec[Option[No]] = []; let w = v.clone()
+error[missing_clone] ## e_opt1 ## let v = Option.Some(no()); let w = v.clone()
+error[missing_clone] ## e_map ## let v: Map[str, No] = Map.new(); let w = v.clone()
+error[missing_clone] ## e_vmap ## let v: Vec[Map[str, No]] = []; let w = v.clone()
+error[missing_clone] ## e_gen ## let v: H[No] = H[No].new(); let w = v.cp2()
+error[missing_clone] ## e_dup ## let w = dup(no())
+error[missing_clone] ## e_der ##  ## @derive(Clone)\nstruct Z { a: i64, n: No }
+error[missing_clone] ## e_dere ##  ## @derive(Clone)\nenum Z { A, M(Vec[No]) }
+error[missing_clone] ## e_throws ## let v: Vec[T] = []; let w = v.clone() ## struct T { v: Vec[i64] }\nimpl T { fn clone(self) -> T throws str { throw "x" } }
+error[missing_clone] ## e_arena ## let a = Arena.new(); let b = a.clone()
+error[missing_type] ## e_early ## var v = Vec.new(); for i in 0..3 { let w = v.clone(); v.push([1]) }
+error[type_mismatch] ## e_typed ## let v: Vec[str] = ["a"]; var w = v.clone(); w.push(4)
+error[use_after_move] ## e_move ## let v: Vec[Vec[i64]] = [[1]]; let w = v[0].clone(); eat(take w); println(w.len()) ## fn eat(take v: Vec[i64]) { }
+error[cannot_mutate_immutable] ## e_immut ## let v = [1]; let w = v.clone(); w.push(1)
+error[missing_clone] ## e_field ## let s = NoV { v: [1] }; let w = s.v.clone(); let x = s.clone()
+1 9 4|2 7 8|5 ## arrays ## let a = A { a: [1, 2, 3, 4], ids: [5], f: |x: i64| x + 1, v: [|x: i64| x * 2] }; var b = a.clone(); b.a[0] = 9; println("${a.a[0]} ${b.a[0]} ${b.a[3]}"); let va = [a]; var vb = va.clone(); vb[0].a[1] = 7; println("${va[0].a[1]} ${vb[0].a[1]} ${vb[0].v[0](4)}"); let l: [i64; 2] = [4, 5]; println(l.clone()[1]) ## type Ids = Vec[i64]\n@derive(Clone)\nstruct A { a: [i64; 4], ids: Ids, f: fn(i64) -> i64, v: Vec[fn(i64) -> i64] }
+error[missing_clone] ## e_array ##  ## @derive(Clone)\nstruct Z { a: [D; 2] }
+0|0 ## unused ## let v: Map[str, No] = Map.new(); println(v.len()); let h: H[No] = H[No].new(); println(h.t.len())
+error[trait_bound] ## e_bound ## let x = need(no())

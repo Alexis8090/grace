@@ -9,7 +9,12 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **Names of parts end with the part:** reading an element, field, loop item or pattern payload after its container was changed is an error instead of a read of freed memory.
 - **New errors:** `mixed_ownership`, `cannot_replace_borrowed`, `not_iterable`, and `dangling_ref_escape` for blocks whose value borrows from a local of the block.
 
+### Added
+- **`.clone()`** on `Vec[T]`, `Bytes`, `StrVec`, tuples, `Option`, `Result`, maps, sets and the other containers, and in generic code. `@derive(Clone)` works on generic types and on fields of all of these. New errors: `missing_clone`, `missing_type`.
+
 ### Fixed
+- **Recursive types:** a list or tree drops all of its values, not only the first, and a very long list no longer overflows the stack.
+- **References and patterns:** `let &e = v` no longer stops `v` from being dropped, and `let (a, b) = t; f(take a)` no longer drops the value twice.
 - **Destructors:** elements of `Vec`s, tuples, generic structs, temporaries, replaced values, captures of local closures and the fields of structs with their own `__drop` are dropped exactly once, on every path.
 - **Text:** `str` variables free what they replace, and text built by a function is freed by its caller.
 - **`--target wasm32`:** compiles the whole language, including `Vec`, maps, closures and strings, through the same backend as `--target web`.

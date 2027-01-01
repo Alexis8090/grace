@@ -98,7 +98,7 @@ pub fn spawn(body: fn() -> i64) -> Thread
 
 Starts `body` on a new OS thread. Check `is_valid()` for creation failure.
 
-### `scope` · [L144](https://github.com/egoist/grace/blob/master/std/thread.grace#L144)
+### `scope` · [L143](https://github.com/egoist/grace/blob/master/std/thread.grace#L143)
 
 ```grace
 pub fn scope(body: fn(Scope))

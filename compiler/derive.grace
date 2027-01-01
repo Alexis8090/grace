@@ -1362,62 +1362,12 @@ fn drv_eq_expr(lhs: i64, rhs: i64, ty: i64, mid: i64, st: i64, en: i64) -> i64 {
     d_bin(BOP_EQ, lhs, rhs, st, en)
 }
 
-// Emits a clone expression for value `val` of type `ty`.
+// Emits a clone expression for value `val` of type `ty`. Everything but numbers and references is cloned.
 fn drv_clone_expr(val: i64, ty: i64, mid: i64, st: i64, en: i64) -> i64 {
     drv_classify_type(ty, mid, 0)
     let fk = g_ft_kind
-    let fnid = g_ft_node
-    let fty = g_ft_ty
-    if fk == FTK_STR {
-        return d_bin(BOP_ADD, val, d_lit_str("", st, en), st, en)
-    }
-    if fk == FTK_BYTES {
-        let src_s = d_fresh_sym("__drv_bsrc_")
-        let dst_s = d_fresh_sym("__drv_bdst_")
-        var stmts = Vec.with_capacity(3)
-        stmts.push(d_stmt_let(src_s, -1, val, false, st, en))
-        let cap = d_mcall0(d_path(src_s, st, en), SYM_LEN, st, en)
-        let init = d_mcall1(d_path(SYM_BYTES, st, en), SYM_WITH_CAPACITY, cap, st, en)
-        stmts.push(d_stmt_let(dst_s, -1, init, true, st, en))
-        stmts.push(d_stmt_expr(d_mcall1(d_path(dst_s, st, en), sym_intern_str("push_bytes"), d_path(src_s, st, en), st, en), st, en))
-        return d_block(stmts, d_path(dst_s, st, en), st, en)
-    }
-    if fk == FTK_STRVEC || fk == FTK_VEC {
-        let src_s = d_fresh_sym("__drv_vsrc_")
-        let dst_s = d_fresh_sym("__drv_vdst_")
-        let idx_s = d_fresh_sym("__drv_vi_")
-        var stmts = Vec.with_capacity(4)
-        stmts.push(d_stmt_let(src_s, -1, val, false, st, en))
-        let cap = d_mcall0(d_path(src_s, st, en), SYM_LEN, st, en)
-        var ctor_recv = d_path(if fk == FTK_STRVEC { SYM_STRVEC } else { SYM_VEC }, st, en)
-        if fk == FTK_VEC && fty >= 0 && g_n_kind[fty] == NK_TY_PATH && ast_clen(fty) > 0 {
-            ctor_recv = ast_new_sym(NK_INDEX, st, en, ctor_recv, cf_clone_node(ast_child(fty, 0)), 0, 0, 0, 0)
-        }
-        let init = d_mcall1(ctor_recv, SYM_WITH_CAPACITY, cap, st, en)
-        stmts.push(d_stmt_let(dst_s, -1, init, true, st, en))
-        stmts.push(d_stmt_let(idx_s, d_ty_path(DS_I64_TY, DS_I64_TY, st, en), d_lit_int(0, st, en), true, st, en))
-        let cond = d_bin(BOP_LT, d_path(idx_s, st, en), d_mcall0(d_path(src_s, st, en), SYM_LEN, st, en), st, en)
-        var elem = if fk == FTK_STRVEC {
-            d_mcall1(d_path(src_s, st, en), sym_intern_str("get"), d_path(idx_s, st, en), st, en)
-        } else {
-            ast_new_sym(NK_INDEX, st, en, d_path(src_s, st, en), d_path(idx_s, st, en), 0, 0, 0, 0)
-        }
-        if fk == FTK_VEC && fty >= 0 && g_n_kind[fty] == NK_TY_PATH && ast_clen(fty) > 0 {
-            elem = drv_clone_expr(elem, ast_child(fty, 0), mid, st, en)
-        }
-        var lbody = Vec.with_capacity(2)
-        lbody.push(d_stmt_expr(d_mcall1(d_path(dst_s, st, en), SYM_PUSH, elem, st, en), st, en))
-        lbody.push(d_stmt_expr(ast_new_sym(NK_ASSIGN, st, en, AOP_ADD, d_path(idx_s, st, en), d_lit_int(1, st, en), 0, 0, 0), st, en))
-        stmts.push(d_stmt_expr(ast_new_sym(NK_WHILE, st, en, cond, d_block(lbody, -1, st, en), 0, 0, 0, 0), st, en))
-        return d_block(stmts, d_path(dst_s, st, en), st, en)
-    }
-    if fk == FTK_STRUCT && drv_type_has_method(fnid, DRV_CLONE, DS_CLONE) {
-        return drv_call_type_method1(fty, fnid, false, DS_CLONE, val, mid, st, en)
-    }
-    if fk == FTK_ENUM && drv_type_has_method(fnid, DRV_CLONE, DS_CLONE) {
-        return drv_call_type_method1(fty, fnid, true, DS_CLONE, val, mid, st, en)
-    }
-    val
+    if fk == FTK_INT || fk == FTK_FLOAT || fk == FTK_BOOL || (ty >= 0 && (g_n_kind[ty] == NK_TY_REF || g_n_kind[ty] == NK_TY_FN)) { return val }
+    d_mcall0(val, DS_CLONE, st, en)
 }
 
 // Appends statements to `stmts` that format `val` of type `ty` into StringBuilder `sb_sym`.
@@ -1983,14 +1933,57 @@ fn drv_gen_struct_clone(snode: i64, mid: i64) -> i64 {
     while i < nf {
         let f = ast_child(snode, i)
         let fsym: i64 = g_n_sym0[f]
-        let fval = drv_clone_expr(d_field(d_path(SYM_SELF, st, en), fsym, st, en), g_n_i0[f], mid, st, en)
+        let fst: i64 = g_n_start[f]
+        let fen: i64 = g_n_end[f]
+        let fval = drv_clone_expr(d_field(d_path(SYM_SELF, fst, fen), fsym, fst, fen), g_n_i0[f], mid, fst, fen)
         fargs.push(d_named_arg(fsym, fval, st, en))
         i += 1
     }
     let slit = ast_new_sym(NK_STRUCT_LIT, st, en, 0, 0, 0, 0, ssym, 0)
     ast_set_children(slit, fargs)
+    drv_set_targs(slit, snode)
     let body = d_block(Vec.new(), slit, st, en)
-    d_fn(DS_CLONE, ssym, params, d_ty_path(ssym, ssym, st, en), body, st, en)
+    d_fn(DS_CLONE, ssym, params, drv_self_ty(snode), body, st, en)
+}
+
+// The type that struct or enum `node` declares, with its type parameters: `Box[T]`
+fn drv_self_ty(node: i64) -> i64 {
+    let st: i64 = g_n_start[node]
+    let en: i64 = g_n_end[node]
+    let ty = d_ty_path(g_n_sym0[node], g_n_sym0[node], st, en)
+    let n = ast_gparam_count(node)
+    var kids = Vec.with_capacity(n)
+    for i in 0..n { let t: i64 = g_gp_name[ast_gparam_start(node) + i]; kids.push(d_ty_path(t, t, st, en)) }
+    if n > 0 { ast_set_children(ty, kids) }
+    ty
+}
+
+// Gives expression `e` the type parameters of `node` as type arguments
+fn drv_set_targs(e: i64, node: i64) {
+    let n = ast_gparam_count(node)
+    if n == 0 { return }
+    let at = g_targ_nodes.len()
+    let ty = drv_self_ty(node)
+    for i in 0..n { g_targ_nodes.push(ast_child(ty, i)) }
+    ast_set_targs(e, at, n)
+}
+
+// `impl[T] Box[T] { fn clone(self) -> Box[T] }` for a generic type
+fn drv_gen_generic_clone(node: i64, mid: i64) -> i64 {
+    let st: i64 = g_n_start[node]
+    let en: i64 = g_n_end[node]
+    let sym: i64 = g_n_sym0[node]
+    var mths = Vec.with_capacity(1)
+    if g_n_kind[node] == NK_STRUCT { mths.push(drv_gen_struct_clone(node, mid)) } else {
+        var params = Vec.with_capacity(1)
+        params.push(d_param(SYM_SELF, -1, 1, st, en))
+        mths.push(d_fn(DS_CLONE, sym, params, drv_self_ty(node), drv_gen_enum_clone_body(node, SYM_SELF, mid), st, en))
+    }
+    let imp = ast_new_sym(NK_IMPL, st, en, 0, 0, 0, 0, sym, 0)
+    ast_set_children(imp, mths)
+    ast_set_gparams(imp, ast_gparam_start(node), ast_gparam_count(node))
+    g_impl_target_ty.insert(imp, drv_self_ty(node))
+    imp
 }
 
 fn drv_gen_struct_debug(snode: i64, mid: i64) -> i64 {
@@ -2212,19 +2205,27 @@ fn drv_gen_enum_clone_body(enode: i64, self_sym: i64, mid: i64) -> i64 {
         let vsym: i64 = g_n_sym0[v]
         let arity: i64 = g_n_i0[v]
         let pat = drv_pat_variant(esym, vsym, "__ca_", arity, st, en)
+        let generic = ast_gparam_count(enode) > 0
+        if generic { g_n_sym1[pat] = vsym }
         var ctor: i64 = -1
         if arity == 0 {
-            ctor = d_field(d_path(esym, st, en), vsym, st, en)
+            let base = d_path(esym, st, en)
+            drv_set_targs(base, enode)
+            ctor = d_field(base, vsym, st, en)
         } else {
             var args = Vec.with_capacity(arity)
             var fi: i64 = 0
             while fi < arity {
                 let f = ast_child(v, fi)
                 let bsym = sym_intern_str(str.concat("__ca_", str.from_i64(fi)))
-                args.push(d_arg(drv_clone_expr(d_path(bsym, st, en), g_n_i0[f], mid, st, en), st, en))
+                let fst: i64 = g_n_start[f]
+                let fen: i64 = g_n_end[f]
+                args.push(d_arg(drv_clone_expr(d_path(bsym, fst, fen), g_n_i0[f], mid, fst, fen), fst, fen))
                 fi += 1
             }
-            ctor = d_mcall_vec(d_path(esym, st, en), vsym, args, st, en)
+            let base = d_path(esym, st, en)
+            drv_set_targs(base, enode)
+            ctor = d_mcall_vec(base, vsym, args, st, en)
         }
         arms.push(drv_match_arm(pat, ctor, st, en))
         vi += 1
@@ -2902,6 +2903,7 @@ pub fn expand_derives_and_comptime(mod_node: i64) {
     // 3. Validate derive trait lists & precompute masks + enum helper symbol names
     //    before generating any bodies (supports forward/mutual type references).
     var drv_items = Vec.with_capacity(16)
+    var drv_generic = Vec.with_capacity(4)
     let jmid = g_mod_by_key.get_or("std.json", -1)
     i = 0
     while i < n {
@@ -2934,6 +2936,11 @@ pub fn expand_derives_and_comptime(mod_node: i64) {
                     )
                 }
                 di += 1
+            }
+            if (mask & DRV_CLONE) != 0 && ast_gparam_count(it) > 0 {
+                // Its `clone` is generic as well
+                mask = mask & ~DRV_CLONE
+                if !drv_has_user_mth(g_n_mod[it], g_n_sym0[it], DS_CLONE) { drv_generic.push(it) }
             }
             if mask != 0 {
                 let mid: i64 = g_n_mod[it]
@@ -2976,6 +2983,10 @@ pub fn expand_derives_and_comptime(mod_node: i64) {
 
     // 4. Generate concrete `impl TypeName { ... }` blocks (and enum helpers)
     var new_items = Vec.with_capacity(drv_items.len() * 2)
+    for it in drv_generic {
+        g_cur_parse_mod = g_n_mod[it]
+        new_items.push(drv_gen_generic_clone(it, g_n_mod[it]))
+    }
     i = 0
     while i < drv_items.len() {
         let it: i64 = drv_items[i]
