@@ -118,14 +118,39 @@ fn native_basename(path: str) -> str {
     str.concat(path, "")
 }
 
-fn native_libs_cache_key(entry_path: str, libs: StrVec) -> str with fs.Read {
+fn native_target_key(target: i64, triple: str) -> str {
+    let lbl = target_label(target)
+    if str.ends_with(triple, "-musl") { return str.concat(lbl, "-musl") }
+    lbl
+}
+
+fn native_expand_lib_target(lib: str, target: i64, triple: str) -> str {
+    let idx = str.find(lib, "{target}")
+    if idx < 0 { return str.concat(lib, "") }
+    let tkey = native_target_key(target, triple)
+    var sb = StringBuilder.with_capacity(str.len(lib) + str.len(tkey))
+    var cur = 0
+    while cur < str.len(lib) {
+        let pos = str.find_from(lib, "{target}", cur)
+        if pos < 0 {
+            sb.push_str(str.slice(lib, cur, str.len(lib)))
+            break
+        }
+        if pos > cur { sb.push_str(str.slice(lib, cur, pos)) }
+        sb.push_str(tkey)
+        cur = pos + 8
+    }
+    sb.finish()
+}
+
+fn native_libs_cache_key(entry_path: str, libs: StrVec, target: i64, triple: str) -> str with fs.Read {
     if libs.len() == 0 { return "" }
     let root = if !str.eq(entry_path, "<repl>") { pkg_find_root(fs.path_parent(entry_path)) } else { "" }
     var sb = StringBuilder.with_capacity(64)
     var i: i64 = 0
     while i < libs.len() {
         if i > 0 { sb.push_byte(44) }
-        let lib = libs.get(i)
+        let lib = native_expand_lib_target(libs.get(i), target, triple)
         sb.push_str(lib)
         if elf_is_static_path(lib) {
             let resolved = native_resolve_static_path(entry_path, root, lib)
@@ -196,7 +221,7 @@ pub fn native_compile_ex(
     let t_start = if prof { time.now_ns() } else { 0 }
     g_native_last_server_fns = 0
     let extra_libs = native_collect_link_libs(path)
-    native_cache_set_link_libs(native_libs_cache_key(path, extra_libs))
+    native_cache_set_link_libs(native_libs_cache_key(path, extra_libs, target, triple))
     let cache_triple = if emit_shared { str.concat(triple, "-shared") } else { triple }
     if !emit_mir && !supercompile && !str.eq(path, "<repl>") {
         var fast_hit = NativeFastHit { srv_fns: 0 }
@@ -345,39 +370,51 @@ pub fn native_compile_ex(
         return false
     }
 
-    // Load any static `.o` object or GNU `ar` `.a` archive inputs referenced via `-l`, `@link`, or `package.grace`
+    // Load any static `.o`/`.obj` object or `.a`/`.lib` archive inputs referenced via `-l`, `@link`, or `package.grace`.
+    // Supports `{target}` path substitution (e.g. `build/qjs/{target}/libquickjs.a`) across all native targets.
     var static_data = Bytes.new()
     var static_offs = Vec[i64].new()
     var static_lens = Vec[i64].new()
+    var seen_static = StrVec.new()
     var has_inline_static = false
     var sl_i: i64 = 0
     while sl_i < m.link_libs.len() {
-        let lpath = m.link_libs.get(sl_i)
+        let raw_lpath = m.link_libs.get(sl_i)
+        let lpath = native_expand_lib_target(raw_lpath, target, triple)
         if elf_is_static_path(lpath) {
-            if target != NATIVE_LINUX_X64 {
-                io.eprintln(str.concat("error: direct static `.o`/`.a` linking currently supports linux-x64 targets (`", str.concat(lpath, "`)")))
+            if target == NATIVE_WEB {
+                io.eprintln(str.concat("error: direct static `.o`/`.a` linking is not supported for `--target web` (`", str.concat(lpath, "`)")))
                 return false
             }
             var in_extra = false
             var ei_chk: i64 = 0
             while ei_chk < extra_libs.len() {
-                if str.eq(extra_libs.get(ei_chk), lpath) { in_extra = true; break }
+                if str.eq(extra_libs.get(ei_chk), raw_lpath) { in_extra = true; break }
                 ei_chk += 1
             }
             if !in_extra { has_inline_static = true }
             let resolved = native_resolve_static_path(path, pkg_root_c, lpath)
-            if !fs.is_file(resolved) {
-                io.eprintln(str.concat("error: cannot read static object/archive `", str.concat(lpath, "`")))
-                return false
+            var dup_st = false
+            var di_st: i64 = 0
+            while di_st < seen_static.len() {
+                if str.eq(seen_static.get(di_st), resolved) { dup_st = true; break }
+                di_st += 1
             }
-            let blob = fs.read_bytes(resolved)
-            if blob.len() == 0 {
-                io.eprintln(str.concat("error: empty static object/archive `", str.concat(lpath, "`")))
-                return false
+            if !dup_st {
+                seen_static.push(resolved)
+                if !fs.is_file(resolved) {
+                    io.eprintln(str.concat("error: cannot read static object/archive `", str.concat(lpath, "`")))
+                    return false
+                }
+                let blob = fs.read_bytes(resolved)
+                if blob.len() == 0 {
+                    io.eprintln(str.concat("error: empty static object/archive `", str.concat(lpath, "`")))
+                    return false
+                }
+                static_offs.push(static_data.len())
+                static_lens.push(blob.len())
+                static_data.push_bytes(blob)
             }
-            static_offs.push(static_data.len())
-            static_lens.push(blob.len())
-            static_data.push_bytes(blob)
         }
         sl_i += 1
     }
@@ -414,15 +451,30 @@ pub fn native_compile_ex(
                     emit_shared, soname, static_data, static_offs, static_lens,
                 ) > 0
             } else if target == NATIVE_MAC_ARM64 {
-                ok = macho_codegen_shards_module(m, shards, sfids, sstarts, slens, entry, init, tmp) > 0
+                ok = macho_codegen_shards_module_for_link(
+                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp, MACH_PLATFORM_MACOS,
+                    static_data, static_offs, static_lens,
+                ) > 0
             } else if target == NATIVE_IOS_ARM64 {
-                ok = macho_codegen_shards_module_for(m, shards, sfids, sstarts, slens, entry, init, tmp, MACH_PLATFORM_IOS) > 0
+                ok = macho_codegen_shards_module_for_link(
+                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp, MACH_PLATFORM_IOS,
+                    static_data, static_offs, static_lens,
+                ) > 0
             } else if target == NATIVE_IOS_SIM {
-                ok = macho_codegen_shards_module_for(m, shards, sfids, sstarts, slens, entry, init, tmp, MACH_PLATFORM_IOSSIMULATOR) > 0
+                ok = macho_codegen_shards_module_for_link(
+                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp, MACH_PLATFORM_IOSSIMULATOR,
+                    static_data, static_offs, static_lens,
+                ) > 0
             } else if target == NATIVE_ANDROID_ARM64 {
-                ok = arm64_elf_codegen_shards_module_android(m, shards, sfids, sstarts, slens, entry, init, tmp) > 0
+                ok = arm64_elf_codegen_shards_module_android_link(
+                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp,
+                    static_data, static_offs, static_lens,
+                ) > 0
             } else {
-                ok = arm64_elf_codegen_shards_module_ex(m, shards, sfids, sstarts, slens, entry, init, tmp, str.ends_with(triple, "-musl")) > 0
+                ok = arm64_elf_codegen_shards_module_link(
+                    m, shards, sfids, sstarts, slens, sowner, entry, init, tmp, str.ends_with(triple, "-musl"),
+                    static_data, static_offs, static_lens,
+                ) > 0
             }
         }
     }
@@ -438,21 +490,21 @@ pub fn native_compile_ex(
             if str.len(wasm_mir_error()) > 0 { io.eprintln(wasm_mir_error()); return false }
             ok = wasm.len() > 0 && fs.write_bytes(tmp, wasm)
         } else if target == NATIVE_WINDOWS_ARM64 {
-            ok = arm64_pe_codegen_module(m, entry, init, tmp) > 0
+            ok = arm64_pe_codegen_module_link(m, entry, init, tmp, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_WINDOWS_X64 {
-            ok = pe_codegen_module(m, entry, init, tmp) > 0
+            ok = pe_codegen_module_link(m, entry, init, tmp, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_MAC_X64 {
-            ok = macho_x64_codegen_module(m, entry, init, tmp) > 0
+            ok = macho_x64_codegen_module_link(m, entry, init, tmp, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_MAC_ARM64 {
-            ok = macho_codegen_module(m, entry, init, tmp) > 0
+            ok = macho_codegen_module_for_link(m, entry, init, tmp, MACH_PLATFORM_MACOS, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_IOS_ARM64 {
-            ok = macho_codegen_module_for(m, entry, init, tmp, MACH_PLATFORM_IOS) > 0
+            ok = macho_codegen_module_for_link(m, entry, init, tmp, MACH_PLATFORM_IOS, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_IOS_SIM {
-            ok = macho_codegen_module_for(m, entry, init, tmp, MACH_PLATFORM_IOSSIMULATOR) > 0
+            ok = macho_codegen_module_for_link(m, entry, init, tmp, MACH_PLATFORM_IOSSIMULATOR, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_ANDROID_ARM64 {
-            ok = arm64_elf_codegen_module_android(m, entry, init, tmp) > 0
+            ok = arm64_elf_codegen_module_android_link(m, entry, init, tmp, static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_LINUX_ARM64 {
-            ok = arm64_elf_codegen_module_ex(m, entry, init, tmp, str.ends_with(triple, "-musl")) > 0
+            ok = arm64_elf_codegen_module_link(m, entry, init, tmp, str.ends_with(triple, "-musl"), static_data, static_offs, static_lens) > 0
         } else if target == NATIVE_LINUX_X64 {
             ok = x64_codegen_module_link(
                 m, entry, init, tmp, true, str.ends_with(triple, "-musl"),

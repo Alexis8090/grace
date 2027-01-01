@@ -10736,14 +10736,27 @@ pub fn check_module(mod_node: i64) -> i64 {
                     "annotate with `extern (sandbox: wasm)` or grant `ffi: .TrustedNative([...])` in package.grace"
                 )
             } else if g_chk_pkg_ffi_pol == FFI_POL_TRUSTED_NATIVE && tier != EXTERN_TIER_SANDBOX_WASM &&
-                      g_chk_pkg_ffi_libs.len() > 0 && str.len(lib_name) > 0 && !g_chk_pkg_ffi_libs.contains(lib_name)
+                      g_chk_pkg_ffi_libs.len() > 0 && str.len(lib_name) > 0
             {
-                diag_error(
-                    "ffi_policy_denied",
-                    str.concat("native FFI library `", str.concat(lib_name, "` is not in package.grace `TrustedNative` allowlist")),
-                    g_n_start[it], g_n_end[it],
-                    str.concat("add `\"", str.concat(lib_name, "\"` to `ffi: .TrustedNative([...])` in package.grace"))
-                )
+                var lcur: i64 = 0
+                let llen = str.len(lib_name)
+                while lcur < llen {
+                    let nl = str.find_from(lib_name, "\n", lcur)
+                    let lend = if nl < 0 { llen } else { nl }
+                    if lend > lcur {
+                        let one_lib = str.slice(lib_name, lcur, lend)
+                        if !g_chk_pkg_ffi_libs.contains(one_lib) {
+                            diag_error(
+                                "ffi_policy_denied",
+                                str.concat("native FFI library `", str.concat(one_lib, "` is not in package.grace `TrustedNative` allowlist")),
+                                g_n_start[it], g_n_end[it],
+                                str.concat("add `\"", str.concat(one_lib, "\"` to `ffi: .TrustedNative([...])` in package.grace"))
+                            )
+                        }
+                    }
+                    if nl < 0 { break }
+                    lcur = nl + 1
+                }
             }
         }
         else if k == NK_ENUM {

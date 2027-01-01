@@ -90,6 +90,8 @@ pub const MF_LEAF: i64        = 32
 pub const MF_TAIL_CALLER: i64 = 64
 pub const MF_HAS_HINTS: i64   = 128 // pending expectation or assumption before SSA optimization
 pub const MF_SELF_REC: i64    = 256 // function contains at least one direct self-call/self-tailcall
+pub const MF_C_ABI: i64       = 512 // extern "C" fn definition (needs Win64 callback wrapper on windows-x64)
+pub const MF_C_PAIR_RET: i64  = 1024 // extern "C" fn returning 9..16-byte struct by value (SysV RAX:RDX / Win64 sret)
 
 // Prediction on a boolean COPY or BR uses sub. A fused BR_ICMP needs sub
 // for its comparison, so it keeps the prediction in the unused c operand.

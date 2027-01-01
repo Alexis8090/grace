@@ -11247,6 +11247,8 @@ fn ml_queue_fn_sym(mut ml: MlCtx, mut m: MirMod, name_sym: i64) -> i64 {
     if (flags & FN_HOT) != 0 { mf |= MF_HOT }
     if (flags & FN_COLD) != 0 { mf |= MF_COLD }
     if (flags & FN_EXPORT) != 0 { mf |= MF_EXPORT }
+    if (flags & FN_C_ABI) != 0 { mf |= MF_C_ABI }
+    if g_ml_fn_cabi_ret_sz.get_or(sym, 0) >= 9 { mf |= MF_C_PAIR_RET }
     if g_ast_tail_fns.contains(f) { mf |= MF_TAIL_CALLER }
     let ret_lk = g_ml_fn_ret_kind.get_or(sym, LK_SCALAR)
     let is_pair = ml_is_pair(ret_lk)
@@ -11690,8 +11692,18 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             }
         } else if k == NK_IMPL || k == NK_EXTERN {
             if k == NK_EXTERN && g_n_sym1[it] > 0 {
-                let lname = ast_str1(it)
-                if str.len(lname) > 0 { g_ml_link_libs.push(lname) }
+                let lraw = ast_str1(it)
+                var lcur = 0
+                let llen = str.len(lraw)
+                while lcur < llen {
+                    let nl = str.find_from(lraw, "\n", lcur)
+                    let lend = if nl < 0 { llen } else { nl }
+                    if lend > lcur {
+                        g_ml_link_libs.push(str.slice(lraw, lcur, lend))
+                    }
+                    if nl < 0 { break }
+                    lcur = nl + 1
+                }
             }
             var target: i64 = 0
             var ui_kind = LK_SCALAR

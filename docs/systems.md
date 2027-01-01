@@ -118,13 +118,15 @@ fn main() -> i64 {
 
 Run `grace audit app.grace` to list external declarations and effects. A user module with an `extern` block is ineligible for `--supercompile`.
 
-### C ABI Struct Pass-by-Value & Defined `extern "C" fn`
+### C ABI Struct Pass-by-Value, Defined `extern "C" fn` & Direct Static `.o`/`.a` Linking
 
-Integer-only `extern "C" struct` values up to 16 bytes (including `@packed` and nested inline `extern "C" struct` / `[u8; N]` integer fields) are passed and returned by value in registers according to the platform C ABI (SysV AMD64 `RAX`/`RDX` and GPR argument packing with `R9` non-splitting; AAPCS64 `X0`/`X1` and `X7` non-splitting) across:
+Integer-only `extern "C" struct` values up to 16 bytes (including `@packed` and nested inline `extern "C" struct` / `[u8; N]` integer fields) are passed and returned by value according to the platform C ABI (SysV AMD64 `RAX`/`RDX` and GPR argument packing with `R9` non-splitting; AAPCS64 `X0`/`X1` and `X7` non-splitting; Win64 x64 hidden `sret` and 16-byte struct pointer thunks + Win64-to-SysV callback trampolines) across:
 
 - Imported `extern "C" { fn ... }` declarations (e.g. libc `div` / `ldiv`, QuickJS `JSValue`)
 - Defined Grace functions written with `extern "C" fn name(...) -> Struct { ... }` (usable directly or passed to C as callbacks)
 - Indirect `extern "C" fn(...) -> Struct` function pointers and struct callback fields
+
+Static C/Rust/Zig object files (`.o`, `.obj`) and static archives (`.a`, `.lib`) can be linked directly without an external linker via `@link(...)`, `package.grace` `libs: [...]`, or `-l` on Linux/Android ELF (x86-64 & ARM64), macOS/iOS Mach-O (ARM64 & x86-64), and Windows PE/COFF (x86-64 & ARM64). Use `{target}` inside a static path (for example `@link("build/qjs/{target}/libquickjs.a")`) to select the matching archive automatically during cross-compilation (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`, `windows-arm64`, etc.).
 
 ```grace
 extern "C" struct DivT { quot: i32, rem: i32 }
