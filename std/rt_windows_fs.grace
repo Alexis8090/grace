@@ -37,6 +37,9 @@ extern "C" {
     fn GetLastError() -> i64
     fn GetEnvironmentVariableW(name: i64, buf: i64, size: i64) -> i64
     fn SetEnvironmentVariableW(name: i64, value: i64) -> i64
+    fn GetEnvironmentStringsW() -> i64
+    fn FreeEnvironmentStringsW(block: i64) -> i64
+    fn GetModuleFileNameW(module: i64, buf: i64, size: i64) -> i64
     fn GetCurrentProcessId() -> i64
     fn GetActiveProcessorCount(group: i64) -> i64
     fn GetCurrentDirectoryW(size: i64, buf: i64) -> i64
@@ -44,13 +47,16 @@ extern "C" {
     fn GetTempPathW(size: i64, buf: i64) -> i64
     fn GetStdHandle(id: i64) -> i64
     fn GetConsoleMode(h: i64, mode: i64) -> i64
+    fn GetConsoleScreenBufferInfo(h: i64, info: i64) -> i64
     fn ReadConsoleW(h: i64, data: i64, size: i64, count: i64, control: i64) -> i64
     fn CreatePipe(reader: i64, writer: i64, security: i64, size: i64) -> i64
+    fn PeekNamedPipe(h: i64, buf: i64, size: i64, read: i64, avail: i64, left: i64) -> i64
     fn DuplicateHandle(src_process: i64, src: i64, dst_process: i64, dst: i64, access: i64, inherit: i64, options: i64) -> i64
     fn InitializeProcThreadAttributeList(list: i64, count: i64, flags: i64, size: i64) -> i64
     fn UpdateProcThreadAttribute(list: i64, flags: i64, key: i64, value: i64, size: i64, previous: i64, returned: i64) -> i64
     fn DeleteProcThreadAttributeList(list: i64)
     fn CreateProcessW(app: i64, cmd: i64, process_sa: i64, thread_sa: i64, inherit: i64, flags: i64, env: i64, cwd: i64, startup: i64, info: i64) -> i64
+    fn TerminateProcess(h: i64, code: i64) -> i64
     fn WaitForSingleObject(h: i64, millis: i64) -> i64
     fn WaitForMultipleObjects(count: i64, handles: i64, all: i64, millis: i64) -> i64
     fn GetExitCodeProcess(h: i64, code: i64) -> i64
@@ -1206,10 +1212,13 @@ pub fn grace_time_sleep_ns(ns: i64) {
 // Child processes. Construct the mutable command line expected by
 // CreateProcessW, without invoking a shell or interpreting metacharacters.
 const STARTF_USESTDHANDLES: i64 = 0x100
+const CREATE_NEW_PROCESS_GROUP: i64 = 0x200
+const CREATE_UNICODE_ENVIRONMENT: i64 = 0x400
 const EXTENDED_STARTUPINFO_PRESENT: i64 = 0x80000
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: i64 = 0x20002
 const DUPLICATE_SAME_ACCESS: i64 = 2
 const INFINITE: i64 = 0xFFFFFFFF
+const WAIT_TIMEOUT: i64 = 258
 
 fn quote_argument(mut out: StringBuilder, arg: str) {
     let n = str.len(arg)
@@ -1519,27 +1528,32 @@ pub fn grace_sys_exec_parallel(cmds: StrVec, max_jobs_in: i64) -> i64 {
     failed
 }
 
-pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 { -1 }
-pub fn grace_fs_unlock_lock(fd: i64) {}
-pub fn grace_sys_kill(pid: i64, sig: i64) -> bool { false }
+pub fn grace_fs_open_lock(path: str, exclusive: bool) -> i64 { let _ = path; let _ = exclusive; -1 }
+pub fn grace_fs_unlock_lock(fd: i64) { let _ = fd }
+
+pub fn grace_sys_kill(pid: i64, sig: i64) -> bool {
+    let _ = sig
+    if pid <= 0 { return false }
+    win_u32(TerminateProcess(pid, 1)) != 0
+}
 
 // DirCap fd isolation is POSIX-only; Windows falls back to lexical path checks.
-pub fn grace_fs_dir_open(root: str) -> i64 { -1 }
-pub fn grace_fs_dir_close(fd: i64) {}
-pub fn grace_fs_dir_read_text(fd: i64, rel: str) -> str { "" }
-pub fn grace_fs_dir_write_text(fd: i64, rel: str, content: str) -> i64 { 0 }
-pub fn grace_fs_dir_exists(fd: i64, rel: str) -> i64 { 0 }
-pub fn grace_fs_dir_remove(fd: i64, rel: str) -> i64 { 0 }
-pub fn grace_fs_dir_mkdir(fd: i64, rel: str) -> i64 { 0 }
-pub fn grace_fs_dir_list(fd: i64, rel: str) -> StrVec { StrVec.new() }
-pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes { Bytes.new() }
+pub fn grace_fs_dir_open(root: str) -> i64 { let _ = root; -1 }
+pub fn grace_fs_dir_close(fd: i64) { let _ = fd }
+pub fn grace_fs_dir_read_text(fd: i64, rel: str) -> str { let _ = fd; let _ = rel; dup_str("") }
+pub fn grace_fs_dir_write_text(fd: i64, rel: str, content: str) -> i64 { let _ = fd; let _ = rel; let _ = content; 0 }
+pub fn grace_fs_dir_exists(fd: i64, rel: str) -> i64 { let _ = fd; let _ = rel; 0 }
+pub fn grace_fs_dir_remove(fd: i64, rel: str) -> i64 { let _ = fd; let _ = rel; 0 }
+pub fn grace_fs_dir_mkdir(fd: i64, rel: str) -> i64 { let _ = fd; let _ = rel; 0 }
+pub fn grace_fs_dir_list(fd: i64, rel: str) -> StrVec { let _ = fd; let _ = rel; StrVec.new() }
+pub fn grace_fs_dir_read_bytes(fd: i64, rel: str) -> Bytes { let _ = fd; let _ = rel; Bytes.new() }
 
-// Extended POSIX Filesystem, Process, Terminal & Sandbox hooks (Windows fallbacks)
+// Extended Filesystem, Process, Terminal & Sandbox hooks on Windows
 pub fn grace_fs_chmod(path: str, mode: i64) -> i64 { let _ = path; let _ = mode; 1 }
 pub fn grace_fs_write_text_mode(path: str, content: str, mode: i64) -> i64 { let _ = mode; grace_fs_write_text(path, content) }
 pub fn grace_fs_write_bytes_mode(path: str, content: Bytes, mode: i64) -> i64 { let _ = mode; grace_fs_write_bytes(path, content) }
 pub fn grace_fs_symlink(target: str, link_path: str) -> i64 { let _ = target; let _ = link_path; 0 }
-pub fn grace_fs_readlink(path: str) -> str { let _ = path; "" }
+pub fn grace_fs_readlink(path: str) -> str { let _ = path; dup_str("") }
 pub fn grace_fs_is_symlink(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_is_executable(path: str) -> i64 { grace_fs_is_file(path) }
 pub fn grace_fs_mtime_ns(path: str) -> i64 { grace_fs_mtime_sec(path) * 1000000000 }
@@ -1556,37 +1570,373 @@ pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -
     }
     1
 }
-pub fn grace_sys_self_exe() -> str { "" }
-pub fn grace_sys_env_entries() -> StrVec { StrVec.new() }
+
+pub fn grace_sys_self_exe() -> str {
+    var cap: i64 = 260
+    while cap <= 32768 {
+        let buf = Bytes.zeroed((cap + 1) * 2)
+        let n = win_u32(GetModuleFileNameW(0, bytes_data(buf), cap))
+        if n == 0 { return dup_str("") }
+        if n < cap {
+            __mem.store_u16(bytes_data(buf), n * 2, 0)
+            return utf8(bytes_data(buf))
+        }
+        cap *= 2
+    }
+    dup_str("")
+}
+
+pub fn grace_sys_env_entries() -> StrVec {
+    var out = StrVec.new()
+    let block = GetEnvironmentStringsW()
+    if block == 0 { return out }
+    var p = block
+    while __mem.load_u16(p, 0) != 0 {
+        let entry = utf8(p)
+        let eq = str.find(entry, "=")
+        if eq > 0 {
+            let k = str.slice(entry, 0, eq)
+            if rt_core.grace_cap_env_check(__mem.ptr_of(k)) != 0 {
+                out.push(entry)
+            }
+        }
+        p += (win_wcslen(p) + 1) * 2
+    }
+    let _ = FreeEnvironmentStringsW(block)
+    out
+}
+
 pub fn grace_sys_setsid() -> i64 { -1 }
 pub fn grace_sys_ignore_sigpipe() {}
-pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { let _ = pid; let _ = sig; false }
+pub fn grace_sys_kill_group(pid: i64, sig: i64) -> bool { grace_sys_kill(pid, sig) }
 pub fn grace_sys_suspend_self() {}
 pub fn grace_sys_sigint_enable() -> i64 { 0 }
 pub fn grace_sys_sigint_poll() -> i64 { 0 }
 pub fn grace_sys_sigint_disable() {}
 pub fn grace_sys_exec_replace(argv: StrVec) -> i64 { let _ = argv; -1 }
+
+fn find_in_custom_path(path_val: str, bin: str) -> str {
+    if str.len(bin) == 0 || str.len(path_val) == 0 { return dup_str("") }
+    if root_len(bin) != 0 || str.contains(bin, "/") || str.contains(bin, "\\") {
+        return find_executable(bin)
+    }
+    let dirs = str.split(path_val, ";")
+    var i: i64 = 0
+    while i < dirs.len() {
+        let raw = dirs.get(i)
+        let dir = str.replace_all(raw, "\"", "")
+        if str.len(dir) != 0 {
+            let candidate = find_executable(grace_fs_path_join(dir, bin))
+            if str.len(candidate) != 0 { return candidate }
+        }
+        i += 1
+    }
+    dup_str("")
+}
+
+fn env_key_less_ci(a: str, b: str) -> bool {
+    let al = str.len(a)
+    let bl = str.len(b)
+    var i: i64 = 0
+    while i < al && i < bl {
+        var ca = str.byte_at(a, i)
+        var cb = str.byte_at(b, i)
+        if ca == 61 && cb == 61 { return false }
+        if ca == 61 { return true }
+        if cb == 61 { return false }
+        if ca >= 97 && ca <= 122 { ca -= 32 }
+        if cb >= 97 && cb <= 122 { cb -= 32 }
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    al < bl
+}
+
+fn build_win_env_block(entries: StrVec) -> Bytes {
+    var sorted = StrVec.with_capacity(entries.len())
+    var i: i64 = 0
+    while i < entries.len() {
+        let e = entries.get(i)
+        if str.len(e) > 0 && str.contains(e, "=") {
+            sorted.push(e)
+        }
+        i += 1
+    }
+    // Windows CreateProcessW expects the Unicode env block sorted case-insensitively by name.
+    var s: i64 = 1
+    while s < sorted.len() {
+        let cur = sorted.get(s)
+        var j = s
+        while j > 0 && env_key_less_ci(cur, sorted.get(j - 1)) {
+            sorted.set(j, sorted.get(j - 1))
+            j -= 1
+        }
+        sorted.set(j, cur)
+        s += 1
+    }
+    var blk = Bytes.with_capacity(sorted.len() * 64 + 4)
+    i = 0
+    while i < sorted.len() {
+        let e = sorted.get(i)
+        let w = win_utf8_to_utf16(__mem.ptr_of(e))
+        if w != 0 {
+            let nunits = win_wcslen(w) + 1
+            var k: i64 = 0
+            while k < nunits {
+                blk.push_u16_le(__mem.load_u16(w, k * 2))
+                k += 1
+            }
+            grace_free(w)
+        }
+        i += 1
+    }
+    if blk.len() == 0 {
+        blk.push_u16_le(0)
+    }
+    blk.push_u16_le(0)
+    blk
+}
+
+fn spawn_redirected_ex(app: i64, cmd: i64, env_ptr: i64, cwd_ptr: i64, flags: i64, si: i64) -> i64 {
+    var size: i64 = 0
+    let _ = InitializeProcThreadAttributeList(0, 1, 0, __mem.addr_of(size))
+    if size <= 0 { return -1 }
+    let attrs = Bytes.zeroed(size)
+    let list = bytes_data(attrs)
+    if win_u32(InitializeProcThreadAttributeList(list, 1, 0, __mem.addr_of(size))) == 0 { return -1 }
+    let info = Bytes.zeroed(24)
+    let pi = bytes_data(info)
+    var proc = 0
+    if win_u32(UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, si + 80, 24, 0, 0)) != 0 {
+        __mem.store_i32(si, 0, 112)
+        __mem.store_i32(si, 60, STARTF_USESTDHANDLES)
+        __mem.store_i64(si, 104, list)
+        if win_u32(CreateProcessW(app, cmd, 0, 0, 1, flags | EXTENDED_STARTUPINFO_PRESENT, env_ptr, cwd_ptr, si, pi)) != 0 {
+            proc = __mem.load_i64(pi, 0)
+            close_handle(__mem.load_i64(pi, 8))
+        }
+    }
+    DeleteProcThreadAttributeList(list)
+    if proc == 0 { return -1 }
+    proc
+}
+
 pub fn grace_sys_spawn_ex(
     argv: StrVec, cwd: str, env_entries: StrVec, use_custom_env: i64,
     stdin_mode: i64, stdout_mode: i64, stderr_mode: i64, new_session: i64,
     mut out_fds: Vec[i64],
 ) -> i64 {
-    let _ = argv; let _ = cwd; let _ = env_entries; let _ = use_custom_env
-    let _ = stdin_mode; let _ = stdout_mode; let _ = stderr_mode; let _ = new_session
     out_fds.clear(); out_fds.push(-1); out_fds.push(-1); out_fds.push(-1)
-    -1
+    if argv.len() <= 0 { return -1 }
+    let program = argv.get(0)
+    if str.len(program) == 0 || str.contains(program, "\"") { return -1 }
+    if rt_core.grace_cap_proc_check(__mem.ptr_of(program)) == 0 {
+        grace_trap(__mem.ptr_of("capability_denied"), __mem.ptr_of("process binary blocked by proc.allow_bins"))
+    }
+
+    var executable = dup_str("")
+    if use_custom_env != 0 {
+        var ei: i64 = 0
+        while ei < env_entries.len() {
+            let e = env_entries.get(ei)
+            if str.len(e) >= 5 {
+                let pfx = str.to_upper(str.slice(e, 0, 5))
+                if str.eq(pfx, "PATH=") {
+                    executable = find_in_custom_path(str.slice(e, 5, str.len(e)), program)
+                    break
+                }
+            }
+            ei += 1
+        }
+    }
+    if str.len(executable) == 0 {
+        executable = grace_sys_find_in_path(program)
+    }
+
+    let line = command_line(argv)
+    let cmd = win_utf8_to_utf16(__mem.ptr_of(line))
+    if cmd == 0 { return -1 }
+    let app = wide_path(executable)
+    let cwd_w = if str.len(cwd) > 0 { wide_path(cwd) } else { 0 }
+
+    var in_r: i64 = -1; var in_w: i64 = -1
+    var out_r: i64 = -1; var out_w: i64 = -1
+    var err_r: i64 = -1; var err_w: i64 = -1
+    var ok_pipes = true
+
+    if stdin_mode == 2 {
+        var r: i64 = 0; var w: i64 = 0
+        if win_u32(CreatePipe(__mem.addr_of(r), __mem.addr_of(w), 0, 0)) != 0 {
+            in_r = r; in_w = w
+        } else { ok_pipes = false }
+    }
+    if ok_pipes && stdout_mode == 2 {
+        var r: i64 = 0; var w: i64 = 0
+        if win_u32(CreatePipe(__mem.addr_of(r), __mem.addr_of(w), 0, 0)) != 0 {
+            out_r = r; out_w = w
+        } else { ok_pipes = false }
+    }
+    if ok_pipes && stderr_mode == 2 {
+        var r: i64 = 0; var w: i64 = 0
+        if win_u32(CreatePipe(__mem.addr_of(r), __mem.addr_of(w), 0, 0)) != 0 {
+            err_r = r; err_w = w
+        } else { ok_pipes = false }
+    }
+
+    var proc: i64 = -1
+    if ok_pipes {
+        let in_src = if stdin_mode == 2 { in_r } else if stdin_mode == 1 { -1 } else { GetStdHandle(-10) }
+        let out_src = if stdout_mode == 2 { out_w } else if stdout_mode == 1 { -1 } else { GetStdHandle(-11) }
+        let err_src = if stderr_mode == 3 { out_src } else if stderr_mode == 2 { err_w } else if stderr_mode == 1 { -1 } else { GetStdHandle(-12) }
+
+        let startup = Bytes.zeroed(112)
+        let si = bytes_data(startup)
+        if duplicate_stdio(in_src, si + 80, GENERIC_READ) &&
+           duplicate_stdio(out_src, si + 88, GENERIC_WRITE) &&
+           duplicate_stdio(err_src, si + 96, GENERIC_WRITE) {
+            var flags: i64 = if new_session != 0 { CREATE_NEW_PROCESS_GROUP } else { 0 }
+            var env_blk = Bytes.new()
+            var env_ptr: i64 = 0
+            if use_custom_env != 0 {
+                env_blk = build_win_env_block(env_entries)
+                env_ptr = bytes_data(env_blk)
+                flags = flags | CREATE_UNICODE_ENVIRONMENT
+            }
+            proc = spawn_redirected_ex(app, cmd, env_ptr, cwd_w, flags, si)
+        }
+        close_handle(__mem.load_i64(si, 80))
+        close_handle(__mem.load_i64(si, 88))
+        close_handle(__mem.load_i64(si, 96))
+    }
+
+    close_handle(in_r)
+    close_handle(out_w)
+    close_handle(err_w)
+    grace_free(cwd_w)
+    grace_free(app)
+    grace_free(cmd)
+
+    if proc <= 0 {
+        close_handle(in_w)
+        close_handle(out_r)
+        close_handle(err_r)
+        return -1
+    }
+    out_fds[0] = in_w
+    out_fds[1] = out_r
+    out_fds[2] = err_r
+    proc
 }
-pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 { let _ = fd; let _ = data; -1 }
-pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes { let _ = fd; let _ = max_bytes; Bytes.new() }
-pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 { let _ = fd; let _ = timeout_ms; -1 }
-pub fn grace_sys_fd_close(fd: i64) { let _ = fd }
-pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 { let _ = pid; let _ = nohang; -1 }
-pub fn grace_term_is_tty(fd: i64) -> i64 { let _ = fd; 0 }
-pub fn grace_term_size(fd: i64) -> i64 { let _ = fd; (80 << 32) | 24 }
+
+pub fn grace_sys_fd_write(fd: i64, data: Bytes) -> i64 {
+    if fd <= 0 { return -1 }
+    let total = data.len()
+    if total == 0 { return 0 }
+    var written: i64 = 0
+    while written < total {
+        var chunk = total - written
+        if chunk > IO_CHUNK { chunk = IO_CHUNK }
+        var n: i64 = 0
+        if win_u32(WriteFile(fd, bytes_data(data) + written, chunk, __mem.addr_of(n), 0)) == 0 {
+            return if written > 0 { written } else { -1 }
+        }
+        let got = win_u32(n)
+        if got == 0 { break }
+        written += got
+    }
+    written
+}
+
+pub fn grace_sys_fd_read(fd: i64, max_bytes: i64) -> Bytes {
+    if fd <= 0 || max_bytes <= 0 { return Bytes.new() }
+    let want = if max_bytes > 1048576 { 1048576 } else { max_bytes }
+    var buf = Bytes.with_capacity(want)
+    var n: i64 = 0
+    if win_u32(ReadFile(fd, bytes_data(buf), want, __mem.addr_of(n), 0)) == 0 {
+        return Bytes.new()
+    }
+    let got = win_u32(n)
+    if got <= 0 { return Bytes.new() }
+    buf.set_len(got)
+    buf
+}
+
+pub fn grace_sys_fd_poll_read(fd: i64, timeout_ms: i64) -> i64 {
+    if fd <= 0 { return -1 }
+    let deadline = if timeout_ms > 0 { os_monotonic_ns() + timeout_ms * 1_000_000 } else { 0 }
+    while true {
+        var avail: i64 = 0
+        if win_u32(PeekNamedPipe(fd, 0, 0, 0, __mem.addr_of(avail), 0)) == 0 {
+            return 1
+        }
+        if win_u32(avail) > 0 { return 1 }
+        if timeout_ms == 0 { return 0 }
+        if timeout_ms > 0 {
+            let rem = deadline - os_monotonic_ns()
+            if rem <= 0 { return 0 }
+            let sl = if rem < 5_000_000 { rem } else { 5_000_000 }
+            let _ = os_sleep_ns(sl)
+        } else {
+            let _ = os_sleep_ns(5_000_000)
+        }
+    }
+    0
+}
+
+pub fn grace_sys_fd_close(fd: i64) {
+    if fd > 0 { close_handle(fd) }
+}
+
+pub fn grace_sys_wait_pid(pid: i64, nohang: i64) -> i64 {
+    if pid <= 0 { return -1 }
+    let ms = if nohang != 0 { 0 } else { INFINITE }
+    let w = win_u32(WaitForSingleObject(pid, ms))
+    if nohang != 0 && w == WAIT_TIMEOUT { return -2 }
+    if w != 0 { return -1 }
+    var code: i64 = 0
+    let ok = win_u32(GetExitCodeProcess(pid, __mem.addr_of(code))) != 0
+    close_handle(pid)
+    if ok { win_u32(code) } else { -1 }
+}
+
+fn win_term_handle(fd: i64) -> i64 {
+    if fd == 0 { return GetStdHandle(-10) }
+    if fd == 1 { return GetStdHandle(-11) }
+    if fd == 2 { return GetStdHandle(-12) }
+    fd
+}
+
+pub fn grace_term_is_tty(fd: i64) -> i64 {
+    if fd < 0 { return 0 }
+    let h = win_term_handle(fd)
+    if h == 0 || h == -1 { return 0 }
+    var mode: i64 = 0
+    if win_u32(GetConsoleMode(h, __mem.addr_of(mode))) != 0 { 1 } else { 0 }
+}
+
+pub fn grace_term_size(fd: i64) -> i64 {
+    let h = win_term_handle(if fd >= 0 { fd } else { 2 })
+    if h != 0 && h != -1 {
+        let info = Bytes.zeroed(24)
+        if win_u32(GetConsoleScreenBufferInfo(h, bytes_data(info))) != 0 {
+            let left = __mem.load_u16(bytes_data(info), 10)
+            let top = __mem.load_u16(bytes_data(info), 12)
+            let right = __mem.load_u16(bytes_data(info), 14)
+            let bottom = __mem.load_u16(bytes_data(info), 16)
+            let cols = right - left + 1
+            let rows = bottom - top + 1
+            if cols > 0 && rows > 0 {
+                return (cols << 32) | rows
+            }
+        }
+    }
+    (80 << 32) | 24
+}
+
 pub fn grace_term_open_tty() -> i64 { -1 }
 pub fn grace_term_enter_raw(fd: i64, mut saved: Bytes) -> i64 { let _ = fd; saved.clear(); 0 }
 pub fn grace_term_restore(fd: i64, saved: Bytes) -> i64 { let _ = fd; let _ = saved; 0 }
 pub fn grace_term_capture_start(mut fds: Vec[i64]) -> i64 { fds.clear(); 0 }
 pub fn grace_term_capture_stop(read_fd: i64, saved_out: i64, saved_err: i64) { let _ = read_fd; let _ = saved_out; let _ = saved_err }
 pub fn grace_sandbox_landlock_abi() -> i64 { 0 }
-pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str { let _ = write_roots; let _ = allow_net; "Landlock is Linux-only" }
+pub fn grace_sandbox_landlock_apply(write_roots: StrVec, allow_net: i64) -> str { let _ = write_roots; let _ = allow_net; dup_str("Landlock is Linux-only") }
