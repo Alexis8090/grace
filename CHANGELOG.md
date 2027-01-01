@@ -2,9 +2,10 @@
 
 All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURITY.md](SECURITY.md) for supported versions and [RELEASING.md](RELEASING.md) for the local release process.
 
-## Unreleased
+## v0.5.7
 
 ### Added
+- **Checker warning for discarded pure values (`unused_value`):** warns when a pure expression's computed result is discarded without use.
 - **Direct static Linux ELF linking for self-contained C archives:** `compiler/elf_linker.grace` and `compiler/arm64_elf.grace` emit static Linux ELF executables without `PT_INTERP` / `libc.so.6` when linked `.o`/`.a` inputs have no unresolved dynamic symbols, eliminating ~2 MB of dynamic linker and glibc RSS overhead.
 - **Hot/cold code & `.rodata` layout (`compiler/x64_isel.grace`, `compiler/mir.grace`, `compiler/mir_opt.grace`):** separates `@cold` functions and cold read-only data from hot startup/runtime paths so CLI programs fault far fewer executable folios.
 - **Deferred SQLite table loading & on-disk B-tree index seeks (`std/sqlite.grace`, `std/rt_sqlite_pager.grace`):** large sparse databases defer loading table B-trees on open and execute primary-key, secondary-index, `ORDER BY ... LIMIT`, and correlated `COUNT` queries directly against on-disk B-tree pages with bounded page eviction. Read-only `BEGIN` transactions pin the OS snapshot lock (`pages_hold`) without eagerly loading tables or large values, while writable transactions load deferred table skeletons atomically under busy-timeout retries.
