@@ -18,7 +18,17 @@ Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`).
 
 ## Functions
 
-### `find_byte` · [L12](https://github.com/egoist/grace/blob/master/std/bytes.grace#L12)
+### `to_str_checked` · [L17](https://github.com/egoist/grace/blob/master/std/bytes.grace#L17)
+
+```grace
+pub fn to_str_checked(b: Bytes) -> Option[str]
+```
+
+Copies `b` into a new `str`, or returns `None` if `b` is not valid UTF-8 or contains a
+NUL byte, which a `str` cannot hold. `b.to_str_lossy()` replaces such bytes instead,
+and `b.to_str()` copies them unchecked.
+
+### `find_byte` · [L24](https://github.com/egoist/grace/blob/master/std/bytes.grace#L24)
 
 ```grace
 pub fn find_byte(b: Bytes, needle: i64, from: i64) -> i64
@@ -26,7 +36,7 @@ pub fn find_byte(b: Bytes, needle: i64, from: i64) -> i64
 
 Finds the first index >= `from` of `needle` in `b`, or `-1` if absent.
 
-### `count_byte` · [L17](https://github.com/egoist/grace/blob/master/std/bytes.grace#L17)
+### `count_byte` · [L29](https://github.com/egoist/grace/blob/master/std/bytes.grace#L29)
 
 ```grace
 pub fn count_byte(b: Bytes, needle: i64) -> i64
@@ -34,7 +44,7 @@ pub fn count_byte(b: Bytes, needle: i64) -> i64
 
 Counts occurrences of byte `needle` in `b` using AVX2 32-byte SIMD lanes.
 
-### `eq` · [L22](https://github.com/egoist/grace/blob/master/std/bytes.grace#L22)
+### `eq` · [L34](https://github.com/egoist/grace/blob/master/std/bytes.grace#L34)
 
 ```grace
 pub fn eq(a: Bytes, b: Bytes) -> bool
@@ -42,7 +52,7 @@ pub fn eq(a: Bytes, b: Bytes) -> bool
 
 Returns `true` if `a` and `b` contain identical bytes.
 
-### `fill` · [L27](https://github.com/egoist/grace/blob/master/std/bytes.grace#L27)
+### `fill` · [L39](https://github.com/egoist/grace/blob/master/std/bytes.grace#L39)
 
 ```grace
 pub fn fill(mut b: Bytes, val: i64)

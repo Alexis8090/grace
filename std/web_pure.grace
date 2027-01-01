@@ -20,6 +20,8 @@
 
 use std.str
 use std.bits
+use std.rt_str.{rt_utf8_prefix_n}
+use std.rt_json_write.{json_utf8_lossy}
 
 // ===========================================================================
 // 1. HTML Escaping & Shared Character Classification Helpers
@@ -124,6 +126,12 @@ fn push_escaped_html_bytes(mut sb: StringBuilder, b: Bytes, off: i64, slen: i64)
 }
 
 fn push_json_escaped_bytes(mut sb: StringBuilder, b: Bytes, off: i64, slen: i64) {
+    let src = __mem.load_i64(__mem.ptr_of(b), 0) + off
+    if slen > 0 && rt_utf8_prefix_n(src, slen) != slen {
+        let clean = json_utf8_lossy(src, slen)
+        push_json_escaped_bytes(mut sb, clean, 0, clean.len())
+        return
+    }
     sb.push_byte(34) // '"'
     let end = off + slen
     var seg: i64 = off

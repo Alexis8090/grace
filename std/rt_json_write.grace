@@ -2,11 +2,11 @@
 // Callers supply a checked range from their string or database arena.
 use std.bits
 use std.hint
-use std.rt_str.{rt_sb_tail, rt_sb_advance}
+use std.rt_str.{rt_sb_tail, rt_sb_advance, rt_utf8_prefix_n, rt_utf8_lossy_n}
 
 // Flag bytes below 0x20 or equal to a quote or backslash. A borrow can
 // affect later bytes, so only the first set bit is reliable. Mask out
-// high-bit bytes to leave UTF-8 sequences untouched.
+// high-bit bytes: callers check those separately with `rt_utf8_prefix_n`.
 @inline
 fn json_escape_mask(word: i64) -> i64 {
     let ctrl = bits.sub_wrap(word, 0x2020202020202020)
@@ -17,7 +17,8 @@ fn json_escape_mask(word: i64) -> i64 {
 
 // Copy complete words while checking them for escapes. Overlap the final
 // word with the preceding one so short tails never read past the slice.
-// Only publish the new length if the whole string is clean.
+// Only publish the new length if the whole string is clean, which includes
+// being valid UTF-8 if any byte had its high bit set.
 @inline
 fn json_try_plain_text(mut sb: StringBuilder, buf: Bytes, off: i64, len: i64) -> bool {
     if len < 8 { return false }
@@ -25,23 +26,42 @@ fn json_try_plain_text(mut sb: StringBuilder, buf: Bytes, off: i64, len: i64) ->
     if dst == 0 { return false }
     let last = len - 8
     var pos: i64 = 0
+    var seen: i64 = 0
     while true {
         let word = buf.read_u64_le(off + pos)
         if json_escape_mask(word) != 0 { return false }
+        seen = seen | word
         __mem.store_i64(dst + 1 + pos, word)
         if pos == last { break }
         pos += 8
         if pos > last { pos = last }
     }
+    if (seen & 0x8080808080808080) != 0 && rt_utf8_prefix_n(dst + 1, len) != len { return false }
     __mem.store_u8(dst, 34)
     __mem.store_u8(dst + 1 + len, 34)
     rt_sb_advance(mut sb, len + 2)
     true
 }
 
+/// Copies `len` bytes at `src`, with U+FFFD for each byte that is not valid UTF-8.
+/// JSON text must be UTF-8 (RFC 8259 section 8.1), but a `str` or a database cell may not be.
+@cold
+pub fn json_utf8_lossy(src: i64, len: i64) -> Bytes {
+    let n = rt_utf8_lossy_n(src, len, 0, true)
+    var out = Bytes.zeroed(n)
+    let _ = rt_utf8_lossy_n(src, len, __mem.load_i64(__mem.ptr_of(out), 0), true)
+    out
+}
+
 @hot
 pub fn json_push_escaped(mut sb: StringBuilder, buf: Bytes, off: i64, len: i64) {
     if json_try_plain_text(mut sb, buf, off, len) { return }
+    let src = __mem.load_i64(__mem.ptr_of(buf), 0) + off
+    if hint.unlikely(len > 0 && rt_utf8_prefix_n(src, len) != len) {
+        let clean = json_utf8_lossy(src, len)
+        json_push_escaped(mut sb, clean, 0, clean.len())
+        return
+    }
     sb.push_byte(34)
     var start = off
     var p = off

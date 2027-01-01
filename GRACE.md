@@ -686,8 +686,9 @@ A newline terminates a statement **unless**:
 - **Zero GC, Zero Hidden RC:** Values live inline on the stack or in uniquely owned heap buffers. Only explicit sharing types (`Shared[T]`, `Channel[T]`) use atomic reference counts.
 - **24-byte Buffers (64-bit) / 12-byte Buffers (32-bit Wasm):**
   - `Vec[T]` and `Bytes`: `{ ptr, len: usize, cap: usize }`.
-  - `str`: 24 bytes on 64-bit hosts with **23-byte Small String Optimization (SSO)** inline (12 bytes / 11-byte SSO on `wasm32`). Valid UTF-8 invariant enforced at construction.
+  - `str`: 24 bytes on 64-bit hosts with **23-byte Small String Optimization (SSO)** inline (12 bytes / 11-byte SSO on `wasm32`). Valid UTF-8 by convention, not enforced: see the note below.
   - `[T]` (slice): fat pointer `{ ptr, len: usize }`.
+- **UTF-8 in `str`:** `Bytes.to_str()` and `str.from_byte` copy bytes unchecked, so a `str` can hold text that is not UTF-8, and it ends at the first NUL byte. For bytes from outside the program, `std.bytes.to_str_checked(b)` returns `Option[str]` and `Bytes.to_str_lossy()` writes U+FFFD for each bad byte. `std.json` enforces UTF-8 itself: writers replace bad bytes with U+FFFD, and `parse` and `validate` reject them.
 - **Niche Optimizations (Guaranteed):**
   - `Option[NonNullPtr[T]]`, `Option[NonNullMut[T]]`, `Option[ref T]`, `Option[Box[T]]`, `Option[NonZeroUsize]` have the exact same size as their inner type.
   - `Option[bool]` is 1 byte.
@@ -1077,7 +1078,7 @@ pub fn parse_tags(
     mut arena: Arena,
     src: [u8],
 ) -> [ref str of(src)] of(arena) throws ParseError {
-    let text = std.str.from_utf8(src) ?? throw .InvalidUtf8
+    let text = std.bytes.to_str_checked(src) ?? throw .InvalidUtf8
     text.split(',')
         .map { part => part.trim() }
         .filter { part => !part.is_empty() }

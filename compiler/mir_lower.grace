@@ -235,7 +235,7 @@ static mut g_ml_fast_simd_lk: Vec[i64] = 0
 static mut g_ml_fast_ftag: Vec[i64] = 0
 static mut g_ml_fast_mth_fl: Vec[i64] = 0
 
-const MF_OWNED_STR_MTH: i64   = 1   // finish, get_str, at_str, get_path, to_str, tag, id, class, text, prop, to_json, to_html, join
+const MF_OWNED_STR_MTH: i64   = 1   // finish, get_str, at_str, get_path, to_str, to_str_lossy, tag, id, class, text, prop, to_json, to_html, join
 const MF_BOOL_MTH: i64        = 2   // is_empty, contains, starts_with, ends_with, has_prop, is_valid, is_match, has_key, has, ok, get_bool, test
 const MF_STR_OWNED_MTH: i64   = 4   // trim, to_ascii_lower, to_ascii_upper, to_lower, to_upper, slice, replace, replace_all, repeat, strip_prefix, strip_suffix, pad_left, pad_right
 const MF_NLL_SAFE_MOD: i64    = 8   // std.enc, std.crypto, std.crypto_pure, std.hash, std.fs, std.str, std.json, std.json_pure, std.bits, std.io, std.sort
@@ -644,6 +644,7 @@ fn ml_init_syms() {
     ml_reg_mfl("obj_get_str", MF_OWNED_STR_MTH)
     ml_reg_mfl("get_path", MF_OWNED_STR_MTH)
     ml_reg_mfl("to_str", MF_OWNED_STR_MTH)
+    ml_reg_mfl("to_str_lossy", MF_OWNED_STR_MTH)
     ml_reg_mfl("tag", MF_OWNED_STR_MTH)
     ml_reg_mfl("id", MF_OWNED_STR_MTH)
     ml_reg_mfl("class", MF_OWNED_STR_MTH)
@@ -5583,7 +5584,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             return LK_SCALAR
         }
         if lk_is_bytes(rk) {
-            if msym == SYM_SLICE_STR || msym == SYM_TO_STR { ml.infer_owned = 1; return LK_OWNED_STR }
+            if msym == SYM_SLICE_STR || msym == SYM_TO_STR || msym == SYM_TO_STR_LOSSY { ml.infer_owned = 1; return LK_OWNED_STR }
             if msym == SYM_SLICE_COPY { ml.infer_owned = 1; return LK_BYTES }
             if msym == SYM_READ_F32_LE || msym == SYM_READ_F64_LE { ml.infer_owned = 0; return LK_FLOAT }
             if msym == SYM_SLICE_EQ || msym == SYM_SLICE_EQ_STR || msym == SYM_EQ || msym == SYM_IS_EMPTY {
@@ -5921,7 +5922,7 @@ fn ml_owned_result(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
         }
         if msym == SYM_SLICE_STR { return ml_bytes_param(mut ml, f, r) }
         if msym == SYM_FINISH || msym == SYM_GET_STR || msym == SYM_AT_STR ||
-            msym == SYM_TO_STR || msym == SYM_TRIM || msym == SYM_JOIN
+            msym == SYM_TO_STR || msym == SYM_TO_STR_LOSSY || msym == SYM_TRIM || msym == SYM_JOIN
         {
             return true
         }
@@ -8931,7 +8932,7 @@ fn ml_emit_instance_stdlib_sym(mut ml: MlCtx, mut m: MirMod, rk: i64, rv: i64, m
         }
         ml_prep_inst_args(mut ml, vp, av)
         let rsym = ml_inst_rt_sym(mut ml, LK_BYTES, "grace_bytes_", msym)
-        if msym == SYM_SLICE_STR || msym == SYM_TO_STR || msym == SYM_SLICE_COPY {
+        if msym == SYM_SLICE_STR || msym == SYM_TO_STR || msym == SYM_TO_STR_LOSSY || msym == SYM_SLICE_COPY {
             return ml_emit_rt_call_sym(mut ml, mut m, rsym, MT_PTR, ml.tmp_args)
         }
         if (ml_mth_fl(msym) & MF_BYTES_I64_MTH) != 0 {

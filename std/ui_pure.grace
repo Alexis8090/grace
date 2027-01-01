@@ -89,6 +89,10 @@ fn ui_push_escaped_html(mut sb: StringBuilder, s: str) {
 }
 
 fn ui_push_json_str(mut sb: StringBuilder, s: str) {
+    if !str.is_valid_utf8(s) {
+        ui_push_json_str(mut sb, Bytes.from_str(s).to_str_lossy())
+        return
+    }
     sb.push_byte(34) // '"'
     let n = str.len(s)
     var i: i64 = 0

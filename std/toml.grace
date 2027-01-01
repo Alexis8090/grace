@@ -14,6 +14,8 @@ use std.bits
 use std.math
 use std.hint
 use std.simd.{u8x32}
+use std.rt_str.{rt_utf8_prefix_n}
+use std.rt_json_write.{json_utf8_lossy}
 
 // ---------------------------------------------------------------------------
 // 16-Byte Flat DOM Node Layout (4 nodes per 64-byte CPU cache line)
@@ -1808,8 +1810,19 @@ fn bytes_push_f64(mut out: Bytes, d: f64) {
     if flen > 0 { bytes_push_ptr_slice(mut out, __mem.ptr_of(fs), 0, flen) }
 }
 
+// JSON must be UTF-8 even when the source text is not.
+@cold
+fn emit_json_str_lossy(mut out: Bytes, src: i64, len: i64) {
+    let clean = json_utf8_lossy(src, len)
+    emit_json_str_src(mut out, __mem.load_i64(__mem.ptr_of(clean), 0), 0, clean.len())
+}
+
 @inline
 fn emit_json_str_src(mut out: Bytes, sp: i64, off: i64, len: i64) {
+    if hint.unlikely(len > 0 && rt_utf8_prefix_n(sp + off, len) != len) {
+        emit_json_str_lossy(mut out, sp + off, len)
+        return
+    }
     out.push(34)
     let end = off + len
     var p = off

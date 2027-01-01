@@ -104,6 +104,8 @@ service:
 
 Use `JsonDoc` and `JsonBuilder` from [std.json](../std/json.html). The parser stores its structural tape in 8-byte entries. The module also supports validation, minification and escaped JSON generation.
 
+JSON text must be UTF-8. `json.parse` and `json.validate` reject text that is not, and `JsonBuilder` writes U+FFFD for each invalid byte in a key or string value. `kv_raw` and `push_raw` copy their input unchecked. To convert bytes from a file, socket or child process yourself, use `bytes.to_str_checked(b)`, which returns `Option[str]`, or `b.to_str_lossy()`.
+
 ```grace
 use std.json
 use std.json.{JsonDoc, JsonBuilder}
