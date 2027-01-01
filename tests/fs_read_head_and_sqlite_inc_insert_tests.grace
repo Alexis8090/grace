@@ -235,3 +235,47 @@ test "std.sqlite WAL synchronous=NORMAL publish + passive checkpoint retires WAL
         assert(str.contains(sys.last_stdout(), "ok"), "integrity_check failed: " + sys.last_stdout())
     }
 }
+
+test "std.sqlite.open_snapshot captures consistent WAL/checkpointed point-in-time snapshot" {
+    let tmp = fs.make_temp_dir("grace_sqlite_snap_")
+    assert(str.len(tmp) > 0)
+    defer { let _ = fs.remove_all(tmp) }
+    let dbp = fs.path_join(tmp, "snap.db")
+    cleanup_db(dbp)
+
+    // Missing file fails cleanly
+    var bad = sqlite.open_snapshot(dbp)
+    assert(!bad.is_valid())
+    bad.close()
+
+    var rw = sqlite.open(dbp)
+    assert(rw.is_valid())
+    assert(rw.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"))
+    assert(rw.exec("CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT);"))
+    assert(rw.exec("INSERT INTO items VALUES ('k1', 'v1');"))
+    assert(rw.exec("INSERT INTO items VALUES ('k2', 'v2');"))
+
+    // Open snapshot while WAL has uncheckpointed frames
+    var snap = sqlite.open_snapshot(dbp)
+    assert(snap.is_valid())
+    assert(!snap.exec("INSERT INTO items VALUES ('k3', 'v3');"))
+
+    // Mutate DB via rw AFTER snapshot was opened
+    assert(rw.exec("INSERT INTO items VALUES ('k3', 'v3');"))
+    let _ = rw.query("PRAGMA wal_checkpoint(PASSIVE)")
+    rw.close()
+
+    // Snapshot remains isolated at point-in-time (sees 2 rows, never re-reads disk)
+    let r1 = snap.query("SELECT COUNT(*) FROM items")
+    assert(r1.len() == 1 && r1.i64(0, 0) == 2)
+    let r2 = snap.query("SELECT val FROM items WHERE id = 'k2'")
+    assert(r2.len() == 1 && str.eq(r2.str(0, 0), "v2"))
+    snap.close()
+
+    // Fresh snapshot after checkpoint sees all 3 rows
+    var snap2 = sqlite.open_snapshot(dbp)
+    assert(snap2.is_valid())
+    let r3 = snap2.query("SELECT COUNT(*) FROM items")
+    assert(r3.len() == 1 && r3.i64(0, 0) == 3)
+    snap2.close()
+}
