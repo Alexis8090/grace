@@ -243,6 +243,8 @@ A `str` may be shared, so Grace frees text only where it can prove that nobody e
 
 - A `var` frees the text it built when it is assigned a new one and when it goes out of scope, so `s = s + part` in a loop does not grow memory.
 - A function that returns text it built (`a + b`, `s[a..b]`, an interpolated string, or a local holding one) hands it to the caller, who frees it.
+- Text made for a call, as in `f(a + b)`, is freed after it, unless `f` may have stored it. A function that only reads, slices or prints its text does not store it.
+- A function that returns a literal on some paths and text it built on others hands over a copy of the literal.
 - Text kept in a struct field or a container stays until the program ends. Use `std.str`'s `Str`, or an arena, for a long-running program that replaces a lot of stored text.
 
 ### Copying a Value with `.clone()`
