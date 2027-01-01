@@ -21,6 +21,9 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **Text that was never freed:** the result of a function that returns text it made on some paths and a literal on others, text made for a call (`f(a + b)`), what a `var` is assigned from a local, and the arguments of `Dict.set`, `Bytes.from_str` and `json.parse`.
 - **`return` of a `var` that only ever had a literal** or another name's text handed the caller text it may not free.
 - **`fs.abs_path` and `fs.realpath` on Windows** only tidied the path. They now resolve junctions, symbolic links, 8.3 names and `\\?\` prefixes as on other systems, for as much of the path as exists.
+- **C values narrower than a register:** C may leave anything in the bits above a `bool` or a small integer. Grace used them, so a C function that returned `false` could read as `true`, and an `i32` of -1 as 4294967295. This covers results, function pointers and the parameters of `extern "C"` and `@export` functions.
+- **Static C libraries on Linux x64:** text in the program was replaced by garbage when the linked objects had no read-only data of their own.
+- **`kill_group` on Windows** ends everything a `new_session` child started, not only the child. `kill` no longer takes a child's handle for the id of an unrelated process.
 - **Recursive types:** a list or tree drops all of its values, not only the first, and a very long list no longer overflows the stack.
 - **Statics:** assigning to a `static mut` drops its old value, and using a part of one after it may have been replaced is an error.
 - **Loops:** `for (a, b) in pairs` binds the names. It parsed before, but they were undefined.
