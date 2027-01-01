@@ -703,6 +703,7 @@ fn ml_init_syms() {
     ml_reg_mfl("as_str", MF_NLL_BORROW_RECV)
     ml_reg_mfl("view", MF_NLL_BORROW_RECV)
     ml_reg_mfl("iter", MF_NLL_BORROW_RECV)
+    ml_reg_mfl("pop", MF_NLL_BORROW_RECV)
 
     ml_reg_mfl("println", MF_NLL_PRINT_FN)
     ml_reg_mfl("print", MF_NLL_PRINT_FN)
@@ -916,6 +917,9 @@ pub struct MlCtx {
     empty_args: Vec[i64],
 
     infer_owned: i64,
+    vex: Vec[i64], // element types known only from expressions: kind, type tag, tuple kinds, element code
+    lit_ve: HashMap, // literal or `Vec.new()` -> element code its destination asks for
+    ret_ty: i64, // declared result type of the function or closure being lowered, or -1
     mv_tails: Vec[i64], // blocks whose tail is handed to a new owner by `ml_emit_moved`
     mv_e: i64, // branching expression whose value is being given away, or -1
     idx_is_byte: i64,
@@ -1101,6 +1105,9 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         phi_vals: take pv,
         empty_args: Vec[i64].new(),
         infer_owned: 0,
+        vex: Vec[i64].new(),
+        lit_ve: HashMap.new(),
+        ret_ty: -1,
         mv_tails: Vec[i64].new(),
         mv_e: -1,
         idx_is_byte: 0,
@@ -1270,6 +1277,9 @@ fn ml_ctx_stub() -> MlCtx {
         phi_vals: Vec[i64].new(),
         empty_args: Vec[i64].new(),
         infer_owned: 0,
+        vex: Vec[i64].new(),
+        lit_ve: HashMap.new(),
+        ret_ty: -1,
         mv_tails: Vec[i64].new(),
         mv_e: -1,
         idx_is_byte: 0,
@@ -1948,6 +1958,12 @@ fn ml_const_arr_ro(mut ml: MlCtx, mut m: MirMod, sym: i64) -> i64 {
 fn ml_emit_const_arr_ptr(mut ml: MlCtx, mut m: MirMod, sym: i64) -> i64 {
     let ro = ml_const_arr_ro(mut ml, mut m, sym)
     ml_emit_const_str_ro(mut ml, mut m, ro)
+}
+
+// A constant array used as a value is copied into a fresh vector of this kind
+fn ml_const_arr_kind(ms: i64, decl: i64) -> i64 {
+    if g_n_i1[decl] >= 0 && g_n_kind[g_n_i1[decl]] == NK_LIT_BSTR { return LK_BYTES }
+    if g_ml_const_arr_ftag.get_or(ms, FT_I64) == FT_I64 { LK_VEC } else { LK_FLAT_VEC }
 }
 
 fn ml_resolve_const_arr_sym(mut ml: MlCtx, e: i64) -> i64 {
@@ -3111,6 +3127,33 @@ fn ml_tkinds_elem_sub(mut ml: MlCtx, tks: str, idx: i64) -> i64 {
     0
 }
 
+// The number after marker `mark` in element `idx`: `$` its type tag, `@` its element code
+fn ml_tkinds_elem_num(tks: str, idx: i64, mark: i64) -> i64 {
+    let n = str.len(tks)
+    var cur: i64 = 0
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(tks, i)
+        if c == 40 { depth += 1 }
+        else if c == 41 { if depth > 0 { depth -= 1 } }
+        else if c == 44 && depth == 0 { cur += 1; if cur > idx { return 0 } }
+        else if c == mark && depth == 0 && cur == idx {
+            var end = i + 1
+            while end < n && (str.byte_at(tks, end) == 45 || (str.byte_at(tks, end) >= 48 && str.byte_at(tks, end) <= 57)) { end += 1 }
+            return str.parse_i64_or(str.slice(tks, i + 1, end), 0)
+        }
+        i += 1
+    }
+    0
+}
+
+fn ml_push_tkinds_num(mut sb: StringBuilder, mark: i64, v: i64) {
+    if v == 0 { return }
+    sb.push_byte(mark)
+    sb.push_i64(v)
+}
+
 fn ml_tkinds_elem_ft(tks: str, idx: i64) -> i64 {
     let n = str.len(tks)
     if n == 0 || idx < 0 { return FT_I64 }
@@ -3226,6 +3269,11 @@ fn ml_fn_tk_ret_sub(mut ml: MlCtx, tks: str) -> i64 {
 }
 
 fn ml_fn_tk_param_mty(tks: str, idx: i64) -> i64 {
+    let raw = ml_fn_tk_param_raw(tks, idx)
+    if raw == -1 { -1 } else { raw & 255 }
+}
+
+fn ml_fn_tk_param_raw(tks: str, idx: i64) -> i64 {
     if !str.starts_with(tks, "fn:") || idx < 0 { return -1 }
     let n = str.len(tks)
     var depth: i64 = 0
@@ -3244,6 +3292,24 @@ fn ml_fn_tk_param_mty(tks: str, idx: i64) -> i64 {
     ml_csv_i64_at(str.slice(tks, semi + 1, hash), idx, -1)
 }
 
+// A parameter is encoded as its machine type plus 256 times its element code
+fn ml_fn_tk_param(mut ml: MlCtx, mty: i64, ty: i64) -> i64 {
+    mty + 256 * ml_velem_from_type_in(mut ml, ty, if ty >= 0 && g_n_mod[ty] >= 0 { g_n_mod[ty] } else { ml.cur_mod })
+}
+
+fn ml_expect_indirect_args(mut ml: MlCtx, e: i64, tks: str) {
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        let mty = ml_fn_tk_param_mty(tks, i)
+        let arg = g_n_i0[ast_child(e, i)]
+        if mty == MT_PTR && arg >= 0 && g_n_kind[arg] != NK_PATH {
+            let ve = (ml_fn_tk_param_raw(tks, i) - mty) / 256
+            if ve != 0 { ml_expect_ve(mut ml, arg, ve) }
+        }
+        i += 1
+    }
+}
+
 fn ml_fn_tk_ref_mask(tks: str) -> i64 {
     if !str.starts_with(tks, "fn:") { return 0 }
     let n = str.len(tks)
@@ -3259,6 +3325,10 @@ fn ml_fn_tk_ref_mask(tks: str) -> i64 {
     }
     if hash < 0 || hash + 1 >= n { return 0 }
     str.parse_i64_or(str.slice(tks, hash + 1, n), 0)
+}
+
+fn ml_ret_sub_ve(mut ml: MlCtx, ve: i64) -> i64 {
+    if ve == 0 { 0 } else { ml_intern_local(mut ml, str.concat("ve:", str.from_i64(ve))) }
 }
 
 fn ml_encode_fn_tk_str_ex(mut ml: MlCtx, nargs: i64, ret_lk0: i64, ret_mty0: i64, ret_sub: i64, pmtys: Vec[i64], ref_mask: i64) -> i64 {
@@ -3349,7 +3419,91 @@ fn ml_ftag_from_type_node(mut ml: MlCtx, ty: i64) -> i64 {
     FT_I64
 }
 
-// Integer velem encoding: 0 = none (i64/non-flat), 1..10 = FT_*, <0 = -(st_sym)
+// Element code of a vector: 0 = `i64` or unknown, 1..10 = FT_*, <0 = -(st_sym) for structs stored
+// inline. Every other element is one word: VE_NODE | its type node, or VE_EXPR | its entry in
+// `ml.vex` when the type was inferred.
+const VE_NODE: i64 = 1099511627776
+const VE_EXPR: i64 = 2199023255552
+const VE_UNSET: i64 = -1152921504606846976
+
+fn ml_ve_flat(ve: i64) -> bool { ve != 0 && ve < VE_NODE }
+
+fn ml_ve_node(ve: i64) -> i64 {
+    if ve >= VE_NODE && ve < VE_EXPR { return ve - VE_NODE }
+    -1
+}
+
+fn ml_ve_expr(mut ml: MlCtx, lk: i64, tag: i64, tk: i64, ve: i64) -> i64 {
+    if lk == LK_SCALAR && tag == 0 && tk == 0 { return 0 }
+    let kind = if lk == LK_OWNED_STR { LK_STR } else if lk == LK_STACK_VEC { LK_VEC } else if lk == LK_STACK_FLAT_VEC { LK_FLAT_VEC } else if lk == LK_STACK_BYTES { LK_BYTES } else { lk }
+    var i: i64 = 0
+    while i < ml.vex.len() {
+        if ml.vex[i] == kind && ml.vex[i + 1] == tag && ml.vex[i + 2] == tk && ml.vex[i + 3] == ve { return VE_EXPR + i }
+        i += 4
+    }
+    ml.vex.push(kind)
+    ml.vex.push(tag)
+    ml.vex.push(tk)
+    ml.vex.push(ve)
+    VE_EXPR + i
+}
+
+// Element code of a vector holding values like `e`
+fn ml_ve_from_expr(mut ml: MlCtx, e: i64) -> i64 {
+    let lk = ml_infer_expr_kind(mut ml, e)
+    if lk == LK_FLOAT { return FT_F64 }
+    if lk == LK_BOOL { return FT_BOOL }
+    let tag = ml_infer_expr_type_tag(mut ml, e)
+    if tag > 0 && lk == LK_SCALAR { return 0 - tag }
+    let tk = if lk == LK_TUPLE || lk == LK_FN || lk == LK_CFN { ml_infer_expr_tkinds(mut ml, e) } else { 0 }
+    let ve = if lk_is_any_vec(lk) { ml_infer_expr_velem(mut ml, e) } else { 0 }
+    ml_ve_expr(mut ml, lk, tag, tk, ve)
+}
+
+// What is known about one element: its kind, type tag, tuple kinds and, for a vector, its elements
+fn ml_ve_lk(mut ml: MlCtx, ve: i64) -> i64 {
+    if ve < VE_NODE { return ml_velem_elem_lk(ve) }
+    if ve >= VE_EXPR { return ml.vex[ve - VE_EXPR] }
+    let smod = ml.cur_mod
+    let n = ml_ve_enter(mut ml, ve)
+    let lk = ml_infer_type_node_kind(mut ml, n)
+    ml.cur_mod = smod
+    if lk == LK_OWNED_STR { LK_STR } else { lk }
+}
+
+fn ml_ve_tag(mut ml: MlCtx, ve: i64) -> i64 {
+    if ve < 0 { return 0 - ve }
+    if ve < VE_NODE { return 0 }
+    if ve >= VE_EXPR { return ml.vex[ve - VE_EXPR + 1] }
+    ml_resolve_type_tag_in(mut ml, ve - VE_NODE, ml.cur_mod)
+}
+
+fn ml_ve_tk(mut ml: MlCtx, ve: i64) -> i64 {
+    if ve < VE_NODE { return 0 }
+    if ve >= VE_EXPR { return ml.vex[ve - VE_EXPR + 2] }
+    let smod = ml.cur_mod
+    let n = ml_ve_enter(mut ml, ve)
+    let tk = ml_encode_tuple_type_kinds(mut ml, n)
+    ml.cur_mod = smod
+    tk
+}
+
+fn ml_ve_ve(mut ml: MlCtx, ve: i64) -> i64 {
+    if ve < VE_NODE { return 0 }
+    if ve >= VE_EXPR { return ml.vex[ve - VE_EXPR + 3] }
+    let smod = ml.cur_mod
+    let n = ml_ve_enter(mut ml, ve)
+    let res = ml_velem_from_type_in(mut ml, n, ml.cur_mod)
+    ml.cur_mod = smod
+    res
+}
+
+fn ml_ve_enter(mut ml: MlCtx, ve: i64) -> i64 {
+    let n = ve - VE_NODE
+    if g_n_mod[n] >= 0 { ml.cur_mod = g_n_mod[n] }
+    n
+}
+
 fn ml_velem_is_struct(ve: i64) -> bool { ve < 0 }
 
 fn ml_velem_struct_sym(ve: i64) -> i64 {
@@ -3358,12 +3512,12 @@ fn ml_velem_struct_sym(ve: i64) -> i64 {
 }
 
 fn ml_velem_ftag(ve: i64) -> i64 {
-    if ve > 0 { return ve }
+    if ve > 0 && ve < VE_NODE { return ve }
     FT_I64
 }
 
 fn ml_velem_size(ve: i64) -> i64 {
-    if ve == 0 { return 8 }
+    if ve == 0 || ve >= VE_NODE { return 8 }
     if ve < 0 {
         let sz = g_ml_struct_size.get_or(0 - ve, 8)
         if sz <= 0 { return 8 }
@@ -3418,13 +3572,22 @@ fn ml_velem_from_name_in_sym(mut ml: MlCtx, full_sym: i64, last_sym: i64, mid: i
 fn ml_velem_from_type_in(mut ml: MlCtx, ty: i64, mid: i64) -> i64 {
     if ty < 0 { return 0 }
     let k: i64 = g_n_kind[ty]
+    if k == NK_TY_PATH && g_n_sym1[ty] != SYM_VEC && ast_clen(ty) == 0 {
+        let t = ml_unwrap_type_alias(mut ml, ty)
+        if t != ty { return ml_velem_from_type_in(mut ml, t, mid) }
+        return 0
+    }
     if k == NK_TY_REF { return ml_velem_from_type_in(mut ml, g_n_i1[ty], mid) }
     if k == NK_TY_REFINED { return ml_velem_from_type_in(mut ml, g_n_i0[ty], mid) }
     if k == NK_TY_PATH && g_n_sym1[ty] == SYM_VEC && ast_clen(ty) > 0 {
         let arg = ast_child(ty, 0)
-        if arg >= 0 && g_n_kind[arg] == NK_TY_PATH {
-            return ml_velem_from_name_in_sym(mut ml, g_n_sym0[arg], g_n_sym1[arg], mid)
+        if arg < 0 || g_n_kind[arg] == NK_TY_REF { return 0 }
+        if g_n_kind[arg] == NK_TY_PATH {
+            if g_n_sym1[arg] == MS_I64 { return 0 }
+            let flat = ml_velem_from_name_in_sym(mut ml, g_n_sym0[arg], g_n_sym1[arg], mid)
+            if flat != 0 { return flat }
         }
+        return VE_NODE + arg
     }
     0
 }
@@ -3437,11 +3600,23 @@ fn ml_velem_from_ctor_recv(mut ml: MlCtx, recv: i64) -> i64 {
     if arg < 0 { return 0 }
     let ak: i64 = g_n_kind[arg]
     if ak == NK_TY_PATH {
-        return ml_velem_from_name_in_sym(mut ml, g_n_sym0[arg], g_n_sym1[arg], ml.cur_mod)
+        let flat = ml_velem_from_name_in_sym(mut ml, g_n_sym0[arg], g_n_sym1[arg], ml.cur_mod)
+        return if flat != 0 || g_n_sym1[arg] == MS_I64 { flat } else { VE_NODE + arg }
     }
+    if ak == NK_TY_TUPLE || ak == NK_TY_FN { return VE_NODE + arg }
     if ak == NK_PATH {
         let sym: i64 = g_n_sym0[arg]
-        return ml_velem_from_name_in_sym(mut ml, sym, sym, ml.cur_mod)
+        let flat = ml_velem_from_name_in_sym(mut ml, sym, sym, ml.cur_mod)
+        if flat != 0 || sym == MS_I64 { return flat }
+        let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, sym)
+        let tag = if nid >= 0 && g_n_kind[nid] == NK_ENUM { 0 - ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym) } else { 0 }
+        return ml_ve_expr(mut ml, ml_lk_from_sym(sym), tag, 0, 0)
+    }
+    if ak == NK_INDEX {
+        let inner = ml_velem_from_ctor_recv(mut ml, arg)
+        if g_n_i0[arg] >= 0 && g_n_kind[g_n_i0[arg]] == NK_PATH && g_n_sym0[g_n_i0[arg]] == SYM_VEC {
+            return ml_ve_expr(mut ml, if ml_ve_flat(inner) { LK_FLAT_VEC } else { LK_VEC }, 0, 0, inner)
+        }
     }
     if ak == NK_FIELD_ACCESS {
         let ab: i64 = g_n_i0[arg]
@@ -3471,7 +3646,7 @@ pub fn ml_infer_type_node_kind(mut ml: MlCtx, ty: i64) -> i64 {
     if k == NK_TY_PATH {
         let lsym: i64 = g_n_sym1[ty]
         if lsym == SYM_VEC && ast_clen(ty) > 0 {
-            if ml_velem_from_type_in(mut ml, ty, ml.cur_mod) != 0 { return LK_FLAT_VEC }
+            if ml_ve_flat(ml_velem_from_type_in(mut ml, ty, ml.cur_mod)) { return LK_FLAT_VEC }
             return LK_VEC
         }
         let lk = ml_lk_from_sym(lsym)
@@ -3533,9 +3708,10 @@ fn ml_encode_tuple_type_kinds(mut ml: MlCtx, ty: i64) -> i64 {
                 let psz = ml_c_struct_byval_size(mut ml, pst)
                 if psz > 0 { pmt = 100 + psz }
             }
-            pmtys.push(pmt)
+            pmtys.push(ml_fn_tk_param(mut ml, pmt, pt))
             pi += 1
         }
+        if rsub == 0 { rsub = ml_ret_sub_ve(mut ml, ml_velem_from_type_in(mut ml, rty, ml.cur_mod)) }
         return ml_encode_fn_tk_str_ex(mut ml, np, rlk, rmt, rsub, pmtys, ref_mask)
     }
     if tk != NK_TY_TUPLE { return 0 }
@@ -3557,6 +3733,8 @@ fn ml_encode_tuple_type_kinds(mut ml: MlCtx, ty: i64) -> i64 {
                 ml.any_non_i64_field = 1
             }
         }
+        ml_push_tkinds_num(mut sb, 36, ml_resolve_type_tag_in(mut ml, et, ml.cur_mod))
+        if lk_is_any_vec(ek) { ml_push_tkinds_num(mut sb, 64, ml_velem_from_type_in(mut ml, et, ml.cur_mod)) }
         let sub_tk = ml_encode_tuple_type_kinds(mut ml, et)
         if sub_tk > 0 {
             sb.push_byte(40)
@@ -4642,6 +4820,7 @@ fn ml_infer_expr_velem(mut ml: MlCtx, e: i64) -> i64 {
         if nid >= 0 && g_n_kind[nid] == NK_STATIC {
             return g_ml_static_velem.get_or(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), 0)
         }
+        if nid >= 0 && g_n_kind[nid] == NK_CONST { return g_ml_const_arr_ftag.get_or(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), FT_I64) }
         return 0
     }
     if k == NK_FIELD_ACCESS {
@@ -4654,7 +4833,13 @@ fn ml_infer_expr_velem(mut ml: MlCtx, e: i64) -> i64 {
                 if nid >= 0 && g_n_kind[nid] == NK_STATIC {
                     return g_ml_static_velem.get_or(ml_mod_mangle_sym(mut ml, tmod, fsym), 0)
                 }
+                if nid >= 0 && g_n_kind[nid] == NK_CONST { return g_ml_const_arr_ftag.get_or(ml_mod_mangle_sym(mut ml, tmod, fsym), FT_I64) }
             }
+        }
+        let tidx = sym_parse_tuple_idx(fsym)
+        if tidx >= 0 {
+            let btks = ml_infer_expr_tkinds(mut ml, base)
+            return if btks > 0 { ml_tkinds_elem_num(ml_sym_str(ml, btks), tidx, 64) } else { 0 }
         }
         let bst = ml_infer_expr_stype(mut ml, base)
         if bst > 0 {
@@ -4662,9 +4847,39 @@ fn ml_infer_expr_velem(mut ml: MlCtx, e: i64) -> i64 {
         }
         return 0
     }
+    if k == NK_ARRAY_LIT { return ml_lit_velem(mut ml, e) }
+    if k == NK_INDEX {
+        if g_n_i1[e] >= 0 && g_n_kind[g_n_i1[e]] == NK_RANGE { return 0 }
+        let bve = ml_infer_expr_velem(mut ml, g_n_i0[e])
+        if bve != 0 { return ml_ve_ve(mut ml, bve) }
+        let bst = ml_infer_expr_stype(mut ml, g_n_i0[e])
+        let ifn = if bst > 0 { g_ml_impl_mth.get_or(ml_pack2(bst, SYM_INDEX), 0) } else { 0 }
+        return if ifn > 0 { g_ml_fn_ret_velem.get_or(ifn, 0) } else { 0 }
+    }
+    if k == NK_CAST { return ml_velem_from_type_in(mut ml, g_n_i1[e], ml.cur_mod) }
+    if k == NK_BLOCK {
+        let mark = ml_infer_block_lets(mut ml, e)
+        let ve = ml_infer_expr_velem(mut ml, g_n_i0[e])
+        ml_loc_truncate(mut ml, mark)
+        return ve
+    }
+    if k == NK_TRY || k == NK_COMPTIME || k == NK_HANDLE || k == NK_WITH { return ml_infer_expr_velem(mut ml, g_n_i0[e]) }
+    if k == NK_IF || k == NK_CATCH {
+        let v0 = ml_infer_expr_velem(mut ml, if k == NK_IF { g_n_i1[e] } else { g_n_i0[e] })
+        return if v0 != 0 { v0 } else { ml_infer_expr_velem(mut ml, if k == NK_IF { g_n_i2[e] } else { g_n_i1[e] }) }
+    }
+    if k == NK_BINARY && g_n_i0[e] == BOP_COALESCE {
+        let l_en = ml_infer_expr_enum(mut ml, g_n_i1[e])
+        let ed = if l_en > 0 { g_ml_enum_decl.get_or(l_en, -1) } else { -1 }
+        if ed >= 0 && ast_clen(ed) == 2 && ast_clen(ast_child(ed, 1)) >= 1 {
+            return ml_velem_from_type_in(mut ml, g_n_i0[ast_child(ast_child(ed, 1), 0)], g_n_mod[ed])
+        }
+        return ml_infer_expr_velem(mut ml, g_n_i1[e])
+    }
     if k == NK_METHOD_CALL {
         let r: i64 = g_n_i0[e]
         let msym: i64 = g_n_sym0[e]
+        if msym == SYM_POP && lk_is_any_vec(ml_infer_expr_kind(mut ml, r)) { return ml_ve_ve(mut ml, ml_infer_expr_velem(mut ml, r)) }
         if r >= 0 && g_n_kind[r] == NK_INDEX {
             let ve = ml_velem_from_ctor_recv(mut ml, r)
             if ve != 0 && (msym == SYM_NEW || msym == SYM_WITH_CAPACITY || msym == SYM_ZEROED) {
@@ -4715,7 +4930,10 @@ fn ml_infer_expr_velem(mut ml: MlCtx, e: i64) -> i64 {
                 return g_ml_fn_ret_velem.get_or(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), 0)
             }
         }
-        return 0
+        let ctks = ml_infer_expr_tkinds(mut ml, cal)
+        let rsub = if ctks > 0 { ml_fn_tk_ret_sub(mut ml, ml_sym_str(ml, ctks)) } else { 0 }
+        let rs = if rsub > 0 { ml_sym_str(ml, rsub) } else { "" }
+        return if str.starts_with(rs, "ve:") { str.parse_i64_or(str.slice(rs, 3, str.len(rs)), 0) } else { 0 }
     }
     if k == NK_UNARY && (g_n_i0[e] == UOP_TAKE || g_n_i0[e] == UOP_MUT) {
         return ml_infer_expr_velem(mut ml, g_n_i1[e])
@@ -4769,7 +4987,7 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
             return 0
         }
         let ve = ml_infer_expr_velem(mut ml, base_e)
-        if ve < 0 { return 0 - ve }
+        if ve != 0 { return ml_ve_tag(mut ml, ve) }
         let bst = ml_infer_expr_stype(mut ml, base_e)
         if bst > 0 {
             let ifn = g_ml_impl_mth.get_or(ml_pack2(bst, SYM_INDEX), 0)
@@ -4808,6 +5026,11 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
                     if g_ml_var_tag.contains(ml_pack2(es, fsym)) { return 0 - es }
                 }
             }
+        }
+        let tidx = sym_parse_tuple_idx(fsym)
+        if tidx >= 0 {
+            let btks = ml_infer_expr_tkinds(mut ml, base)
+            return if btks > 0 { ml_tkinds_elem_num(ml_sym_str(ml, btks), tidx, 36) } else { 0 }
         }
         let bst = ml_infer_expr_stype(mut ml, base)
         if bst > 0 {
@@ -4849,6 +5072,7 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
     if k == NK_METHOD_CALL {
         let r: i64 = g_n_i0[e]
         let msym: i64 = g_n_sym0[e]
+        if msym == SYM_POP && lk_is_any_vec(ml_infer_expr_kind(mut ml, r)) { return ml_ve_tag(mut ml, ml_infer_expr_velem(mut ml, r)) }
         if ast_clen(e) == 1 && ml_infer_expr_kind(mut ml, r) == LK_ARENA && str.eq(ml_sym_str(ml, msym), "alloc") {
             return ml_infer_expr_type_tag(mut ml, g_n_i0[ast_child(e, 0)])
         }
@@ -4911,7 +5135,12 @@ fn ml_infer_expr_type_tag(mut ml: MlCtx, e: i64) -> i64 {
         }
         return 0
     }
-    if k == NK_BLOCK { return ml_infer_expr_type_tag(mut ml, g_n_i0[e]) }
+    if k == NK_BLOCK {
+        let mark = ml_infer_block_lets(mut ml, e)
+        let tag = ml_infer_expr_type_tag(mut ml, g_n_i0[e])
+        ml_loc_truncate(mut ml, mark)
+        return tag
+    }
     if k == NK_IF && g_n_i1[e] >= 0 { return ml_infer_expr_type_tag(mut ml, g_n_i0[g_n_i1[e]]) }
     if k == NK_MATCH && ast_clen(e) > 0 {
         let scr: i64 = g_n_i0[e]
@@ -4981,9 +5210,29 @@ fn ml_infer_expr_enum(mut ml: MlCtx, e: i64) -> i64 {
     if t < 0 { 0 - t } else { 0 }
 }
 
+fn ml_fn_sym_tkinds(mut ml: MlCtx, ms: i64) -> i64 {
+    let np = g_ml_fn_param_count.get_or(ms, 0)
+    let decl = g_ml_defined_fns.get_or(ms, -1)
+    var pmtys = Vec[i64].with_capacity(np)
+    var pi: i64 = 0
+    while pi < np {
+        let p = if decl >= 0 && g_n_kind[decl] == NK_FN && pi < ast_clen(decl) { ast_child(decl, pi) } else { -1 }
+        let ty = if p >= 0 && g_n_kind[p] == NK_PARAM { g_n_i1[p] } else { -1 }
+        pmtys.push(ml_fn_tk_param(mut ml, ml_fn_param_mty_at_sym(ms, pi), ty))
+        pi += 1
+    }
+    var rsub = g_ml_fn_ret_tkinds.get_or(ms, 0)
+    if rsub == 0 { rsub = ml_ret_sub_ve(mut ml, g_ml_fn_ret_velem.get_or(ms, 0)) }
+    ml_encode_fn_tk_str_ex(mut ml, np, g_ml_fn_ret_kind.get_or(ms, LK_SCALAR), g_ml_fn_ret_mtys.get_or(ms, MT_I64), rsub, pmtys, g_ml_fn_ref_mask.get_or(ms, 0))
+}
+
 fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
     if e < 0 { return 0 }
     let k: i64 = g_n_kind[e]
+    if k == NK_INDEX { return ml_ve_tk(mut ml, ml_infer_expr_velem(mut ml, g_n_i0[e])) }
+    if k == NK_METHOD_CALL && g_n_sym0[e] == SYM_POP && lk_is_any_vec(ml_infer_expr_kind(mut ml, g_n_i0[e])) {
+        return ml_ve_tk(mut ml, ml_infer_expr_velem(mut ml, g_n_i0[e]))
+    }
     if k == NK_PATH {
         let sym: i64 = g_n_sym0[e]
         let lidx = ml_loc_find_sym(mut ml, sym)
@@ -4991,14 +5240,7 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
         let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, sym)
         if nid >= 0 && g_n_kind[nid] == NK_FN {
             let ms = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
-            let np = g_ml_fn_param_count.get_or(ms, 0)
-            let rlk = g_ml_fn_ret_kind.get_or(ms, LK_SCALAR)
-            let rmt = g_ml_fn_ret_mtys.get_or(ms, MT_I64)
-            let rsub = g_ml_fn_ret_tkinds.get_or(ms, 0)
-            var pmtys = Vec[i64].with_capacity(np)
-            var pi: i64 = 0
-            while pi < np { pmtys.push(ml_fn_param_mty_at_sym(ms, pi)); pi += 1 }
-            return ml_encode_fn_tk_str_ex(mut ml, np, rlk, rmt, rsub, pmtys, g_ml_fn_ref_mask.get_or(ms, 0))
+            return ml_fn_sym_tkinds(mut ml, ms)
         }
         return 0
     }
@@ -5019,13 +5261,14 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
             if pi < 62 && ml_param_is_ref_slot(mut ml, p) {
                 ref_mask = ref_mask | (1 << pi)
             }
-            pmtys.push(pmt)
+            pmtys.push(ml_fn_tk_param(mut ml, pmt, pt))
             pi += 1
         }
         if rty >= 0 {
             rlk = ml_infer_type_node_kind(mut ml, rty)
             rmt = ml_type_node_to_mty(mut ml, rty)
             rsub = ml_encode_tuple_type_kinds(mut ml, rty)
+            if rsub == 0 { rsub = ml_ret_sub_ve(mut ml, ml_velem_from_type_in(mut ml, rty, ml.cur_mod)) }
         } else {
             let mark = ml.loc_kind.len()
             pi = 0
@@ -5033,12 +5276,13 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
                 let p = ast_child(e, pi)
                 let pt = g_n_i1[p]
                 let pk = ml_infer_type_node_kind(mut ml, pt)
-                ml_loc_push_all_sym(mut ml, g_n_sym0[p], -1, pk, ml_lk_to_mty(pk), ml_lk_to_vsub(pk), ml_resolve_type_struct_in(mut ml, pt, ml.cur_mod), ml_encode_tuple_type_kinds(mut ml, pt), 0, 0)
+                ml_loc_push_all_sym(mut ml, g_n_sym0[p], -1, pk, ml_lk_to_mty(pk), ml_lk_to_vsub(pk), ml_resolve_type_struct_in(mut ml, pt, ml.cur_mod), ml_encode_tuple_type_kinds(mut ml, pt), ml_velem_from_type_in(mut ml, pt, ml.cur_mod), 0)
                 pi += 1
             }
             rlk = ml_infer_expr_kind(mut ml, g_n_i0[e])
             rmt = ml_lk_to_mty(rlk)
             rsub = ml_infer_expr_tkinds(mut ml, g_n_i0[e])
+            if rsub == 0 { rsub = ml_ret_sub_ve(mut ml, ml_infer_expr_velem(mut ml, g_n_i0[e])) }
             ml_loc_truncate(mut ml, mark)
         }
         return ml_encode_fn_tk_str_ex(mut ml, np, rlk, rmt, rsub, pmtys, ref_mask)
@@ -5062,6 +5306,8 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
                     ml.any_non_i64_field = 1
                 }
             }
+            ml_push_tkinds_num(mut sb, 36, ml_infer_expr_type_tag(mut ml, ce))
+            if lk_is_any_vec(ek) { ml_push_tkinds_num(mut sb, 64, ml_infer_expr_velem(mut ml, ce)) }
             let sub_tk = ml_infer_expr_tkinds(mut ml, ce)
             if sub_tk > 0 {
                 sb.push_byte(40)
@@ -5087,14 +5333,7 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
                 let nid = ml_resolve_member_sym(mut ml, tmod, fsym)
                 if nid >= 0 && g_n_kind[nid] == NK_FN {
                     let ms = ml_mod_mangle_sym(mut ml, tmod, fsym)
-                    let np = g_ml_fn_param_count.get_or(ms, 0)
-                    let rlk = g_ml_fn_ret_kind.get_or(ms, LK_SCALAR)
-                    let rmt = g_ml_fn_ret_mtys.get_or(ms, MT_I64)
-                    let rsub = g_ml_fn_ret_tkinds.get_or(ms, 0)
-                    var pmtys = Vec[i64].with_capacity(np)
-                    var pi: i64 = 0
-                    while pi < np { pmtys.push(ml_fn_param_mty_at_sym(ms, pi)); pi += 1 }
-                    return ml_encode_fn_tk_str_ex(mut ml, np, rlk, rmt, rsub, pmtys, g_ml_fn_ref_mask.get_or(ms, 0))
+                    return ml_fn_sym_tkinds(mut ml, ms)
                 }
             }
         }
@@ -5156,10 +5395,150 @@ fn ml_infer_expr_tkinds(mut ml: MlCtx, e: i64) -> i64 {
         }
         return 0
     }
-    if k == NK_BLOCK { return ml_infer_expr_tkinds(mut ml, g_n_i0[e]) }
+    if k == NK_BLOCK {
+        let mark = ml_infer_block_lets(mut ml, e)
+        let tk = ml_infer_expr_tkinds(mut ml, g_n_i0[e])
+        ml_loc_truncate(mut ml, mark)
+        return tk
+    }
     if k == NK_IF && g_n_i1[e] >= 0 { return ml_infer_expr_tkinds(mut ml, g_n_i0[g_n_i1[e]]) }
     if k == NK_MATCH && ast_clen(e) > 0 { return ml_infer_expr_tkinds(mut ml, g_n_i2[ast_child(e, 0)]) }
     0
+}
+
+// Element code of an array literal: what its destination asks for, else what its first element is.
+// A literal of strings without a destination is a `StrVec` and has none.
+fn ml_lit_velem(mut ml: MlCtx, e: i64) -> i64 {
+    let want = ml.lit_ve.get_or(e, VE_UNSET)
+    if want != VE_UNSET { return want }
+    if ast_clen(e) == 0 || ml_array_lit_is_str(mut ml, e) { return 0 }
+    ml_ve_from_expr(mut ml, ast_child(e, 0))
+}
+
+// Tells the literals that `e` evaluates to that they are going into a `ty`
+fn ml_expect(mut ml: MlCtx, e: i64, ty0: i64) {
+    if e < 0 || ty0 < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK {
+        let mark = ml_infer_block_lets(mut ml, e)
+        ml_expect(mut ml, g_n_i0[e], ty0)
+        ml_loc_truncate(mut ml, mark)
+        return
+    }
+    if k == NK_IF || k == NK_CATCH {
+        ml_expect(mut ml, if k == NK_IF { g_n_i1[e] } else { g_n_i0[e] }, ty0)
+        ml_expect(mut ml, if k == NK_IF { g_n_i2[e] } else { g_n_i1[e] }, ty0)
+        return
+    }
+    if k == NK_MATCH {
+        var i: i64 = 0
+        while i < ast_clen(e) { ml_expect(mut ml, g_n_i2[ast_child(e, i)], ty0); i += 1 }
+        return
+    }
+    if k == NK_UNARY && g_n_i0[e] == UOP_TAKE { ml_expect(mut ml, g_n_i1[e], ty0); return }
+    if k == NK_BINARY && g_n_i0[e] == BOP_COALESCE { ml_expect(mut ml, g_n_i2[e], ty0); return }
+    if k != NK_ARRAY_LIT && k != NK_TUPLE && k != NK_METHOD_CALL && k != NK_PATH && k != NK_CALL && k != NK_FIELD_ACCESS && k != NK_INDEX { return }
+    var ty = ml_unwrap_type_alias(mut ml, ty0)
+    while ty >= 0 && (g_n_kind[ty] == NK_TY_REF || g_n_kind[ty] == NK_TY_REFINED) {
+        ty = ml_unwrap_type_alias(mut ml, if g_n_kind[ty] == NK_TY_REF { g_n_i1[ty] } else { g_n_i0[ty] })
+    }
+    if ty < 0 { return }
+    if k == NK_TUPLE {
+        if g_n_kind[ty] != NK_TY_TUPLE { return }
+        var i: i64 = 0
+        while i < ast_clen(e) && i < ast_clen(ty) { ml_expect(mut ml, ast_child(e, i), ast_child(ty, i)); i += 1 }
+        return
+    }
+    if g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_BYTES && k == NK_ARRAY_LIT { ml_expect_ve(mut ml, e, FT_U8); return }
+    if g_n_kind[ty] != NK_TY_PATH || g_n_sym1[ty] != SYM_VEC || ast_clen(ty) == 0 { return }
+    let ve = ml_velem_from_type_in(mut ml, ty, if g_n_mod[ty] >= 0 { g_n_mod[ty] } else { ml.cur_mod })
+    ml_expect_ve(mut ml, e, ve)
+    let have = ml_infer_expr_velem(mut ml, e)
+    if k != NK_ARRAY_LIT && !ml.lit_ve.contains(e) && ml_vec_clash(mut ml, ve, have, ml_infer_expr_kind(mut ml, e)) {
+        let msg = str.concat("expected `Vec[", str.concat(ml_ve_label(mut ml, ve), str.concat("]`, found `Vec[", str.concat(ml_ve_label(mut ml, have), "]`"))))
+        ml_diag_error(mut ml, "type_mismatch", msg, g_n_start[e], g_n_end[e], "elements of different types are stored differently; convert them one by one")
+    }
+}
+
+// Whether a vector of kind `lk` and elements `have` cannot be used as one with elements `want`.
+// An unknown element type never clashes unless the two are laid out differently.
+fn ml_vec_clash(mut ml: MlCtx, want: i64, have: i64, lk: i64) -> bool {
+    if !lk_is_any_vec(lk) { return false }
+    if ml_ve_flat(want) || lk_is_flat_vec(lk) { return want != have }
+    if want == 0 || have == 0 { return false }
+    let wk = ml_ve_lk(mut ml, want)
+    let hk = ml_ve_lk(mut ml, have)
+    if lk_is_any_vec(wk) && lk_is_any_vec(hk) { return ml_vec_clash(mut ml, ml_ve_ve(mut ml, want), ml_ve_ve(mut ml, have), hk) }
+    if wk != LK_SCALAR && hk != LK_SCALAR { return wk != hk }
+    let wt = ml_ve_tag(mut ml, want)
+    let ht = ml_ve_tag(mut ml, have)
+    if wt != 0 && ht != 0 { return wt != ht }
+    wk != hk && (wt != 0 || ht != 0)
+}
+
+fn ml_ty_label(ml: MlCtx, ty: i64) -> str {
+    let k: i64 = g_n_kind[ty]
+    if k != NK_TY_PATH && k != NK_TY_TUPLE { return "_" }
+    let n = ast_clen(ty)
+    var sb = StringBuilder.new()
+    if k == NK_TY_PATH { sb.push_str(ml_sym_str(ml, g_n_sym1[ty])) }
+    if k == NK_TY_TUPLE || n > 0 { sb.push_str(if k == NK_TY_TUPLE { "(" } else { "[" }) }
+    var i: i64 = 0
+    while i < n {
+        if i > 0 { sb.push_str(", ") }
+        sb.push_str(ml_ty_label(ml, ast_child(ty, i)))
+        i += 1
+    }
+    if k == NK_TY_TUPLE || n > 0 { sb.push_str(if k == NK_TY_TUPLE { ")" } else { "]" }) }
+    sb.finish()
+}
+
+fn ml_ve_label(mut ml: MlCtx, ve: i64) -> str {
+    if ve > 0 && ve < VE_NODE { return str.split("u8 i8 u16 i16 u32 i32 u64 f32 f64 bool", " ").get(ve - 1) }
+    if ve == 0 { return "i64" }
+    let n = ml_ve_node(ve)
+    if n >= 0 { return ml_ty_label(ml, n) }
+    let tag = ml_ve_tag(mut ml, ve)
+    if tag != 0 { return ml_sym_str(ml, if tag > 0 { tag } else { 0 - tag }) }
+    let lk = ml_ve_lk(mut ml, ve)
+    if lk == LK_STR { return "str" }
+    if lk_is_any_vec(lk) { return str.concat("Vec[", str.concat(ml_ve_label(mut ml, ml_ve_ve(mut ml, ve)), "]")) }
+    "_"
+}
+
+// The same when only the element code of the vector is known
+fn ml_expect_ve(mut ml: MlCtx, e: i64, ve: i64) {
+    if e < 0 { return }
+    if g_n_kind[e] == NK_METHOD_CALL {
+        let r: i64 = g_n_i0[e]
+        if r >= 0 && g_n_kind[r] == NK_PATH && g_n_sym0[r] == SYM_VEC { ml.lit_ve.insert(e, ve) }
+        return
+    }
+    if g_n_kind[e] != NK_ARRAY_LIT { return }
+    ml.lit_ve.insert(e, ve)
+    if ve >= FT_U8 && ve <= FT_U64 { ml.any_int_flat_vec = 1 }
+    var i: i64 = 0
+    while i < ast_clen(e) { ml_expect_elem(mut ml, ast_child(e, i), ve); i += 1 }
+}
+
+// `e` becomes an element of a vector with element code `ve`
+fn ml_expect_elem(mut ml: MlCtx, e: i64, ve: i64) {
+    if ml_ve_node(ve) >= 0 { ml_expect(mut ml, e, ml_ve_node(ve)) }
+    else if ve >= VE_EXPR && lk_is_any_vec(ml_ve_lk(mut ml, ve)) { ml_expect_ve(mut ml, e, ml_ve_ve(mut ml, ve)) }
+}
+
+fn ml_expect_field(mut ml: MlCtx, e: i64, st: i64, fsym: i64) {
+    if e < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH || k == NK_LIT_INT || k == NK_LIT_STR || k == NK_FIELD_ACCESS || k == NK_CALL { return }
+    let decl = g_ml_struct_decl.get_or(st, -1)
+    if decl < 0 { return }
+    var i: i64 = 0
+    while i < ast_clen(decl) {
+        let f = ast_child(decl, i)
+        if g_n_kind[f] == NK_FIELD && g_n_sym0[f] == fsym { ml_expect(mut ml, e, g_n_i0[f]); return }
+        i += 1
+    }
 }
 
 fn ml_array_lit_is_str(mut ml: MlCtx, e: i64) -> bool {
@@ -5188,6 +5567,72 @@ fn ml_fn_result_kind_and_owned(mut ml: MlCtx, ms: i64) -> i64 {
     rk
 }
 
+// Whether the type of `e`, the result of block `blk`, may depend on a local of that block
+fn ml_reads_block_let(e: i64, blk: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_PATH {
+        var i: i64 = 0
+        while i < ast_clen(blk) {
+            let st = ast_child(blk, i)
+            if g_n_kind[st] == NK_STMT_LET || g_n_kind[st] == NK_STMT_VAR {
+                if g_n_sym0[st] == g_n_sym0[e] || g_n_i3[st] >= 0 && g_n_kind[g_n_i3[st]] == NK_PAT_TUPLE { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_FIELD_ACCESS || k == NK_INDEX || k == NK_METHOD_CALL || k == NK_CALL || k == NK_TRY || k == NK_BLOCK || k == NK_CLOSURE || k == NK_WITH || k == NK_HANDLE {
+        return ml_reads_block_let(g_n_i0[e], blk)
+    }
+    if k == NK_UNARY { return ml_reads_block_let(g_n_i1[e], blk) }
+    if k == NK_BINARY || k == NK_IF { return ml_reads_block_let(g_n_i1[e], blk) || ml_reads_block_let(g_n_i2[e], blk) }
+    if k == NK_CATCH { return ml_reads_block_let(g_n_i0[e], blk) || ml_reads_block_let(g_n_i1[e], blk) }
+    if k == NK_MATCH && ml_reads_block_let(g_n_i0[e], blk) { return true }
+    if k == NK_MATCH || k == NK_TUPLE || k == NK_ARRAY_LIT {
+        var i: i64 = 0
+        while i < ast_clen(e) {
+            let c = ast_child(e, i)
+            if ml_reads_block_let(if k == NK_MATCH { g_n_i2[c] } else { c }, blk) { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+// Declares what is known about the locals of a block that has not been lowered yet, so that the
+// type of its result can be inferred. The caller truncates the locals to the returned mark.
+fn ml_infer_block_lets(mut ml: MlCtx, blk: i64) -> i64 {
+    let mark = ml.loc_kind.len()
+    let n = ast_clen(blk)
+    if n == 0 || !ml_reads_block_let(g_n_i0[blk], blk) { return mark }
+    var i: i64 = 0
+    while i < n {
+        let st = ast_child(blk, i)
+        i += 1
+        if g_n_kind[st] != NK_STMT_LET && g_n_kind[st] != NK_STMT_VAR { continue }
+        let ty: i64 = g_n_i0[st]
+        let e: i64 = g_n_i1[st]
+        let sym: i64 = g_n_sym0[st]
+        let declared = ml_infer_type_node_kind(mut ml, ty)
+        let kind = if declared != LK_SCALAR { declared } else { ml_infer_expr_kind(mut ml, e) }
+        var tk = ml_encode_tuple_type_kinds(mut ml, ty)
+        if tk == 0 && (kind == LK_TUPLE || kind == LK_FN || kind == LK_CFN) { tk = ml_infer_expr_tkinds(mut ml, e) }
+        var tag = ml_resolve_type_tag_in(mut ml, ty, ml.cur_mod)
+        if tag == 0 && kind == LK_SCALAR { tag = ml_infer_expr_type_tag(mut ml, e) }
+        let pat: i64 = g_n_i3[st]
+        if pat >= 0 && g_n_kind[pat] != NK_PAT_IDENT { ml_push_pat_kinds_temp_ex(mut ml, pat, kind, tk, tag, 0); continue }
+        if sym <= 0 || sym == SYM_UNDERSCORE { continue }
+        var ve = ml_let_velem(mut ml, st)
+        if ve == 0 && lk_is_any_vec(kind) { ve = ml_infer_expr_velem(mut ml, e) }
+        let lk = if kind == LK_OWNED_STR { LK_STR } else if ml_ve_flat(ve) && lk_is_vec(kind) { LK_FLAT_VEC } else { kind }
+        ml_loc_push_all_sym(mut ml, sym, -1, lk, if tag > 0 { MT_PTR } else { ml_lk_to_mty(lk) }, ml_lk_to_vsub(lk), tag, tk, ve, 0)
+        let ft = if ty >= 0 { ml_ftag_from_type_node(mut ml, ty) } else if lk == LK_SCALAR { ml_infer_expr_ftag(mut ml, e) } else { FT_I64 }
+        if ml_ftag_is_int(ft) { ml.loc_ftag[ml.loc_ftag.len() - 1] = ft }
+    }
+    mark
+}
+
 fn ml_push_pat_kinds_temp_ex(mut ml: MlCtx, pat: i64, lk: i64, tk: i64, stype: i64, velem: i64) {
     if pat < 0 { return }
     let pk: i64 = g_n_kind[pat]
@@ -5210,7 +5655,9 @@ fn ml_push_pat_kinds_temp_ex(mut ml: MlCtx, pat: i64, lk: i64, tk: i64, stype: i
         while i < ast_clen(pat) {
             let ek = if tk > 0 { ml_tkinds_elem_lk(tk_s, i, LK_SCALAR) } else { LK_SCALAR }
             let sub = if tk > 0 { ml_tkinds_elem_sub(mut ml, tk_s, i) } else { 0 }
-            ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), ek, sub, 0, 0)
+            let etag = if tk > 0 { ml_tkinds_elem_num(tk_s, i, 36) } else { 0 }
+            let eve = if tk > 0 { ml_tkinds_elem_num(tk_s, i, 64) } else { 0 }
+            ml_push_pat_kinds_temp_ex(mut ml, ast_child(pat, i), ek, sub, etag, eve)
             i += 1
         }
         return
@@ -5274,6 +5721,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                 if ck == CE_FLOAT { return LK_FLOAT }
                 if ck == CE_STR { return LK_STR }
                 if ck == CE_BYTES { ml.infer_owned = 1; return LK_BYTES }
+                if ck == CE_ARR { ml.infer_owned = 1; return ml_const_arr_kind(ms, nid) }
                 return ml_infer_type_node_kind(mut ml, g_n_i0[nid])
             }
             if nk == NK_FN { return LK_FN }
@@ -5347,6 +5795,11 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             ml.infer_owned = 0
             return ml_velem_elem_lk(ml_infer_expr_velem(mut ml, base_e))
         }
+        if lk_is_vec(bk) {
+            let elk = ml_ve_lk(mut ml, ml_infer_expr_velem(mut ml, base_e))
+            ml.infer_owned = 0
+            return elk
+        }
         let bst = ml_infer_expr_stype(mut ml, base_e)
         if bst > 0 {
             let ifn = g_ml_impl_mth.get_or(ml_pack2(bst, SYM_INDEX), 0)
@@ -5382,6 +5835,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                         if ck == CE_FLOAT { return LK_FLOAT }
                         if ck == CE_STR { return LK_STR }
                         if ck == CE_BYTES { ml.infer_owned = 1; return LK_BYTES }
+                        if ck == CE_ARR { ml.infer_owned = 1; return ml_const_arr_kind(ms, nid) }
                         return ml_infer_type_node_kind(mut ml, g_n_i0[nid])
                     }
                     if nk == NK_FN { return LK_FN }
@@ -5436,7 +5890,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         if r >= 0 && g_n_kind[r] == NK_INDEX {
             if msym == SYM_NEW || msym == SYM_WITH_CAPACITY || msym == SYM_ZEROED {
                 let ve = ml_velem_from_ctor_recv(mut ml, r)
-                if ve != 0 { ml.infer_owned = 1; return LK_FLAT_VEC }
+                if ml_ve_flat(ve) { ml.infer_owned = 1; return LK_FLAT_VEC }
                 let b: i64 = g_n_i0[r]
                 if b >= 0 && g_n_kind[b] == NK_PATH && g_n_sym0[b] == SYM_VEC {
                     ml.infer_owned = 1
@@ -5621,6 +6075,11 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             ml.infer_owned = 0
             return LK_SCALAR
         }
+        if lk_is_vec(rk) && msym == SYM_POP {
+            let elk = ml_ve_lk(mut ml, ml_infer_expr_velem(mut ml, r))
+            ml.infer_owned = 0
+            return elk
+        }
         if lk_is_bytes(rk) {
             if msym == SYM_SLICE_STR || msym == SYM_TO_STR { ml.infer_owned = 1; return LK_OWNED_STR }
             if msym == SYM_SLICE_COPY { ml.infer_owned = 1; return LK_BYTES }
@@ -5700,13 +6159,12 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         ml.infer_owned = 1
         return LK_OWNED_STR
     }
-    if k == NK_LIT_BSTR { ml.infer_owned = 1; return LK_VEC }
-    if k == NK_LIT_BYTES { ml.infer_owned = 1; return LK_BYTES }
+    if k == NK_LIT_BSTR || k == NK_LIT_BYTES { ml.infer_owned = 1; return LK_BYTES }
     if k == NK_ARRAY_LIT {
+        let ve = ml_lit_velem(mut ml, e)
+        let strings = ve == 0 && ml_array_lit_is_str(mut ml, e)
         ml.infer_owned = 1
-        if ml_array_lit_is_str(mut ml, e) { ml.infer_owned = 1; return LK_STRVEC }
-        ml.infer_owned = 1
-        return LK_VEC
+        return if strings { LK_STRVEC } else if ml_ve_flat(ve) { LK_FLAT_VEC } else { LK_VEC }
     }
     if k == NK_STRUCT_LIT {
         let sn = ml_resolve_struct_lit_sym(mut ml, e)
@@ -5849,8 +6307,12 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
         return LK_SCALAR
     }
     if k == NK_BLOCK {
-        let t: i64 = g_n_i0[e]
-        if t >= 0 { return ml_infer_expr_kind(mut ml, t) }
+        if g_n_i0[e] >= 0 {
+            let mark = ml_infer_block_lets(mut ml, e)
+            let bk = ml_infer_expr_kind(mut ml, g_n_i0[e])
+            ml_loc_truncate(mut ml, mark)
+            return bk
+        }
     }
     if k == NK_CATCH {
         let success = ml_infer_expr_kind(mut ml, g_n_i0[e])
@@ -8496,6 +8958,58 @@ fn ml_emit_flat_vec_alloc_slot(mut ml: MlCtx, mut m: MirMod, vp: i64, elem_sz: i
     ep
 }
 
+// Appends `a0` to a vector that stores its elements inline
+fn ml_emit_flat_push(mut ml: MlCtx, mut m: MirMod, vp: i64, ve: i64, a0: i64) -> i64 {
+    let esz = ml_velem_size(ve)
+    if ml_velem_is_struct(ve) {
+        if a0 >= 0 && g_n_kind[a0] == NK_STRUCT_LIT && !g_ml_struct_has_inline.contains(ml_resolve_struct_lit_sym(mut ml, a0)) {
+            let ssym = ml_resolve_struct_lit_sym(mut ml, a0)
+            let nf = ast_clen(a0)
+            var vals = Vec[i64].with_capacity(nf)
+            var offs = Vec[i64].with_capacity(nf)
+            var tags = Vec[i64].with_capacity(nf)
+            var fi: i64 = 0
+            while fi < nf {
+                let f = ast_child(a0, fi)
+                let key = ml_pack2(ssym, g_n_sym0[f])
+                let fidx = g_ml_struct_fidx.get_or(key, fi)
+                offs.push(g_ml_struct_foff.get_or(key, fidx * 8))
+                tags.push(g_ml_struct_ftag.get_or(key, FT_I64))
+                let saved_fve = ml.want_velem
+                ml_expect_field(mut ml, g_n_i0[f], ssym, g_n_sym0[f])
+                ml.want_velem = g_ml_struct_fvelem.get_or(key, 0)
+                vals.push(ml_emit_expr(mut ml, mut m, g_n_i0[f]))
+                ml.want_velem = saved_fve
+                if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
+                fi += 1
+            }
+            let ep = ml_emit_flat_vec_alloc_slot(mut ml, mut m, vp, esz, -1)
+            fi = 0
+            while fi < nf {
+                ml_emit_field_store(mut ml, mut m, ep, offs[fi], tags[fi], vals[fi])
+                fi += 1
+            }
+            return ml_const_i64(mut ml, mut m, 0)
+        }
+        let src_p = ml_ensure_ty(mut ml, mut m, ml_emit_expr(mut ml, mut m, a0), MT_PTR)
+        if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
+        if a0 >= 0 && g_n_kind[a0] == NK_PATH {
+            let ast_st = ml_infer_expr_stype(mut ml, a0)
+            if ast_st > 0 && ml_struct_drop_sym_id(mut ml, ast_st) > 0 {
+                ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[a0])
+            }
+        }
+        let ep = ml_emit_flat_vec_alloc_slot(mut ml, mut m, vp, esz, -1)
+        let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, ep, src_p, ml_const_i64(mut ml, mut m, esz), 0)
+        return ml_const_i64(mut ml, mut m, 0)
+    }
+    let xv = ml_emit_expr(mut ml, mut m, a0)
+    if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
+    let ep = ml_emit_flat_vec_alloc_slot(mut ml, mut m, vp, esz, -1)
+    ml_emit_field_store(mut ml, mut m, ep, 0, ml_velem_ftag(ve), xv)
+    return ml_const_i64(mut ml, mut m, 0)
+}
+
 fn ml_emit_flat_vec_method(mut ml: MlCtx, mut m: MirMod, rv: i64, ve: i64, msym: i64, call_e: i64) -> i64 {
     let vp = ml_ensure_ty(mut ml, mut m, rv, MT_PTR)
     let esz = ml_velem_size(ve)
@@ -8553,55 +9067,7 @@ fn ml_emit_flat_vec_method(mut ml: MlCtx, mut m: MirMod, rv: i64, ve: i64, msym:
         let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMSET, MT_VOID, 0, -1, ep, ml_const_i64(mut ml, mut m, 0), ml_const_i64(mut ml, mut m, esz), 0)
         return ml_load_slot(mut ml, mut m, idx_slot, MT_I64, 0)
     }
-    if msym == SYM_PUSH && nargs >= 1 {
-        let a0: i64 = g_n_i0[ast_child(call_e, 0)]
-        if ml_velem_is_struct(ve) {
-            if a0 >= 0 && g_n_kind[a0] == NK_STRUCT_LIT && !g_ml_struct_has_inline.contains(ml_resolve_struct_lit_sym(mut ml, a0)) {
-                let ssym = ml_resolve_struct_lit_sym(mut ml, a0)
-                let nf = ast_clen(a0)
-                var vals = Vec[i64].with_capacity(nf)
-                var offs = Vec[i64].with_capacity(nf)
-                var tags = Vec[i64].with_capacity(nf)
-                var fi: i64 = 0
-                while fi < nf {
-                    let f = ast_child(a0, fi)
-                    let key = ml_pack2(ssym, g_n_sym0[f])
-                    let fidx = g_ml_struct_fidx.get_or(key, fi)
-                    offs.push(g_ml_struct_foff.get_or(key, fidx * 8))
-                    tags.push(g_ml_struct_ftag.get_or(key, FT_I64))
-                    let saved_fve = ml.want_velem
-                    ml.want_velem = g_ml_struct_fvelem.get_or(key, 0)
-                    vals.push(ml_emit_expr(mut ml, mut m, g_n_i0[f]))
-                    ml.want_velem = saved_fve
-                    if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
-                    fi += 1
-                }
-                let ep = ml_emit_flat_vec_alloc_slot(mut ml, mut m, vp, esz, -1)
-                fi = 0
-                while fi < nf {
-                    ml_emit_field_store(mut ml, mut m, ep, offs[fi], tags[fi], vals[fi])
-                    fi += 1
-                }
-                return ml_const_i64(mut ml, mut m, 0)
-            }
-            let src_p = ml_ensure_ty(mut ml, mut m, ml_emit_expr(mut ml, mut m, a0), MT_PTR)
-            if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
-            if a0 >= 0 && g_n_kind[a0] == NK_PATH {
-                let ast_st = ml_infer_expr_stype(mut ml, a0)
-                if ast_st > 0 && ml_struct_drop_sym_id(mut ml, ast_st) > 0 {
-                    ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[a0])
-                }
-            }
-            let ep = ml_emit_flat_vec_alloc_slot(mut ml, mut m, vp, esz, -1)
-            let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, ep, src_p, ml_const_i64(mut ml, mut m, esz), 0)
-            return ml_const_i64(mut ml, mut m, 0)
-        }
-        let xv = ml_emit_expr(mut ml, mut m, a0)
-        if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
-        let ep = ml_emit_flat_vec_alloc_slot(mut ml, mut m, vp, esz, -1)
-        ml_emit_field_store(mut ml, mut m, ep, 0, ml_velem_ftag(ve), xv)
-        return ml_const_i64(mut ml, mut m, 0)
-    }
+    if msym == SYM_PUSH && nargs >= 1 { return ml_emit_flat_push(mut ml, mut m, vp, ve, g_n_i0[ast_child(call_e, 0)]) }
     if msym == SYM_POP {
         let elk = ml_velem_elem_lk(ve)
         let emty = if ml_velem_is_struct(ve) { MT_PTR } else { ml_lk_to_mty(elk) }
@@ -8734,7 +9200,7 @@ fn ml_try_stack_unbox(mut ml: MlCtx, mut m: MirMod, var_sym: i64, init_e: i64, d
     }
     if is_vec_ctor {
         let hdr = ml_alloc_slot(mut ml, mut m, 24, 8)
-        if ve != 0 {
+        if ml_ve_flat(ve) {
             let esz = ml_velem_size(ve)
             if msym == SYM_NEW {
                 let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_BYTES_INIT, MT_VOID, hdr)
@@ -8759,6 +9225,7 @@ fn ml_try_stack_unbox(mut ml: MlCtx, mut m: MirMod, var_sym: i64, init_e: i64, d
         let slot = ml_alloc_slot(mut ml, mut m, 8, 8)
         ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, hdr)
         ml.su_kind = LK_STACK_VEC
+        ml.su_velem = ve
         return slot
     }
     if r >= 0 && g_n_kind[r] == NK_PATH && g_n_sym0[r] == SYM_BYTES {
@@ -8789,7 +9256,7 @@ fn ml_inst_rt_sym(mut ml: MlCtx, rk: i64, pfx: str, msym: i64) -> i64 {
 
 fn ml_emit_static_stdlib_sym(mut ml: MlCtx, mut m: MirMod, typ_sym: i64, msym: i64, av: Vec[i64]) -> i64 {
     if typ_sym == SYM_RT { return ml_emit_rt_intrinsic(mut ml, mut m, ml_sym_str(ml, msym), av) }
-    if typ_sym == SYM_VEC && ml.want_velem != 0 {
+    if typ_sym == SYM_VEC && ml_ve_flat(ml.want_velem) {
         if msym == SYM_NEW {
             return ml_emit_rt_call_sym(mut ml, mut m, ML_RT_BYTES_NEW, MT_PTR, av)
         }
@@ -9248,6 +9715,11 @@ fn ml_emit_enum_construct_sym(mut ml: MlCtx, mut m: MirMod, en_sym: i64, vidx: i
     let niche = g_ml_enum_niche.get_or(en_sym, 0)
     let has_drop = g_ml_enum_drop_fn.contains(en_sym)
     let edecl = g_ml_enum_decl.get_or(en_sym, -1)
+    if edecl >= 0 {
+        let vnode = ast_child(edecl, vidx)
+        var pi: i64 = 0
+        while pi < nargs && pi < ast_clen(vnode) { ml_expect(mut ml, g_n_i0[ast_child(args_node, pi)], g_n_i0[ast_child(vnode, pi)]); pi += 1 }
+    }
     if niche == 2 {
         if vidx == 0 { return ml_const_i64(mut ml, mut m, 0) }
         if nargs <= 0 { return ml_const_i64(mut ml, mut m, 0) }
@@ -10046,6 +10518,7 @@ pub fn ml_emit_closure_val(mut ml: MlCtx, mut m: MirMod, expr: i64, hint_p0: i64
     let s_s1 = ml.hint_s1_sym
     let s_fbody = ml.cur_fn_body
     let s_fn_ast = ml.fn_ast
+    let s_ret_ty = ml.ret_ty
     let s_has_ens = ml.fn_has_ens
     let s_in_ens = ml.in_ens
     let s_non_i64 = ml.fn_has_non_i64_loc
@@ -10076,6 +10549,8 @@ pub fn ml_emit_closure_val(mut ml: MlCtx, mut m: MirMod, expr: i64, hint_p0: i64
     ml.hint_s1_sym = 0
     ml.cur_fn_body = body
     ml.fn_ast = -1
+    ml.ret_ty = if g_n_kind[expr] == NK_CLOSURE { g_n_i1[expr] } else { -1 }
+    ml_expect(mut ml, body, ml.ret_ty)
     ml.fn_has_ens = 0
     ml.in_ens = 0
     ml.last_block_node = -1
@@ -10199,6 +10674,7 @@ pub fn ml_emit_closure_val(mut ml: MlCtx, mut m: MirMod, expr: i64, hint_p0: i64
     ml.hint_s1_sym = s_s1
     ml.cur_fn_body = s_fbody
     ml.fn_ast = s_fn_ast
+    ml.ret_ty = s_ret_ty
     ml.fn_has_ens = s_has_ens
     ml.in_ens = s_in_ens
     ml.fn_has_non_i64_loc = s_non_i64
@@ -11424,7 +11900,8 @@ fn ml_declare_fn(mut ml: MlCtx, f: i64, owner_sym: i64) {
     if rst != 0 { g_ml_fn_ret_stype.insert(sym, rst) }
     if rtup > 0 { g_ml_fn_ret_tkinds.insert(sym, rtup) }
     if ve != 0 {
-        g_ml_fn_ret_velem.insert(sym, ve); rk = LK_FLAT_VEC
+        g_ml_fn_ret_velem.insert(sym, ve)
+        if ml_ve_flat(ve) { rk = LK_FLAT_VEC }
         if ve >= FT_U8 && ve <= FT_U64 { ml.any_int_flat_vec = 1 }
     }
     if sym == SYM_MAIN && rmt == MT_VOID { rmt = MT_I64 }
@@ -11646,7 +12123,8 @@ fn ml_layout_struct(mut ml: MlCtx, it: i64, st_sym: i64) {
             if fen > 0 { g_ml_struct_fstype.insert(key, 0 - fen) }
         }
         if !is_inline && ve != 0 {
-            g_ml_struct_fvelem.insert(key, ve); g_ml_struct_fkind.insert(key, LK_FLAT_VEC)
+            g_ml_struct_fvelem.insert(key, ve)
+            if ml_ve_flat(ve) { g_ml_struct_fkind.insert(key, LK_FLAT_VEC) }
             if ve >= FT_U8 && ve <= FT_U64 { ml.any_int_flat_vec = 1 }
         }
         off += size
@@ -11759,7 +12237,8 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             let ve = ml_velem_from_type_in(mut ml, ty, mid)
             if st > 0 { g_ml_static_stype.insert(sym, st) }
             if ve != 0 {
-                g_ml_static_velem.insert(sym, ve); g_ml_static_kind.insert(sym, LK_FLAT_VEC)
+                g_ml_static_velem.insert(sym, ve)
+                if ml_ve_flat(ve) { g_ml_static_kind.insert(sym, LK_FLAT_VEC) }
                 if ve >= FT_U8 && ve <= FT_U64 { ml.any_int_flat_vec = 1 }
             }
         } else if k == NK_IMPL || k == NK_EXTERN {
@@ -12959,6 +13438,8 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
         i += 1
     }
     ml.fn_ast = if test_body { -1 } else { f }
+    ml.ret_ty = if test_body { -1 } else { g_n_i1[f] }
+    ml_expect(mut ml, body, ml.ret_ty)
     ml.fn_has_ens = has_ens
     ml.in_ens = 0
     if has_ref_param != 0 && ml.terminated == 0 {
@@ -13720,7 +14201,7 @@ fn ml_infer_vec_velem_from_pushes(mut ml: MlCtx, node: i64, var_sym: i64) -> i64
             if ak == LK_BOOL { return FT_BOOL }
             let st = ml_infer_expr_stype(mut ml, arg)
             if st > 0 { return 0 - st }
-            return 0
+            return ml_ve_from_expr(mut ml, arg)
         }
         var ci: i64 = 0
         while ci < ast_clen(node) {
@@ -13767,6 +14248,45 @@ fn ml_infer_vec_velem_from_pushes(mut ml: MlCtx, node: i64, var_sym: i64) -> i64
         }
     }
     0
+}
+
+// Element code of the vector that statement `let s` binds: its annotation, else what is pushed to it
+fn ml_let_velem(mut ml: MlCtx, s: i64) -> i64 {
+    let a: i64 = g_n_i0[s]
+    let b: i64 = g_n_i1[s]
+    let nsym: i64 = g_n_sym0[s]
+    var ve = ml_velem_from_type_in(mut ml, a, ml.cur_mod)
+    if ve == 0 && a < 0 {
+        if g_chk_ran != 0 {
+            if g_chk_f64_vecs.len() > 0 && g_chk_f64_vecs.contains(s) {
+                ve = FT_F64
+            } else if g_chk_vec_elems.len() > 0 && g_chk_vec_elems.contains(s) {
+                let cv = g_chk_vec_elems.get_or(s, 0)
+                if cv == -2 {
+                    ve = ml_ve_expr(mut ml, LK_STR, 0, 0, 0)
+                } else if cv == -1 {
+                    ve = FT_BOOL
+                } else if cv >= 1 {
+                    let snid = cv - 1
+                    if snid >= 0 && g_n_kind[snid] == NK_STRUCT {
+                        let sname = g_n_sym0[snid]
+                        if !ml_is_std_handle_decl(snid, sname) {
+                            ve = 0 - ml_mod_mangle_sym(mut ml, g_n_mod[snid], sname)
+                        }
+                    }
+                }
+            }
+        }
+        if ve == 0 && b >= 0 && g_n_kind[b] == NK_ARRAY_LIT && ast_clen(b) == 0 { ve = ml_infer_vec_velem_from_pushes(mut ml, ml.cur_fn_body, nsym) }
+        if ve == 0 && b >= 0 && g_n_kind[b] == NK_METHOD_CALL {
+            let br: i64 = g_n_i0[b]
+            let bm: i64 = g_n_sym0[b]
+            if (bm == SYM_NEW || bm == SYM_WITH_CAPACITY || bm == SYM_ZEROED) && br >= 0 && g_n_kind[br] == NK_PATH && g_n_sym0[br] == SYM_VEC {
+                ve = ml_infer_vec_velem_from_pushes(mut ml, ml.cur_fn_body, nsym)
+            }
+        }
+    }
+    ve
 }
 
 fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64, nll_base: i64, nll_end: i64) {
@@ -13903,34 +14423,8 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
     }
     if nsym <= 0 || nsym == SYM_UNDERSCORE { let _ = ml_emit_expr(mut ml, mut m, b); return }
     let by_ref = g_n_i2[s] != 0 || (a >= 0 && g_n_kind[a] == NK_TY_REF)
-    var ve = ml_velem_from_type_in(mut ml, a, ml.cur_mod)
-    if ve == 0 && a < 0 {
-        if g_chk_ran != 0 {
-            if g_chk_f64_vecs.len() > 0 && g_chk_f64_vecs.contains(s) {
-                ve = FT_F64
-            } else if g_chk_vec_elems.len() > 0 && g_chk_vec_elems.contains(s) {
-                let cv = g_chk_vec_elems.get_or(s, 0)
-                if cv == -1 {
-                    ve = FT_BOOL
-                } else if cv >= 1 {
-                    let snid = cv - 1
-                    if snid >= 0 && g_n_kind[snid] == NK_STRUCT {
-                        let sname = g_n_sym0[snid]
-                        if !ml_is_std_handle_decl(snid, sname) {
-                            ve = 0 - ml_mod_mangle_sym(mut ml, g_n_mod[snid], sname)
-                        }
-                    }
-                }
-            }
-        }
-        if ve == 0 && b >= 0 && g_n_kind[b] == NK_METHOD_CALL {
-            let br: i64 = g_n_i0[b]
-            let bm: i64 = g_n_sym0[b]
-            if (bm == SYM_NEW || bm == SYM_WITH_CAPACITY || bm == SYM_ZEROED) && br >= 0 && g_n_kind[br] == NK_PATH && g_n_sym0[br] == SYM_VEC {
-                ve = ml_infer_vec_velem_from_pushes(mut ml, ml.cur_fn_body, nsym)
-            }
-        }
-    }
+    var ve = ml_let_velem(mut ml, s)
+    if a >= 0 { ml_expect(mut ml, b, a) } else if ve != 0 { ml_expect_ve(mut ml, b, ve) }
     if !by_ref && (a < 0 || g_n_kind[a] != NK_TY_REFINED) {
         let su = ml_try_stack_unbox(mut ml, mut m, nsym, b, ve)
         if su >= 0 {
@@ -13959,7 +14453,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
         en = ml_infer_expr_enum(mut ml, b)
     }
     let loc_tag = if st > 0 { st } else { 0 - en }
-    if ve != 0 && lk_is_vec(kind) { kind = LK_FLAT_VEC }
+    if ml_ve_flat(ve) && lk_is_vec(kind) { kind = LK_FLAT_VEC }
     if (k == NK_STMT_VAR || by_ref) && kind == LK_OWNED_STR { kind = LK_STR }
     let is_handle_ref = by_ref && (
         st > 0 || (a >= 0 && ml_ty_is_handle_ptr(mut ml, a, ml.cur_mod)) ||
@@ -14155,14 +14649,22 @@ fn ml_bind_element(mut ml: MlCtx, mut m: MirMod, it: i64, collection: i64, ck: i
         size = ml_velem_size(ve)
         kind = ml_velem_elem_lk(ve)
         if ml_velem_is_struct(ve) { st = ml_velem_struct_sym(ve) }
+    } else if lk_is_vec(ck) {
+        kind = ml_ve_lk(mut ml, ve)
+        st = ml_ve_tag(mut ml, ve)
     }
     let dp = if lk_is_str(ck) { collection } else { ml_load_slot(mut ml, mut m, collection, MT_PTR, 0) }
     let off = ml_emit_arith_op(mut ml, mut m, BOP_MUL, v, ml_const_i64(mut ml, mut m, size))
     let ptr = ml_emit_arith_op(mut ml, mut m, BOP_ADD, dp, off)
-    let val = if st > 0 { ptr } else { ml_emit_field_load(mut ml, mut m, ptr, 0, tag, kind) }
+    let val = if st > 0 && lk_is_flat_vec(ck) { ptr } else { ml_emit_field_load(mut ml, mut m, ptr, 0, tag, kind) }
     let elem = ml_alloc_slot(mut ml, mut m, 8, 8)
     ml_store_slot(mut ml, mut m, elem, ml_lk_to_mty(kind), 0, val)
     ml_loc_push_sym(mut ml, name_sym, elem, kind, st)
+    if lk_is_vec(ck) {
+        let li = ml.loc_kind.len() - 1
+        ml.loc_tkinds[li] = ml_ve_tk(mut ml, ve)
+        ml.loc_velem[li] = ml_ve_ve(mut ml, ve)
+    }
 }
 
 fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
@@ -14464,6 +14966,19 @@ fn ml_push_args_rmask(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64,
     let tmask = if sym > 0 { g_ml_fn_take_mask.get_or(sym, 0) } else { 0 }
     let tsmask = if sym > 0 { g_ml_fn_take_str_mask.get_or(sym, 0) } else { 0 }
     if recv >= 0 { ml.arg_stk.push(recv) }
+    let callee = if sym > 0 { g_ml_defined_fns.get_or(sym, -1) } else { -1 }
+    if callee >= 0 && g_n_kind[callee] == NK_FN {
+        var pi: i64 = 0
+        var ai: i64 = if recv >= 0 { -1 } else { 0 }
+        while pi < ast_clen(callee) && ai < cl {
+            let p = ast_child(callee, pi)
+            if g_n_kind[p] == NK_PARAM {
+                if ai >= 0 { ml_expect(mut ml, g_n_i0[ast_child(e, ai)], g_n_i1[p]) }
+                ai += 1
+            }
+            pi += 1
+        }
+    }
     var i = 0
     while i < cl && ml.terminated == 0 {
         let anode = ast_child(e, i)
@@ -14641,6 +15156,7 @@ fn ml_call(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
     let fnval = if g_n_kind[cal] == NK_CLOSURE {
         ml_emit_closure_val(mut ml, mut m, cal, 0, 0, true)
     } else { ml_emit_expr(mut ml, mut m, cal) }
+    if ctks > 0 { ml_expect_indirect_args(mut ml, e, ml_sym_str(ml, ctks)) }
     let ind_rmask = if ctks > 0 { ml_fn_tk_ref_mask(ml_sym_str(ml, ctks)) } else { 0 }
     let mark = ml_push_args_rmask(mut ml, mut m, e, 0, -1, ind_rmask)
     let end = ml.arg_stk.len()
@@ -14771,7 +15287,7 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
         let end = ml.arg_stk.len()
         ml_load_call_args(mut ml, mark, end)
         ml.arg_stk.set_len(mark)
-        if ve == 0 { return ml_emit_static_stdlib_sym(mut ml, mut m, SYM_VEC, msym, ml.call_args) }
+        if !ml_ve_flat(ve) { return ml_emit_static_stdlib_sym(mut ml, mut m, SYM_VEC, msym, ml.call_args) }
         if msym == SYM_NEW { return ml_emit_rt_call_sym(mut ml, mut m, ML_RT_BYTES_NEW, MT_PTR, ml.call_args) }
         let _mv = ml_const_i64(mut ml, mut m, ml_velem_size(ve))
         ml.call_args.push(_mv)
@@ -14864,7 +15380,10 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
             let end = ml.arg_stk.len()
             ml_load_call_args(mut ml, mark, end)
             ml.arg_stk.set_len(mark)
+            let saved_ve = ml.want_velem
+            if ml.lit_ve.contains(e) { ml.want_velem = ml.lit_ve.get_or(e, 0) }
             let result = ml_emit_static_stdlib_sym(mut ml, mut m, typ_sym, msym, ml.call_args)
+            ml.want_velem = saved_ve
             if result >= 0 { return result }
             return ml_error(mut ml, mut m, e, str.concat("unresolved static method ", str.concat(ml_sym_str(ml, rsym), str.concat(".", ml_sym_str(ml, msym)))))
         }
@@ -14885,7 +15404,10 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
                 let end = ml.arg_stk.len()
                 ml_load_call_args(mut ml, mark, end)
                 ml.arg_stk.set_len(mark)
+                let saved_ve = ml.want_velem
+                if ml.lit_ve.contains(e) { ml.want_velem = ml.lit_ve.get_or(e, 0) }
                 let v = ml_emit_static_stdlib_sym(mut ml, mut m, rsym, msym, ml.call_args)
+                ml.want_velem = saved_ve
                 if v >= 0 { return v }
             }
         }
@@ -14979,6 +15501,8 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
             let fk = g_ml_struct_fkind.get_or(fkey, LK_SCALAR)
             if fk == LK_CFN || fk == LK_FN {
                 let fnval = ml_emit_field_load(mut ml, mut m, rv, foff, FT_I64, fk)
+                let ptks = g_ml_struct_ftkinds.get_or(fkey, 0)
+                if ptks > 0 { ml_expect_indirect_args(mut ml, e, ml_sym_str(ml, ptks)) }
                 let mark = ml_push_args_sym(mut ml, mut m, e, 0, -1)
                 let end = ml.arg_stk.len()
                 ml_load_call_args(mut ml, mark, end)
@@ -15020,6 +15544,19 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
     if (rk >= LK_UI_APP && rk <= LK_UI_ROUTE_CTX) ||
         (rk == LK_UINODE && g_ml_ui_methods.contains(ml_ui_sym_id(mut ml, rk, msym))) {
         return ml_ui_method(mut ml, mut m, e, rk, rv)
+    }
+    if lk_is_vec(rk) && msym == SYM_POP {
+        let elk = ml_ve_lk(mut ml, ml_infer_expr_velem(mut ml, r))
+        let v = ml_emit_rt_call1(mut ml, mut m, ML_RT_VEC_POP, MT_I64, ml_ensure_ty(mut ml, mut m, rv, MT_PTR))
+        return ml_ensure_ty(mut ml, mut m, v, ml_lk_to_mty(elk))
+    }
+    if lk_is_vec(rk) && msym == SYM_PUSH && ast_clen(e) >= 1 {
+        let li = if g_n_kind[r] == NK_PATH { ml_loc_find_sym(mut ml, g_n_sym0[r]) } else { -1 }
+        if li >= 0 && ml.loc_velem[li] == 0 {
+            let found = ml_ve_from_expr(mut ml, g_n_i0[ast_child(e, 0)])
+            ml.loc_velem[li] = if found == 0 || found >= VE_NODE { found } else { ml_ve_expr(mut ml, ml_velem_elem_lk(found), if found < 0 { 0 - found } else { 0 }, 0, 0) }
+        }
+        ml_expect_elem(mut ml, g_n_i0[ast_child(e, 0)], ml_infer_expr_velem(mut ml, r))
     }
     if lk_is_flat_vec(rk) || (lk_is_vec(rk) && msym == SYM_SET_LEN) {
         return ml_emit_flat_vec_method(mut ml, mut m, rv, ml_infer_expr_velem(mut ml, r), msym, e)
@@ -15333,25 +15870,17 @@ fn ml_emit_symbol_sym(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64) -> i64 {
         if ml.in_extern_arg != 0 {
             return ml_emit_const_arr_ptr(mut ml, mut m, sym)
         }
-        let n = g_ml_const_arr_len.get_or(sym, 0)
+        let n = ml_const_i64(mut ml, mut m, g_ml_const_arr_len.get_or(sym, 0))
         let ft = g_ml_const_arr_ftag.get_or(sym, FT_I64)
-        let esz = ml_ftag_size(ft)
-        let elk = ml_ftag_to_lk(ft)
-        let base_ptr = ml_emit_const_arr_ptr(mut ml, mut m, sym)
-        let ptr = ml_emit_rt_call1(mut ml, mut m, ML_RT_VEC_WITH_CAP, MT_PTR, ml_const_i64(mut ml, mut m, n))
-        var ci: i64 = 0
-        while ci < n {
-            var ev = ml_emit_field_load(mut ml, mut m, base_ptr, ci * esz, ft, elk)
-            if elk == LK_FLOAT {
-                let bv = mir_new_vreg(mut m, MT_I64)
-                let _ = mir_emit(mut m, ml.cur_bb, MOP_F64_TO_BITS, MT_I64, 0, bv, ml_ensure_ty(mut ml, mut m, ev, MT_F64), -1, -1, 0)
-                ev = bv
-            } else {
-                ev = ml_ensure_ty(mut ml, mut m, ev, MT_I64)
-            }
-            let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_VEC_PUSH, MT_VOID, ptr, ev)
-            ci += 1
+        let src = ml_emit_const_arr_ptr(mut ml, mut m, sym)
+        let ptr = if ft == FT_I64 { ml_emit_rt_call1(mut ml, mut m, ML_RT_VEC_WITH_CAP, MT_PTR, n) } else {
+            ml_emit_rt_call2(mut ml, mut m, ml_intern_local(mut ml, "grace_buf_with_capacity"), MT_PTR, n, ml_const_i64(mut ml, mut m, ml_ftag_size(ft)))
         }
+        let data = mir_new_vreg(mut m, MT_PTR)
+        let _ = mir_emit(mut m, ml.cur_bb, MOP_LOAD, MT_PTR, MW_I64, data, ptr, -1, -1, 0)
+        let size = g_ml_const_arr_len.get_or(sym, 0) * ml_ftag_size(ft)
+        if size > 0 { let _ = mir_emit(mut m, ml.cur_bb, MOP_MEMCPY, MT_VOID, 0, -1, data, src, ml_const_i64(mut ml, mut m, size), 0) }
+        let _ = mir_emit(mut m, ml.cur_bb, MOP_STORE, MT_VOID, MW_I64, -1, ptr, n, -1, 8)
         return ptr
     }
     if g_ml_defined_fns.contains(sym) {
@@ -15480,7 +16009,9 @@ fn ml_bind_pat(mut ml: MlCtx, mut m: MirMod, pat: i64, v: i64, tk: i64) {
             if kind == NK_PAT_TUPLE {
                 ml_bind_pat(mut ml, mut m, sub, field, sub_tk)
             } else {
-                ml_pat_bind_sym_ft(mut ml, mut m, g_n_sym0[sub], field, lk, sub_tk, eft, ml.loc_kind.len())
+                let etag = if tk > 0 { ml_tkinds_elem_num(tk_s, i, 36) } else { 0 }
+                let eve = if tk > 0 { ml_tkinds_elem_num(tk_s, i, 64) } else { 0 }
+                ml_pat_bind_sym_full(mut ml, mut m, g_n_sym0[sub], field, lk, sub_tk, eft, etag, eve, ml.loc_kind.len())
             }
         }
         i += 1
@@ -15647,8 +16178,8 @@ fn ml_pat_test_ex(mut ml: MlCtx, mut m: MirMod, pat: i64, v: i64, lk: i64, tk: i
         if g_n_kind[sub] != NK_PAT_WILD {
             var kind = if tk > 0 { ml_tkinds_elem_lk(tk_s, i, LK_SCALAR) } else { LK_SCALAR }
             var nested: i64 = if tk > 0 { ml_tkinds_elem_sub(mut ml, tk_s, i) } else { 0 }
-            var fstype: i64 = 0
-            var fve: i64 = 0
+            var fstype: i64 = if tk > 0 { ml_tkinds_elem_num(tk_s, i, 36) } else { 0 }
+            var fve: i64 = if tk > 0 { ml_tkinds_elem_num(tk_s, i, 64) } else { 0 }
             if variant >= 0 {
                 let ty = g_n_i0[ast_child(variant, i)]
                 kind = ml_infer_type_node_kind(mut ml, ty)
@@ -16182,6 +16713,7 @@ fn ml_emit_coalesce_opt(mut ml: MlCtx, mut m: MirMod, l_en: i64, opt_v: i64, rhs
     ml_store_slot(mut ml, mut m, slot, mt, 0, ml_ensure_ty(mut ml, mut m, val, mt))
     ml_emit_jmp(mut ml, mut m, end_bb)
     ml_switch_bb(mut ml, none_bb)
+    ml_expect(mut ml, rhs, fty)
     let rv = if moved { ml_emit_moved(mut ml, mut m, rhs) } else { ml_emit_expr(mut ml, mut m, rhs) }
     if ml.terminated == 0 {
         ml_store_slot(mut ml, mut m, slot, mt, 0, ml_ensure_ty(mut ml, mut m, rv, mt))
@@ -16419,7 +16951,10 @@ fn ml_indexed(mut ml: MlCtx, mut m: MirMod, e: i64, aop: i64, val: i64, rk: i64)
         }
         tag = ml_velem_ftag(ve)
         lk = ml_velem_elem_lk(ve)
-    } else { addr = ml_emit_index_addr(mut ml, mut m, e, base, idx) }
+    } else {
+        if lk_is_vec(bk) { lk = ml_ve_lk(mut ml, ml_infer_expr_velem(mut ml, base)) }
+        addr = ml_emit_index_addr(mut ml, mut m, e, base, idx)
+    }
     var fv = val
     if aop != AOP_ASSIGN {
         let cur = ml_emit_field_load(mut ml, mut m, addr, 0, tag, lk)
@@ -16553,6 +17088,7 @@ fn ml_assign(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     } else {
         ml.want_velem = 0
     }
+    if op == AOP_ASSIGN && lk_is_any_vec(ml_infer_expr_kind(mut ml, target)) { ml_expect_ve(mut ml, rhs, ml.want_velem) }
     var val = ml_emit_expr(mut ml, mut m, rhs)
     ml.want_raw_fn = saved_rf
     ml.want_velem = saved_ve
@@ -16710,6 +17246,7 @@ fn ml_aggregate_into(mut ml: MlCtx, mut m: MirMod, e: i64, st_override: i64, sta
                     ml.want_raw_fn = 1
                 }
                 ml.want_velem = g_ml_struct_fvelem.get_or(key, 0)
+                ml_expect_field(mut ml, expr, st, g_n_sym0[item])
                 let v = ml_emit_expr(mut ml, mut m, expr)
                 ml.want_raw_fn = saved_rf
                 ml.want_velem = saved_ve
@@ -16762,20 +17299,20 @@ fn ml_emit_lit_bytes(mut ml: MlCtx, mut m: MirMod, bid: i64) -> i64 {
 fn ml_sequence(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let ek: i64 = g_n_kind[e]
     let interp = ek == NK_INTERP_STR
-    let bytes = ek == NK_LIT_BSTR
-    let strings = !interp && !bytes && ml_array_lit_is_str(mut ml, e)
-    if bytes {
-        let bbuf = ast_blit_bytes(g_n_i0[e])
-        let n = bbuf.len()
-        let ptr = ml_emit_rt_call1(mut ml, mut m, ML_RT_VEC_WITH_CAP, MT_PTR, ml_const_i64(mut ml, mut m, n))
-        var i: i64 = 0
-        while i < n {
-            let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_VEC_PUSH, MT_VOID, ptr, ml_const_i64(mut ml, mut m, bbuf[i]))
-            i += 1
-        }
-        return ptr
-    }
+    let strings = !interp && ml_infer_expr_kind(mut ml, e) == LK_STRVEC
     let n = ast_clen(e)
+    let lve = if interp { 0 } else { ml_lit_velem(mut ml, e) }
+    if ml_ve_flat(lve) {
+        let fp = if n == 0 { ml_emit_rt_call0(mut ml, mut m, ML_RT_BYTES_NEW, MT_PTR) } else {
+            ml_emit_rt_call2(mut ml, mut m, ml_intern_local(mut ml, "grace_buf_with_capacity"), MT_PTR, ml_const_i64(mut ml, mut m, n), ml_const_i64(mut ml, mut m, ml_velem_size(lve)))
+        }
+        var fi: i64 = 0
+        while fi < n && ml.terminated == 0 {
+            let _ = ml_emit_flat_push(mut ml, mut m, fp, lve, ast_child(e, fi))
+            fi += 1
+        }
+        return fp
+    }
     let ctor = if interp { ML_RT_SB_WITH_CAP } else if strings { ML_RT_STRVEC_WITH_CAP } else { ML_RT_VEC_WITH_CAP }
     let ptr = ml_emit_rt_call1(mut ml, mut m, ctor, MT_PTR, ml_const_i64(mut ml, mut m, n))
     var i = 0
@@ -16931,6 +17468,7 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         if k == NK_RETURN {
             if ml.fn_ret_lk == LK_CFN { ml.want_raw_fn = 1 }
             ml.want_velem = g_ml_fn_ret_velem.get_or(ml.fn_sym, 0)
+            ml_expect(mut ml, a, ml.ret_ty)
         } else {
             ml.want_velem = 0
         }
@@ -17014,8 +17552,8 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         }
         return r
     }
-    if k == NK_LIT_BYTES { return ml_emit_lit_bytes(mut ml, mut m, g_n_i0[e]) }
-    if k == NK_INTERP_STR || k == NK_ARRAY_LIT || k == NK_LIT_BSTR { return ml_sequence(mut ml, mut m, e) }
+    if k == NK_LIT_BSTR || k == NK_LIT_BYTES { return ml_emit_lit_bytes(mut ml, mut m, g_n_i0[e]) }
+    if k == NK_INTERP_STR || k == NK_ARRAY_LIT { return ml_sequence(mut ml, mut m, e) }
     if k == NK_STRUCT_LIT || k == NK_TUPLE { return ml_aggregate(mut ml, mut m, e) }
     if k == NK_IS || k == NK_MATCH || k == NK_CATCH || k == NK_WITH || k == NK_HANDLE {
         return ml_emit_pattern_expr(mut ml, mut m, e)

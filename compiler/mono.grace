@@ -2161,6 +2161,20 @@ fn mono_find_struct_field_ty(snode: i64, fsym: i64) -> i64 {
     -1
 }
 
+// `Vec[T]` for a literal whose first element is a `T`. Without a destination (`to_vec`), a literal
+// of strings is a `StrVec`.
+fn mono_array_lit_ty(e: i64, cur_mod: i64, to_vec: bool) -> i64 {
+    if ast_clen(e) == 0 { return -1 }
+    let el = mono_infer_expr_ty(ast_child(e, 0), cur_mod)
+    if el < 0 { return -1 }
+    if !to_vec && g_n_kind[el] == NK_TY_PATH && g_n_sym1[el] == SYM_STR { return mono_make_ty_path(SYM_STRVEC, g_n_start[e], g_n_end[e]) }
+    let id = ast_new_sym(NK_TY_PATH, g_n_start[e], g_n_end[e], 0, 0, 0, 0, SYM_VEC, SYM_VEC)
+    var kids = Vec.with_capacity(1)
+    kids.push(mono_clone_ty_exact(el))
+    ast_set_children(id, kids)
+    id
+}
+
 fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
     if e < 0 { return -1 }
     let k: i64 = g_n_kind[e]
@@ -2214,6 +2228,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
         return tid
     }
 
+    if k == NK_ARRAY_LIT { return mono_array_lit_ty(e, cur_mod, false) }
     if k == NK_TUPLE {
         let n = ast_clen(e)
         if n == 0 { return g_m_ty_unit }
@@ -2765,7 +2780,7 @@ fn mono_rewrite_gen_fn_call(
             new_arg_vals.push(nav)
             arg_is_cl.push(0)
             if pty >= 0 {
-                let aty = mono_infer_expr_ty(nav, cur_mod)
+                let aty = if nav >= 0 && g_n_kind[nav] == NK_ARRAY_LIT { mono_array_lit_ty(nav, cur_mod, true) } else { mono_infer_expr_ty(nav, cur_mod) }
                 if aty >= 0 {
                     let _ = mono_unify_ty(pty, aty, tmod, cur_mod, pnames, mut bound)
                 }
@@ -4527,6 +4542,8 @@ fn mono_clone_expr(e: i64, cur_mod: i64, snames: Vec, stys: Vec, expected_ty: i6
                 exp_el = ast_child(expected_ty, i)
             } else if k == NK_ARRAY_LIT && expected_ty >= 0 && (g_n_kind[expected_ty] == NK_TY_SLICE || g_n_kind[expected_ty] == NK_TY_ARRAY) {
                 exp_el = g_n_i0[expected_ty]
+            } else if k == NK_ARRAY_LIT && expected_ty >= 0 && g_n_kind[expected_ty] == NK_TY_PATH && g_n_sym1[expected_ty] == SYM_VEC && ast_clen(expected_ty) > 0 {
+                exp_el = ast_child(expected_ty, 0)
             }
             var el = mono_clone_expr(ast_child(e, i), cur_mod, snames, stys, exp_el)
             el = mono_maybe_coerce_dyn(el, exp_el, cur_mod)

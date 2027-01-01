@@ -417,6 +417,9 @@ struct ChkCtx {
     loc_own_uid: Vec[i64], // uid of that owner: its slot may be reused by another local
     loc_own_e: Vec[i64], // place expression an alias was read from
     hole_loc: Vec[i64],
+    loc_ty_node: Vec[i64], // the type a local is declared with, or -1
+    lit_at: HashMap, // array literal -> where its elements start in `lit_el`
+    lit_el: Vec[i64], // type, tnode, tuple and integer kind of each element
     hole_fsym: Vec[i64],
     hole_st: Vec[i64],
     hole_en: Vec[i64],
@@ -581,6 +584,9 @@ fn chk_ctx_new(is_par: i64) -> ChkCtx {
         loc_own_e: Vec[i64].with_capacity(64),
         loc_own_uid: Vec[i64].with_capacity(64),
         hole_loc: Vec[i64].new(),
+        loc_ty_node: Vec[i64].with_capacity(64),
+        lit_at: HashMap.new(),
+        lit_el: Vec[i64].new(),
         hole_fsym: Vec[i64].new(),
         hole_st: Vec[i64].new(),
         hole_en: Vec[i64].new(),
@@ -847,6 +853,7 @@ fn loc_push_ty(mut c: ChkCtx, sym: i64, flags: i64, prov: i64, cval: i64, ty: i6
     c.loc_refine.push(-1)
     c.loc_velem.push(TY_ANY)
     c.loc_velem_tnode.push(0)
+    c.loc_ty_node.push(-1)
     c.loc_stmt_id.push(-1)
     c.loc_blk_depth.push(c.cur_blk_depth)
     c.loc_arena_src.push(0)
@@ -1032,6 +1039,7 @@ fn loc_truncate(mut c: ChkCtx, mark: i64) {
     c.loc_refine.set_len(mark)
     c.loc_velem.set_len(mark)
     c.loc_velem_tnode.set_len(mark)
+    c.loc_ty_node.set_len(mark)
     c.loc_stmt_id.set_len(mark)
     c.loc_blk_depth.set_len(mark)
     c.loc_arena_src.set_len(mark)
@@ -6104,10 +6112,76 @@ fn chk_check_value_lazy(mut c: ChkCtx,
             if rty >= 0 {
                 chk_check_refinement(mut c, rty, val_e, site_node, chk_fmt_ctx(ctx_kind, ctx_s0, ctx_s1))
             }
+            chk_check_elems(mut c, exp_ty_node, val_e, site_node)
         } else if exp_ity != ITY_NONE {
             chk_check_int_lit_range_ity(mut c, exp_ity, val_e, err_st, err_en)
         }
     }
+}
+
+// Checks the elements of the array literals that `e` evaluates to against the vector type `ty0`
+fn chk_check_elems(mut c: ChkCtx, ty0: i64, e: i64, site: i64) {
+    if e < 0 || ty0 < 0 { return }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK { chk_check_elems(mut c, ty0, g_n_i0[e], site); return }
+    if k == NK_IF || k == NK_CATCH || (k == NK_BINARY && g_n_i0[e] == BOP_COALESCE) {
+        if k != NK_BINARY { chk_check_elems(mut c, ty0, if k == NK_IF { g_n_i1[e] } else { g_n_i0[e] }, site) }
+        chk_check_elems(mut c, ty0, if k == NK_CATCH { g_n_i1[e] } else { g_n_i2[e] }, site)
+        return
+    }
+    if k == NK_MATCH {
+        var i: i64 = 0
+        while i < ast_clen(e) { chk_check_elems(mut c, ty0, g_n_i2[ast_child(e, i)], site); i += 1 }
+        return
+    }
+    if k != NK_ARRAY_LIT && k != NK_TUPLE { return }
+    var ty = chk_unwrap_type_alias(mut c, ty0)
+    if g_n_kind[ty] == NK_TY_REF { ty = chk_unwrap_type_alias(mut c, g_n_i1[ty]) }
+    if k == NK_TUPLE {
+        if g_n_kind[ty] != NK_TY_TUPLE { return }
+        var i: i64 = 0
+        while i < ast_clen(e) && i < ast_clen(ty) { chk_check_elems(mut c, ast_child(ty, i), ast_child(e, i), site); i += 1 }
+        return
+    }
+    if chk_tnode_from_type_node(mut c, ty) >= 1 && !chk_is_ambient_builtin_sym(g_n_sym1[ty]) {
+        c_diag_error(mut c, "type_mismatch", str.concat("expected `", str.concat(chk_type_label_full(mut c, TY_NAMED, chk_tnode_from_type_node(mut c, ty), 0), "`, found an array literal")), g_n_start[e], g_n_end[e], "")
+        return
+    }
+    let at = c.lit_at.get_or(e, -1)
+    if at < 0 { return }
+    var ety: i64 = -1
+    if g_n_kind[ty] == NK_TY_ARRAY || g_n_kind[ty] == NK_TY_SLICE { ety = g_n_i0[ty] }
+    else if g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_VEC && ast_clen(ty) > 0 { ety = ast_child(ty, 0) }
+    let is_strvec = g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_STRVEC
+    if ety < 0 && !is_strvec { return }
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        let el = ast_child(e, i)
+        let o = at + i * 4
+        chk_check_value_against_type(mut c,
+            if is_strvec { TY_STR } else { chk_ty_from_type_node(mut c, ety) }, chk_tnode_from_type_node(mut c, ety), chk_tup_from_type_node(mut c, ety), chk_ity_from_type_node(mut c, ety), ety,
+            c.lit_el[o], c.lit_el[o + 1], c.lit_el[o + 2], c.lit_el[o + 3], el, site,
+            "element type mismatch: ", g_n_start[el], g_n_end[el]
+        )
+        i += 1
+    }
+}
+
+// Type node of the elements of the vector held by local `idx` or field `fty`, or -1
+fn chk_elem_ty_node(mut c: ChkCtx, idx: i64, fty: i64) -> i64 {
+    let ty0 = if idx >= 0 { c.loc_ty_node[idx] } else { fty }
+    if ty0 < 0 { return -1 }
+    var ty = chk_unwrap_type_alias(mut c, ty0)
+    if g_n_kind[ty] == NK_TY_REF { ty = chk_unwrap_type_alias(mut c, g_n_i1[ty]) }
+    if ty >= 0 && g_n_kind[ty] == NK_TY_PATH && g_n_sym1[ty] == SYM_VEC && ast_clen(ty) > 0 { ast_child(ty, 0) } else { -1 }
+}
+
+fn chk_check_elem(mut c: ChkCtx, ety: i64, aty: i64, atnode: i64, atup: i64, aity: i64, val: i64, site: i64, prefix: str) {
+    if ety < 0 { return }
+    chk_check_value_against_type(mut c,
+        chk_ty_from_type_node(mut c, ety), chk_tnode_from_type_node(mut c, ety), chk_tup_from_type_node(mut c, ety), chk_ity_from_type_node(mut c, ety), ety,
+        aty, atnode, atup, aity, val, site, prefix, g_n_start[val], g_n_end[val]
+    )
 }
 
 fn chk_check_value_against_type(mut c: ChkCtx, 
@@ -6164,6 +6238,7 @@ fn chk_check_value_against_type(mut c: ChkCtx,
             if rty >= 0 {
                 chk_check_refinement(mut c, rty, val_e, site_node, msg_prefix)
             }
+            chk_check_elems(mut c, exp_ty_node, val_e, site_node)
         } else if exp_ity != ITY_NONE {
             chk_check_int_lit_range_ity(mut c, exp_ity, val_e, err_st, err_en)
         }
@@ -6793,6 +6868,7 @@ fn check_stmt(mut c: ChkCtx, st_id: i64) {
             let lidx = c.loc_flags.len() - 1
             if shared > 0 { chk_set_owner(mut c, lidx, shared) }
             if shared != 0 { c.loc_own_e[lidx] = init_e }
+            c.loc_ty_node[lidx] = ty_node
             g_rp_a[st_id] = c.loc_uid[lidx]
             chk_rb_set(mut c, lidx, ty_node, true)
             if ty_node < 0 && c.rb_cls[c.loc_rb[lidx]] == RC_CONT { c.rb_ety[c.loc_rb[lidx]] = chk_rt_of_init_elem(mut c, init_e) }
@@ -7386,7 +7462,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         let b_arena = c.last_arena
         let b_is_mut = c.last_is_mut
         chk_rp_ety(e, chk_rt_of_index(mut c, base, b_tn, b_tnode, c.last_field_ty))
-        let _ = check_expr(mut c, idx_e, false)
+        let idx_ty = check_expr(mut c, idx_e, false)
+        if base_ty == TY_INT || base_ty == TY_FLOAT || base_ty == TY_BOOL || base_ty == TY_FN {
+            c_diag_error(mut c, "type_mismatch", str.concat("cannot index a value of type `", str.concat(chk_ty_label(base_ty), "`")), g_n_start[e], g_n_end[e], "")
+        } else if (base_ty == TY_STR || b_tn == SYM_VEC || b_tn == SYM_STRVEC || b_tn == SYM_BYTES) && (idx_ty == TY_STR || (idx_ty == TY_FLOAT && base_ty == TY_STR) || idx_ty == TY_BOOL || idx_ty == TY_FN) {
+            c_diag_error(mut c, "type_mismatch", str.concat("expected an integer index, found `", str.concat(chk_ty_label(idx_ty), "`")), g_n_start[idx_e], g_n_end[idx_e], "")
+        }
         if idx_e >= 0 && g_n_kind[idx_e] == NK_RANGE {
             c.last_tn = 0
             c.last_tnode = 0
@@ -7430,6 +7511,12 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 c.last_arena = b_arena
                 return if rty_n >= 0 { chk_ty_from_type_node(mut c, rty_n) } else { TY_ANY }
             }
+        }
+        let bdef = b_tnode - 1
+        if base_ty == TY_NAMED && bdef >= 0 && (g_n_kind[bdef] == NK_STRUCT || g_n_kind[bdef] == NK_ENUM) && !chk_is_std_mod(g_n_mod[bdef]) {
+            c_diag_error(mut c, "type_mismatch", str.concat("cannot index a value of type `", str.concat(chk_type_label_full(mut c, base_ty, b_tnode, 0), "`")), g_n_start[e], g_n_end[e], "define an `index` method to support `value[i]`")
+        } else if base_ty == TY_NAMED && idx_ty == TY_FLOAT {
+            c_diag_error(mut c, "type_mismatch", "expected an integer index, found `f64`", g_n_start[idx_e], g_n_end[idx_e], "")
         }
         rp_obligation(e, RPB_BOUNDS, c.cur_task_idx)
         c.last_tn = 0
@@ -7623,6 +7710,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                         CHK_CTX_ASSIGN, vsym, 0,
                         g_n_start[e], g_n_end[e]
                     )
+                    chk_check_elems(mut c, c.loc_ty_node[idx], val, e)
                     var fl: i64 = c.loc_flags[idx] & ~(LF_MOVED | LF_DBM_MASK)
                     chk_hole_clear(mut c, idx, 0)
                     fl = chk_assign_owner(mut c, idx, val, fl)
@@ -7695,6 +7783,15 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if aop != AOP_ASSIGN && tt == TY_NAMED { chk_rp_assign_op(mut c, e, aop, c.last_tn, ttnode) }
             if aop == AOP_ADD && vt != TY_ANY && tt != TY_ANY && (tt == TY_STR) != (vt == TY_STR) {
                 c_diag_error(mut c, "type_mismatch", "string addition requires two string operands", g_n_start[e], g_n_end[e], "")
+            }
+            if target >= 0 && g_n_kind[target] == NK_INDEX && aop == AOP_ASSIGN {
+                let vb: i64 = g_n_i0[target]
+                let vidx = if vb >= 0 && g_n_kind[vb] == NK_PATH { loc_find_sym(mut c, g_n_sym0[vb]) } else { -1 }
+                if vidx >= 0 {
+                    chk_check_elem(mut c, chk_elem_ty_node(mut c, vidx, -1), vt, vtnode, vtup, vity, val, e, "element type mismatch: ")
+                } else if tfty >= 0 {
+                    chk_check_elem(mut c, tfty, vt, vtnode, vtup, vity, val, e, "element type mismatch: ")
+                }
             }
             if target >= 0 && g_n_kind[target] == NK_FIELD_ACCESS && aop == AOP_ASSIGN {
                 chk_check_value_lazy(mut c, 
@@ -8143,6 +8240,7 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
 
         let recv_ty = check_expr(mut c, recv, false)
+        let r_fty = c.last_field_ty
         let r_tn = c.last_tn
         let r_tnode = c.last_tnode
         let r_prov = c.last_prov
@@ -8586,6 +8684,8 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                 }
             }
             if !is_mod_call && msym == SYM_PUSH && amode != PM_TAKE { chk_stored(mut c, aval, aty, atn, atnode) }
+            let declared_ety = if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC { chk_elem_ty_node(mut c, if recv_is_path { loc_find_sym(mut c, recv_sym) } else { -1 }, r_fty) } else { -1 }
+            chk_check_elem(mut c, declared_ety, aty, atnode, atup, aity, aval, arg, "argument type mismatch for `Vec.push`: ")
             if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC {
                 if recv_is_path {
                     let rli = loc_find_sym(mut c, recv_sym)
@@ -8605,13 +8705,16 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                             } else if aty == TY_BOOL && c.loc_stmt_id[rli] >= 0 {
                                 c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
                                 c.out_vec_elem_vals.push(-1)
+                            } else if aty == TY_STR && c.loc_stmt_id[rli] >= 0 {
+                                c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
+                                c.out_vec_elem_vals.push(-2)
                             }
-                        } else if cur_ve != aty && ((cur_ve == TY_FLOAT) != (aty == TY_FLOAT)) {
+                        } else if declared_ety < 0 && cur_ve != aty {
                             c_diag_error(mut c, 
                                 "type_mismatch",
                                 str.concat("argument type mismatch for `Vec.push`: expected `", str.concat(chk_ty_label(cur_ve), str.concat("`, found `", str.concat(chk_ty_label(aty), "`")))),
                                 g_n_start[aval], g_n_end[aval],
-                                "use `Vec[f64].new()` for floats or keep element types consistent"
+                                "keep element types consistent"
                             )
                         }
                     }
@@ -10025,8 +10128,13 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         var aprov: i64 = 0
         var aarena: i64 = 0
         var i: i64 = 0
+        var els = Vec[i64].with_capacity(n * 4)
         while i < n {
             let et = check_expr(mut c, ast_child(e, i), false)
+            els.push(et)
+            els.push(c.last_tnode)
+            els.push(c.last_tup)
+            els.push(c.last_ity)
             chk_stored(mut c, ast_child(e, i), et, c.last_tn, c.last_tnode)
             if c.last_prov != 0 && chk_is_noncopy_type(et, c.last_tn, c.last_tnode, c.last_tup) {
                 aprov = prov_union(mut c, aprov, c.last_prov)
@@ -10034,6 +10142,22 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             if c.last_arena > aarena { aarena = c.last_arena }
             i += 1
         }
+        let at = c.lit_el.len()
+        i = 0
+        while i < els.len() { c.lit_el.push(els[i]); i += 1 }
+        let errors = c.diag_n
+        i = 1
+        while i < n {
+            let el = ast_child(e, i)
+            chk_check_value_against_type(mut c,
+                els[0], els[1], els[2], els[3], -1,
+                els[i * 4], els[i * 4 + 1], els[i * 4 + 2], els[i * 4 + 3], -1, e,
+                "element type mismatch: ", g_n_start[el], g_n_end[el]
+            )
+            if c.diag_n > errors { break }
+            i += 1
+        }
+        if i >= n { c.lit_at.insert(e, at) }
         c.last_tn = 0
         c.last_tnode = 0
         c.last_tup = 0
@@ -10844,6 +10968,7 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
             loc_push_full(mut c, psym, fl, 0, 0, pt, ptn, ptnode, ptup, pity, prefine)
             g_rp_a[ch] = c.loc_uid[c.loc_uid.len() - 1]
             chk_rb_set(mut c, c.loc_uid.len() - 1, pty, false)
+            c.loc_ty_node[c.loc_uid.len() - 1] = pty
             if prefine >= 0 {
                 apply_dbm_guard_subst(mut c, g_n_i1[prefine], g_n_sym0[prefine], psym)
                 if is_pub_fn || owner_sym > 0 {

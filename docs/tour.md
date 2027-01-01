@@ -58,7 +58,7 @@ Functions declare explicit parameter and return types. Single-expression functio
 
 - `must fn` makes ignoring the return value a compile error (`error[unused_must]`).
 - `become fn(...)` emits an explicit tail call in Grace’s intermediate representation (MIR). The native backend can reuse the stack frame for self-recursion and compatible calls. See [Tail Calls, Traits & FFI](./systems.html).
-- Tuples `(T1, T2, ...)` destructure with `let (a, b) = ...` or index with `.0`, `.1`.
+- Tuples `(T1, T2, ...)` destructure with `let (a, b) = ...` or index with `.0`, `.1`. Nested tuples chain: `t.0.1`.
 - Closures (`|x| expr`, `move || expr`, or `{ x => expr }`) are first-class values (`fn(Args...) -> Ret`); use `move ||` to transfer owned RAII values into a closure or detached thread.
 
 ```grace
@@ -94,6 +94,26 @@ fn main() -> i64 {
     let bias: i64 = 10
     assert apply(|x: i64| x * scale + bias, 5) == 25
     0
+}
+```
+
+### Array Literals
+
+An array literal is built as the vector its destination expects, wherever that is: an annotation, a parameter, a field, an enum payload, a return type or `push`. Without one, the first element decides. Every element must have the same type, and a `Vec[i64]` is never silently used as a `Vec[f64]`:
+
+```grace
+struct Point { x: f64, y: f64 }
+
+fn mean(xs: Vec[f64]) -> f64 { (xs[0] + xs[1]) / 2.0 }
+
+fn corners() -> Vec[Point] { [Point { x: 0.0, y: 0.0 }, Point { x: 1.0, y: 2.0 }] }
+
+fn main() {
+    assert mean([1.0, 2.0]) == 1.5
+    assert corners()[1].y == 2.0
+    let rows: Vec[Vec[str]] = [["a", "b"], ["c"]]
+    assert rows[0][1] == "b"
+    // let bad: Vec[str] = [1]   // error[type_mismatch]
 }
 ```
 

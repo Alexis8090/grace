@@ -481,7 +481,7 @@ UnaryExpr    ::= ( '-' | '!' | '~' ) UnaryExpr
 
 PostfixExpr  ::= PrimaryExpr { PostfixOp }
 PostfixOp    ::= '.' IDENT [ GenericArgs ] [ '(' [ CallArgList ] ')' ] [ TrailingClosure ]
-               | '.' INT_LIT                                (* tuple projection *)
+               | '.' INT_LIT                                (* tuple projection; `t.0.1` is two *)
                | '.' '(' Expr ')'                           (* comptime field projection: val.(field) *)
                | GenericArgs '(' [ CallArgList ] ')' [ TrailingClosure ]
                | '(' [ CallArgList ] ')' [ TrailingClosure ]
@@ -712,6 +712,7 @@ Computed automatically from fields (cannot be hand-implemented, except via trust
 > - **Strings (`Str`, `StrSlice`, `str`):** `std.str` ships the **24-byte 23B-SSO `Str`** owned string and **16-byte zero-copy `StrSlice`** (with `s[a..b]`/`s[a..=b]` slicing and interior-NUL safety). Bare `str` remains a NUL-terminated UTF-8 pointer (with SIMD short-string fast paths and per-thread length caching in `std/rt_str.grace`) for zero-overhead C/runtime ABI interop.
 > - **`dyn Trait`:** Implemented via `compiler/mono.grace` as a **tagged dispatch struct** (`__dyn_<Trait> { __tag, __data }`) with switch dispatch (portable across x86-64, ARM64, and Wasm32).
 > - **Niche optimization & Enum RAII:** Two-variant enums whose first variant is unit and second carries a single non-null pointer payload (`Option[Struct]`, `Option[Vec[T]]`, `Option[LockGuard[T]]`, `Option[str]`, etc.) use a **zero-allocation direct pointer niche** (`None == 0`, `Some(ptr) == ptr`), and recursive 2-variant enums use arena-compatible niche packing. All non-recursive payload enums automatically synthesize deterministic `__drop` destructors and support ownership-transferring `match` / `let ... else` extraction.
+> - **`Vec[T]` elements:** Scalars of 1 to 8 bytes, `bool`, floats and plain structs are stored inline at their own size; `str`, nested `Vec`, tuples, enums, `dyn Trait` and function values take one word each. An element keeps its type through indexing, `for`, `pop`, patterns, closures and branches. An array literal takes the element type of its destination (annotation, parameter, field, variant payload, return type, assignment or `push`), and otherwise that of its first element, except that an unannotated literal of strings is a `StrVec`. The elements of a literal, `push`ed values, `v[i] = x` and whole vectors of another element type are rejected with `type_mismatch`; there is no implicit conversion between element types.
 > - **SIMD & primitives:** `usize` and `isize` are implemented (`i64`/`u64` on 64-bit hosts, 32-bit on `wasm32`). `std.simd` ships concrete vector and mask types (`u8x16`..`f64x4`, `m8x16`..`m64x4`) lowering to AVX2/NEON/Wasm SIMD128. Generic `Simd[T, const N]` and primitive `i128`/`u128`/`f16` types are post-v0.5 (`f16` conversions exist via `math.f16_to_f32`/`f32_to_f16`).
 > - **Generics & traits:** Generic functions, structs, enums, `impl[T]`, `[T, effect e]` effect-polymorphic generics, `[origin a]` provenance parameters, `Option[T]`/`Result[T, E]` helper methods, trait bounds, default trait methods, conditional generic impls, `std.ops` operator overloading traits, and structural `!Send` checking are all implemented. Associated types/consts and const generics remain post-v0.5.
 

@@ -68,7 +68,7 @@ Grace provides ergonomic literals for low-level systems code, protocols, templat
 | Integer radices | `0xFF`, `0o755`, `0b1010_0101`, `1_000_000` | Underscore separators allowed anywhere |
 | Raw strings | `r"no \escapes"`, `r#"quotes "ok" $literal"#` | Verbatim UTF-8, no escapes or `$` interpolation |
 | Block strings | `"""\n...\n"""` | Multi-line string literal |
-| Byte strings | `b"PNG\r\n"` | Byte sequence (`Vec[u8]` / byte elements) |
+| Byte strings | `b"PNG\r\n"` | A `Bytes` value, or the contents of a `[u8; N]`; `\0` and `\xFF` are allowed |
 | C strings | `c"hello"` | Null-terminated C string literal for FFI |
 | Tagged literals | `re"^[a-z]+$"`, `sql"SELECT ... $1"` | Compile-time validated ([Comptime & Metaprogramming](./comptime.html)) |
 
