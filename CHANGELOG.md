@@ -14,6 +14,7 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **`.clone()`** on `Vec[T]`, `Bytes`, `StrVec`, tuples, `Option`, `Result`, maps, sets and the other containers, and in generic code. `@derive(Clone)` works on generic types and on fields of all of these. New errors: `missing_clone`, `missing_type`.
 
 - **`Thread.detach()`** lets a thread run on by itself. Dropping a handle waits for its thread, and so does `let _ = thread.spawn(...)`. The stack and the record of a detached thread are freed after it ends.
+- **Terminals on Windows:** `std.term` opens the console, reads keys, the mouse and pastes as the escape sequences other systems send, and captures output. `sys.sigint_enable` works, and ctrl+d ends the input of a console.
 - **`fs.file_id(path)` and `fs.link_count(path)`** tell whether two paths are one file, whatever they are called.
 
 ### Fixed
@@ -24,6 +25,9 @@ All notable changes to Grace are documented here. Grace is pre-1.0; see [SECURIT
 - **`fs.abs_path` and `fs.realpath` on Windows** only tidied the path. They now resolve junctions, symbolic links, 8.3 names and `\\?\` prefixes as on other systems, for as much of the path as exists.
 - **C values narrower than a register:** C may leave anything in the bits above a `bool` or a small integer. Grace used them, so a C function that returned `false` could read as `true`, and an `i32` of -1 as 4294967295. This covers results, function pointers and the parameters of `extern "C"` and `@export` functions.
 - **Static C libraries on Linux x64:** text in the program was replaced by garbage when the linked objects had no read-only data of their own.
+- **Consoles on Windows** show UTF-8 text and colours whatever their code page is. It is put back when the program ends.
+- **`new_session` on Windows** gives the child a hidden console of its own, so it cannot take the keys or change the modes of ours.
+- **`std.term` without `std.sys` or `std.fs`** failed to build.
 - **`kill_group` on Windows** ends everything a `new_session` child started, not only the child. `kill` no longer takes a child's handle for the id of an unrelated process.
 - **Recursive types:** a list or tree drops all of its values, not only the first, and a very long list no longer overflows the stack.
 - **Statics:** assigning to a `static mut` drops its old value, and using a part of one after it may have been replaced is an error.
