@@ -47,16 +47,18 @@ fn publish(path: str, data: Bytes) -> bool {
 // Create a brand-new WAL file directly (O_CREAT|O_EXCL) without a temp file
 // rename. SQLite WAL recovery validates the 32B header checksum and every
 // frame's rolling checksum, so any incomplete WAL written before a crash
-// contributes zero committed frames and is safely ignored.
-fn publish_wal(wal: str, frames: Bytes) -> bool {
+// contributes zero committed frames and is safely ignored. Under
+// synchronous=NORMAL (`sync == false`), defer fsync until checkpoint.
+fn publish_wal(wal: str, frames: Bytes, sync: bool) -> bool {
     let fd = sql_open(wal, 2)
     if fd < 0 { return publish(wal, frames) }
-    let ok = sql_write(fd, 0, frames) && sql_data_sync(fd)
+    let ok = sql_write(fd, 0, frames) && (!sync || sql_data_sync(fd))
     sql_close(fd)
     if !ok {
         let _ = __rt.fs_remove(wal)
         return false
     }
+    if !sync { return true }
     sql_sync_parent(wal)
 }
 
@@ -818,12 +820,15 @@ fn commit_once(fd: i64, path: str, before: Bytes, after: Bytes, dirty_hint: Byte
         let pages = after.len() / size
         let cur_dirty = if dirty_hint.len() == pages && size >= 4096 { dirty_hint } else { changed_pages(current, after, size) }
         let frames = wal_transaction_dirty(current, after, Bytes.new(), cur_dirty)
-        if frames.len() == 0 || !publish_wal(wal, frames) { return IOERR }
+        if frames.len() == 0 { return IOERR }
         let new_frames = (frames.len() - 32) / (size + 24)
-        if threshold > 0 && new_frames >= threshold {
+        let due = threshold > 0 && new_frames >= threshold
+        let do_sync = !normal || due
+        if !publish_wal(wal, frames, do_sync) { return IOERR }
+        if due {
             auto_checkpoint(fd, path, current, after, Bytes.new(), cur_dirty, extra, mut mark)
         } else if trusted_before {
-            mark_store_wal(mut mark, fd, after, frames, 0, new_frames, size, true, cur_dirty, false)
+            mark_store_wal(mut mark, fd, after, frames, 0, new_frames, size, do_sync, cur_dirty, false)
         } else {
             remember_commit(mut mark, frames, 0, size)
         }

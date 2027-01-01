@@ -33,11 +33,16 @@ test "std.fs.read_head reads bounded prefix on disk and in fs.memory" {
     assert(h8[0] == 0x1f && h8[1] == 0x8b && h8[2] == 0x08 && h8[3] == 0x00)
     assert(h8.find_byte(0, 0) == 3)
 
-    // 2. Small text file shorter than max_bytes
+    // 2. Small text file shorter than max_bytes, exact-size, and empty file
     let small_path = fs.path_join(tmp, "small.txt")
     assert(fs.write_text(small_path, "hello grace"))
     let hs = fs.read_head(small_path, 8192)
     assert(hs.len() == 11 && str.eq(hs.to_str(), "hello grace"))
+    let heq = fs.read_head(small_path, 11)
+    assert(heq.len() == 11 && str.eq(heq.to_str(), "hello grace"))
+    let empty_path = fs.path_join(tmp, "empty.txt")
+    assert(fs.write_text(empty_path, ""))
+    assert(fs.read_head(empty_path, 8192).len() == 0)
 
     // 3. Zero/negative max_bytes and missing file
     assert(fs.read_head(small_path, 0).len() == 0)
@@ -187,6 +192,40 @@ test "std.sqlite incremental insert works in rollback DELETE mode and falls back
     let r2 = db2.query("SELECT v FROM kv WHERE k = 'k_9999'")
     assert(r2.len() == 1 && str.eq(r2.str(0, 0), "after_del"))
     db2.close()
+
+    let cli = sys.find_in_path("sqlite3")
+    if str.len(cli) > 0 {
+        var args = StrVec.new()
+        args.push(cli); args.push(dbp); args.push("PRAGMA integrity_check;")
+        assert(sys.exec_capture(args) == 0, "sqlite3 failed: " + sys.last_stderr())
+        assert(str.contains(sys.last_stdout(), "ok"), "integrity_check failed: " + sys.last_stdout())
+    }
+}
+
+test "std.sqlite WAL synchronous=NORMAL publish + passive checkpoint retires WAL cleanly" {
+    let tmp = fs.make_temp_dir("grace_sqlite_wal_norm_")
+    assert(str.len(tmp) > 0)
+    defer { let _ = fs.remove_all(tmp) }
+    let dbp = fs.path_join(tmp, "norm.db")
+    cleanup_db(dbp)
+
+    var db = sqlite.open(dbp)
+    assert(db.is_valid())
+    assert(db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"))
+    assert(db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT);"))
+    assert(db.exec("INSERT INTO t VALUES ('a', '1');"))
+    assert(db.exec("INSERT INTO t VALUES ('b', '2');"))
+    assert(fs.exists(dbp + "-wal"))
+    let ck = db.query("PRAGMA wal_checkpoint(PASSIVE)")
+    assert(ck.len() == 1 && ck.i64(0, 0) == 0)
+    assert(!fs.exists(dbp + "-wal"))
+    db.close()
+
+    var ro = sqlite.open_readonly(dbp)
+    assert(ro.is_valid())
+    let r = ro.query("SELECT COUNT(*) FROM t")
+    assert(r.len() == 1 && r.i64(0, 0) == 2)
+    ro.close()
 
     let cli = sys.find_in_path("sqlite3")
     if str.len(cli) > 0 {

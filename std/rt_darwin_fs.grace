@@ -413,6 +413,22 @@ pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes {
     if max_bytes <= 0 { return Bytes.new() }
     let fd = open_file_at(AT_FDCWD, path, O_RDONLY)
     if fd < 0 { return Bytes.new() }
+    let st = __mem.stack_alloc(144)
+    if c_int(fstat(fd, st)) == 0 && file_type(st) == S_IFREG {
+        let sz = __mem.load_i64(st, ST_SIZE)
+        if sz > 0 {
+            let want = if sz < max_bytes { sz } else { max_bytes }
+            var out = Bytes.with_capacity(want)
+            while out.len() < want {
+                let off = out.len()
+                let n = read_retry(fd, bytes_data(out) + off, want - off)
+                if n <= 0 { break }
+                out.set_len(off + n)
+            }
+            close_fd(fd)
+            return out
+        }
+    }
     let init_cap = if max_bytes < 65536 { max_bytes } else { 65536 }
     var out = Bytes.with_capacity(init_cap)
     while out.len() < max_bytes {
