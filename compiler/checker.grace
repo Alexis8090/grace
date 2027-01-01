@@ -6925,9 +6925,11 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
             let _ = check_expr(mut c, idx_e, false)
             return TY_ANY
         }
+        c.last_field_ty = -1
         let base_ty = check_expr(mut c, base, false)
         let b_tn = c.last_tn
         let b_tnode = c.last_tnode
+        let b_field_ty = c.last_field_ty
         let b_prov = c.last_prov
         let b_arena = c.last_arena
         let b_is_mut = c.last_is_mut
@@ -6989,9 +6991,34 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
         }
         c.last_prov = b_prov
         c.last_arena = b_arena
-        if c.fn_has_velem != 0 && base >= 0 && g_n_kind[base] == NK_PATH {
+        if b_tn == SYM_VEC && b_field_ty >= 0 {
+            var fty_u = b_field_ty
+            if g_n_kind[fty_u] == NK_TY_REF { fty_u = g_n_i1[fty_u] }
+            if fty_u >= 0 && g_n_kind[fty_u] == NK_TY_PATH && g_n_sym1[fty_u] == SYM_VEC && ast_clen(fty_u) > 0 {
+                let ety_n: i64 = ast_child(fty_u, 0)
+                let ety = chk_ty_from_type_node(mut c, ety_n)
+                c.last_tn = chk_tname_from_type_node(mut c, ety_n)
+                c.last_tnode = chk_tnode_from_type_node(mut c, ety_n)
+                c.last_tup = chk_tup_from_type_node(mut c, ety_n)
+                c.last_ity = chk_ity_from_type_node(mut c, ety_n)
+                c.last_field_ty = ety_n
+                c.last_prov = 0
+                if ety == TY_INT || ety == TY_FLOAT || ety == TY_BOOL {
+                    c.last_arena = 0
+                }
+                return ety
+            }
+        }
+        if base >= 0 && g_n_kind[base] == NK_PATH {
             let bi = loc_find_sym(mut c, g_n_sym0[base])
-            if bi >= 0 && c.loc_velem[bi] != TY_ANY {
+            if bi >= 0 && (c.loc_velem[bi] != TY_ANY || c.loc_velem_tnode[bi] >= 1) {
+                let ve_tn: i64 = c.loc_velem_tnode[bi]
+                if ve_tn >= 1 {
+                    c.last_tnode = ve_tn
+                    c.last_tn = g_n_sym0[ve_tn - 1]
+                    c.last_prov = 0
+                    return TY_NAMED
+                }
                 if c.loc_velem[bi] == TY_INT || c.loc_velem[bi] == TY_FLOAT || c.loc_velem[bi] == TY_BOOL {
                     c.last_prov = 0
                     c.last_arena = 0
@@ -8097,42 +8124,47 @@ fn check_expr_inner(mut c: ChkCtx, e: i64, discarded: bool) -> i64 {
                     c.cur_owner_tnode = saved_otn
                 }
             }
-            if !is_mod_call && msym == SYM_PUSH && i == 0 && recv_is_path && r_tn == SYM_VEC {
-                let rli = loc_find_sym(mut c, recv_sym)
-                if rli >= 0 && aty != TY_ANY {
-                    let cur_ve: i64 = c.loc_velem[rli]
-                    if cur_ve == TY_ANY {
-                        c.loc_velem[rli] = aty
-                        c.fn_has_velem = 1
-                        if atnode >= 1 && g_n_kind[atnode - 1] == NK_STRUCT {
-                            c.loc_velem_tnode[rli] = atnode
-                            if c.loc_stmt_id[rli] >= 0 {
+            if !is_mod_call && msym == SYM_PUSH && i == 0 && r_tn == SYM_VEC {
+                if recv_is_path {
+                    let rli = loc_find_sym(mut c, recv_sym)
+                    if rli >= 0 && aty != TY_ANY {
+                        let cur_ve: i64 = c.loc_velem[rli]
+                        if cur_ve == TY_ANY {
+                            c.loc_velem[rli] = aty
+                            c.fn_has_velem = 1
+                            if atnode >= 1 && g_n_kind[atnode - 1] == NK_STRUCT {
+                                c.loc_velem_tnode[rli] = atnode
+                                if c.loc_stmt_id[rli] >= 0 {
+                                    c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
+                                    c.out_vec_elem_vals.push(atnode)
+                                }
+                            } else if aty == TY_FLOAT && c.loc_stmt_id[rli] >= 0 {
+                                c.out_f64_vecs.push(c.loc_stmt_id[rli])
+                            } else if aty == TY_BOOL && c.loc_stmt_id[rli] >= 0 {
                                 c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
-                                c.out_vec_elem_vals.push(atnode)
+                                c.out_vec_elem_vals.push(-1)
                             }
-                        } else if aty == TY_FLOAT && c.loc_stmt_id[rli] >= 0 {
-                            c.out_f64_vecs.push(c.loc_stmt_id[rli])
-                        } else if aty == TY_BOOL && c.loc_stmt_id[rli] >= 0 {
-                            c.out_vec_elem_stmts.push(c.loc_stmt_id[rli])
-                            c.out_vec_elem_vals.push(-1)
+                        } else if cur_ve != aty && ((cur_ve == TY_FLOAT) != (aty == TY_FLOAT)) {
+                            c_diag_error(mut c, 
+                                "type_mismatch",
+                                str.concat("argument type mismatch for `Vec.push`: expected `", str.concat(chk_ty_label(cur_ve), str.concat("`, found `", str.concat(chk_ty_label(aty), "`")))),
+                                g_n_start[aval], g_n_end[aval],
+                                "use `Vec[f64].new()` for floats or keep element types consistent"
+                            )
                         }
-                    } else if cur_ve != aty && ((cur_ve == TY_FLOAT) != (aty == TY_FLOAT)) {
-                        c_diag_error(mut c, 
-                            "type_mismatch",
-                            str.concat("argument type mismatch for `Vec.push`: expected `", str.concat(chk_ty_label(cur_ve), str.concat("`, found `", str.concat(chk_ty_label(aty), "`")))),
-                            g_n_start[aval], g_n_end[aval],
-                            "use `Vec[f64].new()` for floats or keep element types consistent"
-                        )
                     }
                 }
                 // Guard against pushing arena-allocated or escaping borrowed/local values into outer Vec
                 if c.cur_fn_is_generic_tmpl == 0 {
+                    let rrs = root_place_sym(recv)
+                    let rli_root = if rrs > 0 { loc_find_sym(mut c, rrs) } else { -1 }
                     if (aarena > 0 || (c.cur_arena_depth > 0 && chk_is_arena_alloc_type(aty, atn, atnode, atup))) && c.arena_loc_marks.len() > 0 {
-                        if rli < 0 || rli < c.arena_loc_marks[c.arena_loc_marks.len() - 1] {
+                        if rli_root < 0 || rli_root < c.arena_loc_marks[c.arena_loc_marks.len() - 1] {
                             c_diag_error(mut c, "arena_escape", "cannot push arena-allocated value into outer `Vec`", g_n_start[aval], g_n_end[aval], "allocate outside `with Arena.new()`")
                         }
                     }
-                    if amode != PM_TAKE && chk_is_noncopy_type(aty, atn, atnode, atup) {
+                    if recv_is_path && amode != PM_TAKE && chk_is_noncopy_type(aty, atn, atnode, atup) {
+                        let rli = loc_find_sym(mut c, recv_sym)
                         var aorig: i64 = aprov
                         if aorig == 0 && aval >= 0 && g_n_kind[aval] == NK_PATH &&
                             (chk_is_droppable_type(aty, atn, atnode) || aty == TY_STR)

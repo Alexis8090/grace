@@ -891,6 +891,7 @@ pub struct MlCtx {
 
     ret_gen: Vec[i64],
     no_unbox_gen: Vec[i64],
+    call_esc_gen: Vec[i64],
     cur_ret_gen: i64,
 
     nll_slot: Vec[i64],
@@ -1076,6 +1077,7 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         catch_type: Vec[i64].with_capacity(8),
         ret_gen: Vec[i64].new(),
         no_unbox_gen: Vec[i64].new(),
+        call_esc_gen: Vec[i64].new(),
         cur_ret_gen: 1,
         nll_slot: Vec[i64].new(),
         nll_sym: Vec[i64].with_capacity(64),
@@ -1241,6 +1243,7 @@ fn ml_ctx_stub() -> MlCtx {
         catch_type: Vec[i64].new(),
         ret_gen: Vec[i64].new(),
         no_unbox_gen: Vec[i64].new(),
+        call_esc_gen: Vec[i64].new(),
         cur_ret_gen: 1,
         nll_slot: Vec[i64].new(),
         nll_sym: Vec[i64].new(),
@@ -1308,18 +1311,21 @@ fn ml_ctx_init_sym_arrays(mut ml: MlCtx, n_syms: i64) {
         ml.sym_to_loc = Vec[i64].zeroed(n_syms)
         ml.ret_gen = Vec[i64].zeroed(n_syms)
         ml.no_unbox_gen = Vec[i64].zeroed(n_syms)
+        ml.call_esc_gen = Vec[i64].zeroed(n_syms)
         ml.nll_slot = Vec[i64].zeroed(n_syms)
     } else if cur < n_syms {
         let extra = n_syms - cur
         ml.sym_to_loc.reserve(extra)
         ml.ret_gen.reserve(extra)
         ml.no_unbox_gen.reserve(extra)
+        ml.call_esc_gen.reserve(extra)
         ml.nll_slot.reserve(extra)
         var i = cur
         while i < n_syms {
             ml.sym_to_loc.push(0)
             ml.ret_gen.push(0)
             ml.no_unbox_gen.push(0)
+            ml.call_esc_gen.push(0)
             ml.nll_slot.push(0)
             i += 1
         }
@@ -6014,6 +6020,16 @@ fn ml_no_unbox_has(mut ml: MlCtx, sym: i64) -> bool {
     sym > 0 && sym < ml.no_unbox_gen.len() && ml.no_unbox_gen[sym] == ml.cur_ret_gen
 }
 
+fn ml_call_esc_mark(mut ml: MlCtx, sym: i64) {
+    if sym > 0 && sym < ml.call_esc_gen.len() {
+        ml.call_esc_gen[sym] = ml.cur_ret_gen
+    }
+}
+
+fn ml_call_esc_has(mut ml: MlCtx, sym: i64) -> bool {
+    sym > 0 && sym < ml.call_esc_gen.len() && ml.call_esc_gen[sym] == ml.cur_ret_gen
+}
+
 fn ml_scan_pat_bound_syms(pat: i64, mut bound: HashMap) {
     if pat < 0 { return }
     let pk: i64 = g_n_kind[pat]
@@ -6197,8 +6213,11 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
     }
     if k == NK_METHOD_CALL || k == NK_CALL {
         let recv_n: i64 = g_n_i0[id]
-        if k == NK_METHOD_CALL && recv_n >= 0 && g_n_kind[recv_n] == NK_PATH && g_ml_take_self_mths.contains(g_n_sym0[id]) {
-            ml_no_unbox_mark(mut ml, g_n_sym0[recv_n])
+        if k == NK_METHOD_CALL && recv_n >= 0 && g_n_kind[recv_n] == NK_PATH {
+            ml_call_esc_mark(mut ml, g_n_sym0[recv_n])
+            if g_ml_take_self_mths.contains(g_n_sym0[id]) {
+                ml_no_unbox_mark(mut ml, g_n_sym0[recv_n])
+            }
         }
         ml_scan_returned_vars(mut ml, recv_n)
         var mark_args_no_unbox = false
@@ -6228,6 +6247,7 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
             let arg = ast_child(id, i)
             let aval: i64 = g_n_i0[arg]
             if aval >= 0 && g_n_kind[aval] == NK_PATH {
+                ml_call_esc_mark(mut ml, g_n_sym0[aval])
                 if g_n_i1[arg] == PM_TAKE || mark_args_no_unbox {
                     ml_no_unbox_mark(mut ml, g_n_sym0[aval])
                 }
@@ -6294,7 +6314,12 @@ fn ml_scan_returned_vars(mut ml: MlCtx, id: i64) {
     if k == NK_LOOP || k == NK_WITH { ml_scan_returned_vars(mut ml, g_n_i0[id]); return }
     if k == NK_MATCH {
         var i: i64 = 0
-        while i < ast_clen(id) { ml_scan_returned_vars(mut ml, g_n_i2[ast_child(id, i)]); i += 1 }
+        while i < ast_clen(id) {
+            let arm_body: i64 = g_n_i2[ast_child(id, i)]
+            if arm_body >= 0 && g_n_kind[arm_body] == NK_PATH { ml_call_esc_mark(mut ml, g_n_sym0[arm_body]) }
+            ml_scan_returned_vars(mut ml, arm_body)
+            i += 1
+        }
         return
     }
     if k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE {
@@ -13825,7 +13850,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
             !(k == NK_STMT_VAR && lk_is_str(kind)))
     )
     let use_ref_slot = by_ref && !is_handle_ref
-    let stack_plain_struct = !by_ref && !ml_ret_var_has(mut ml, nsym) && !ml_no_unbox_has(mut ml, nsym) &&
+    let stack_plain_struct = !by_ref && !ml_ret_var_has(mut ml, nsym) && !ml_no_unbox_has(mut ml, nsym) && !ml_call_esc_has(mut ml, nsym) &&
         g_mod_is_rt[ml.cur_mod] == 0 && b >= 0 && g_n_kind[b] == NK_STRUCT_LIT &&
         st > 0 && ml_struct_drop_sym_id(mut ml, st) == 0 && g_ml_struct_size.get_or(st, 0) > 0 &&
         g_ml_struct_size.get_or(st, 0) <= 256
@@ -13867,7 +13892,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
         } else if !by_ref && st > 0 && g_ml_struct_is_copy.contains(st) && ml.terminated == 0 && b >= 0 {
             let bk: i64 = g_n_kind[b]
             if bk == NK_PATH || bk == NK_FIELD_ACCESS {
-                let stk = !ml_ret_var_has(mut ml, nsym) && !ml_no_unbox_has(mut ml, nsym) && g_mod_is_rt[ml.cur_mod] == 0
+                let stk = !ml_ret_var_has(mut ml, nsym) && !ml_no_unbox_has(mut ml, nsym) && !ml_call_esc_has(mut ml, nsym) && g_mod_is_rt[ml.cur_mod] == 0
                 v = ml_emit_copy_struct_clone(mut ml, mut m, v, st, stk)
             }
         }

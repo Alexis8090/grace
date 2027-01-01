@@ -127,15 +127,15 @@ pub fn grace_nui_app_prerender(mut a: NuiApp, out_dir: str, js_url: str, wasm_ur
 
 // Only the UI thread owns the queue and invokes callbacks. Worker-visible
 // data lives separately so a growing or compacting Vec cannot invalidate it.
-struct FetchJob {
-    method: str, url: str, body: str, content_type: str,
-    ready: AtomicI64, status: i64, response: str,
+pub struct FetchJob {
+    pub method: str, pub url: str, pub body: str, pub content_type: str,
+    pub ready: AtomicI64, pub status: i64, pub response: str,
 }
 
 pub struct NuiFetch {
-    worker: Thread,
-    job: FetchJob,
-    cb: i64,
+    pub worker: Thread,
+    pub job: FetchJob,
+    pub cb: i64,
 }
 
 pub fn nui_ssr_init(mut a: NuiApp) {

@@ -10082,7 +10082,16 @@ fn sqlite_build_image_opts(db: Sqlite, page_size: i64, av_mode: i64, mut roots: 
 
 fn sqlite_open_file(path: str, readonly: bool, auto_flush: bool) -> Sqlite {
     var db = db_new_empty(pager_path(path), false, readonly, auto_flush)
-    if !db_refresh(mut db) { db.valid = false }
+    if !db_refresh(mut db) {
+        if !readonly && db.last_code == SQLITE_BUSY {
+            // Another connection holds a transient lock at open time; keep the
+            // handle valid so the caller can configure `PRAGMA busy_timeout`
+            // before the first statement refreshes the snapshot.
+            db_clear_err(mut db)
+        } else {
+            db.valid = false
+        }
+    }
     db.data_version = 1
     db
 }
@@ -16054,11 +16063,12 @@ fn sql_scan_subquery(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> Sqlite
         if plan.fp_has_agg {
             bound.group = EvalGroup { tuples: Vec.new(), next: Vec.new(), head: -1, first: -1, active: false }
         }
-        scan = SqlQueryScan {
+        var created = SqlQueryScan {
             ctx: bound, index: index, outputs: outputs, rows: sqlite_rows_with_cols(names, 1), skip: 0, limit: -1,
         }
-        sql_project_types(mut scan.rows, bound, outputs)
-        results.scans[id] = SqlScanSlot { scan: scan }
+        sql_project_types(mut created.rows, bound, outputs)
+        results.scans[id] = SqlScanSlot { scan: created }
+        scan = results.scans[id].scan
     }
     var ctx = scan.ctx
     ctx.params = params
@@ -20012,14 +20022,32 @@ fn db_exec_pragma(mut db: Sqlite, plan: SqlPlan, params: SqlParams) -> SqliteRow
                 db_set_err(mut db, SQLITE_ERROR, "cannot change journal mode")
                 return rows
             }
-            let prev = db.journal_mode
-            let dirty = db.dirty
-            db.journal_mode = mode
-            db.dirty = true
-            if !db_flush_internal(mut db) {
-                db.journal_mode = prev
-                db.dirty = dirty
+            // Serialize journal_mode transitions under the pager writer reservation lock
+            // so concurrent processes enabling WAL refresh cleanly instead of failing with SQLITE_BUSY.
+            let fd = pager_reserve(db.path, db.busy_timeout_ms)
+            if fd < 0 {
+                let _ = pager_error(mut db, -fd)
                 return rows
+            }
+            db.writer_fd = fd
+            if !db_refresh(mut db) {
+                db_release_writer(mut db)
+                return rows
+            }
+            if mode != db.journal_mode {
+                let prev = db.journal_mode
+                let dirty = db.dirty
+                db.journal_mode = mode
+                db.dirty = true
+                let ok = db_flush_internal(mut db)
+                db_release_writer(mut db)
+                if !ok {
+                    db.journal_mode = prev
+                    db.dirty = dirty
+                    return rows
+                }
+            } else {
+                db_release_writer(mut db)
             }
         }
         rows.tags.push(SQLITE_TEXT); rows.vals.push(slab_append_str(mut rows.slab, db.journal_mode)); rows.nrows = 1

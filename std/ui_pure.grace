@@ -2618,7 +2618,7 @@ fn measure_node(mut layout: PureLayout, node: PureUiNode, viewport: f64, parent:
         box.want_y = box.scroll_y
         if !node.has_prop("checked") && !node.has_fn_prop("on_toggle") { box.checked = prev.checked }
         if motion_diff(prev.style, b) || prev.checked != box.checked {
-            box.from_style = motion_style(prev)
+            box.from_style = motion_style(layout.prev[old])
             box.toggle_from = motion_toggle(prev)
             box.duration = if b.use_spring != 0 { 600.0 } else { b.transition_ms }
         } else if prev.duration > 0.0 {

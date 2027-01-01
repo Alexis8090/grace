@@ -19,10 +19,10 @@ pub struct NuiServer {
 }
 
 pub struct NuiFetch {
-    id: i64,
-    cb: i64,
-    status: i64,
-    response: i64,
+    pub id: i64,
+    pub cb: i64,
+    pub status: i64,
+    pub response: i64,
 }
 
 pub fn grace_nui_app_set_api_base(mut a: NuiApp, base_url: str) {
