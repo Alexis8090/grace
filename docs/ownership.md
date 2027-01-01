@@ -211,6 +211,7 @@ Grace separates **automatic memory cleanup** from **mandatory protocol completio
 
 - All owned containers (`Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Map[K, V]`, `Set[T]`, `HashMap`, `Dict`, `JsonDoc`, `TomlDoc`, `YamlDoc`, `Regex`, `HttpServer`, etc.), heap-owned strings, structs, and payload enums (`Option[T]`, `Result[T, E]`, custom enums) automatically run deterministic `__drop` destructors with zero GC pauses.
 - Two-variant enums wrapping a single non-null pointer (`Option[Struct]`, `Option[Vec[T]]`, `Option[LockGuard[T]]`, `Option[str]`) compile to a **zero-allocation direct pointer niche** (`None == 0`, `Some(ptr) == ptr`).
+- **`Option[str]`** is freed like a `str`: the text belongs to the option when every `return` of the function that made it builds `Some(...)` from a new string or forwards such an option. Literals and borrowed text returned by the same function are copied. Taking the text out (`match`, `??`, `is`, `let ... else`, `unwrap`) moves it if the option is a temporary and copies it if the option stays usable. Text the compiler cannot prove unshared, such as an option kept in a struct field or a `var`, is never freed. Neither are `str` payloads of other enums, such as `Result[str, E]`.
 - Non-escaping local `Vec` and `Bytes` headers are **stack-unboxed** (`alloca %GraceVec`), avoiding heap header allocation completely.
 - `let pat = expr else { ... }` extracts owned payloads concisely while requiring the `else` branch to diverge (`error[let_else_must_diverge]`).
 

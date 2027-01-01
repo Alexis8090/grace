@@ -7,7 +7,7 @@ use std.rt_os.{OS_PAGE_SIZE, os_write_all, os_futex_wait, os_futex_wait_ns, os_f
     os_thread_spawn, os_thread_join, os_monotonic_ns, os_sleep_ns,
     os_map, os_unmap, os_guard_page, os_fiber_init}
 use std.rt_alloc.*
-use std.rt_str.{rt_fmt_i64_buf, rt_fmt_u64_buf, rt_fmt_f64_buf}
+use std.rt_str.{rt_fmt_i64_buf, rt_fmt_u64_buf, rt_fmt_f64_buf, rt_utf8_lossy_n}
 
 // ===========================================================================
 // 1. Pure-Grace Integer & IEEE-754 `f64` Formatting + unbuffered output
@@ -799,6 +799,17 @@ pub fn grace_bytes_to_str(b: i64) -> i64 {
     }
     __mem.store_u8(s, n, 0)
     if n > 32 { rt_str_cache_put_checked(s, n) }
+    s
+}
+
+pub fn grace_bytes_to_str_lossy(b: i64) -> i64 {
+    let n = if b != 0 { __mem.load_i64(b, 8) } else { 0 }
+    let src = if n > 0 { __mem.load_i64(b, 0) } else { 0 }
+    let out = rt_utf8_lossy_n(src, n, 0, false)
+    let s = grace_alloc(out + 1)
+    let _ = rt_utf8_lossy_n(src, n, s, false)
+    __mem.store_u8(s, out, 0)
+    if out > 32 { rt_str_cache_put_checked(s, out) }
     s
 }
 

@@ -10,7 +10,6 @@ use std.io
 use std.fs
 use std.sys
 use std.time
-use std.bytes
 use std.http
 use std.thread
 use std.thread.{Thread}
@@ -83,7 +82,8 @@ fn print_help() {
     doc_print_options()
     println("  fmt [--check] <file>     Format Grace source code")
     println("  lint <file>              Run static lints & semantic checks")
-    println("  audit <file>             Audit effects, capabilities & extern FFI blocks")
+    println("  audit <file> [--strict-ffi] [--strict-prod]")
+    println("                           Audit effects, capabilities, FFI & production guardrails")
     println("  repl                     Interactive native-compiled Grace REPL")
     println("  lsp                      Start Language Server Protocol (JSON-RPC 2.0)")
     println("  --version, -V            Print version")
@@ -102,9 +102,46 @@ fn format_ms_tenths(ns: i64) -> str {
     sb.finish()
 }
 
+fn chk_apply_pkg_ast(ast: PkgAst) {
+    var caps = StrVec.new()
+    var tcaps = StrVec.new()
+    chk_set_pkg_caps(pkg_ast_read_caps(ast, mut caps, mut tcaps), caps, tcaps)
+    var flibs = StrVec.new()
+    chk_set_pkg_ffi_policy(pkg_ast_read_ffi_policy(ast, mut flibs), flibs)
+    var dal = StrVec.new()
+    var dcaps = StrVec.new()
+    var dffis = StrVec.new()
+    var dflibs = StrVec.new()
+    pkg_ast_read_dep_grants(ast, mut dal, mut dcaps, mut dffis, mut dflibs)
+    chk_set_pkg_dep_grants(dal, dcaps, dffis, dflibs)
+    var gvias = StrVec.new()
+    var gcaps = StrVec.new()
+    var gffis = StrVec.new()
+    var gflibs = StrVec.new()
+    pkg_ast_read_grants(ast, mut gvias, mut gcaps, mut gffis, mut gflibs)
+    chk_set_pkg_grants(gvias, gcaps, gffis, gflibs)
+    chk_set_pkg_hash_policy(pkg_ast_read_hash_policy(ast))
+}
+
+fn chk_apply_pkg_policy(pkg_root: str) -> bool with fs.Read {
+    let ast = pkg_ast_load(pkg_root)
+    if !ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root, ast))
+        return false
+    }
+    chk_apply_pkg_ast(ast)
+    true
+}
+
 fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
+        return 1
+    }
+    let pkg_root = pkg_find_root(path)
+    let pkg_ast = pkg_ast_load(pkg_root)
+    if !pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root, pkg_ast))
         return 1
     }
     let t0 = time.now_ns()
@@ -121,14 +158,7 @@ fn cmd_check(path: str, target: i64) -> i64 with fs.Read + fs.Write {
             let mono_errs = mono_module(mod_node)
             expand_comptime_for_post_mono(mod_node)
             effects_lower_module(mod_node)
-            let pkg_root_c = pkg_find_root(path)
-            var pkg_caps = StrVec.new()
-            var pkg_tcaps = StrVec.new()
-            let pkg_enforced = pkg_read_caps(pkg_root_c, mut pkg_caps, mut pkg_tcaps)
-            chk_set_pkg_caps(pkg_enforced, pkg_caps, pkg_tcaps)
-            var pkg_ffi_libs_c = StrVec.new()
-            let pkg_ffi_pol_c = pkg_read_ffi_policy(pkg_root_c, mut pkg_ffi_libs_c)
-            chk_set_pkg_ffi_policy(pkg_ffi_pol_c, pkg_ffi_libs_c)
+            chk_apply_pkg_ast(pkg_ast)
             let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
             let rendered = diag_render_all(src, path)
             if str.len(rendered) > 0 { io.eprint(rendered) }
@@ -260,6 +290,15 @@ fn cmd_test(argc: i64) -> i64 with fs.Read + fs.Write {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
+    }
+    let pkg_root = pkg_find_root(path)
+    let pkg_ast = pkg_ast_load(pkg_root)
+    if !pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root, pkg_ast))
+        return 1
+    }
+    if pkg_ast_read_arith_policy(pkg_ast) == PKG_ARITH_TRAP {
+        checked = true
     }
     let skip_reason = test_platform_skip_reason(path)
     if str.len(skip_reason) > 0 {
@@ -490,7 +529,8 @@ fn web_spawn_native_build(entry_path: str, bin: str, opt_level: i64) -> Thread w
 }
 
 fn web_ssr_prerender_bin(entry_path: str, out_dir: str, js_url: str, wasm_url: str, prebuilt: str) -> i64 with fs.Read + fs.Write {
-    let bin = if str.len(prebuilt) > 0 { prebuilt } else { web_compile_native_server_bin(entry_path, 0, false) }
+    let ssr_checked = pkg_read_arith_policy(pkg_find_root(entry_path)) == PKG_ARITH_TRAP
+    let bin = if str.len(prebuilt) > 0 { prebuilt } else { web_compile_native_server_bin(entry_path, 0, ssr_checked) }
     if str.len(bin) == 0 {
         if str.len(bp_last_error()) > 0 { io.eprintln(bp_last_error()) }
         return -1
@@ -592,6 +632,8 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     }
 
     if str.len(path) == 0 {
+        let cwd_root = pkg_find_root(sys.cwd())
+        if str.len(cwd_root) > 0 && !pkg_validate_manifest(cwd_root) { return 1 }
         path = pkg_resolve_default_entry(sys.cwd())
         if str.len(path) == 0 {
             io.eprintln("error: missing source file for `grace run` (no `package.grace` entry or `src/main.grace`)")
@@ -601,6 +643,15 @@ fn cmd_run(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
+    }
+    let pkg_root = pkg_find_root(path)
+    let pkg_ast = pkg_ast_load(pkg_root)
+    if !pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root, pkg_ast))
+        return 1
+    }
+    if pkg_ast_read_arith_policy(pkg_ast) == PKG_ARITH_TRAP {
+        checked_arith = true
     }
 
     let norm_target = bp_normalize_target(raw_target)
@@ -779,6 +830,8 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
     }
 
     if str.len(path) == 0 {
+        let cwd_root = pkg_find_root(sys.cwd())
+        if str.len(cwd_root) > 0 && !pkg_validate_manifest(cwd_root) { return 1 }
         path = pkg_resolve_default_entry(sys.cwd())
         if str.len(path) == 0 {
             io.eprintln("error: missing source file for `grace build` (no `package.grace` entry or `src/main.grace`)")
@@ -788,6 +841,15 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
     if !fs.is_file(path) {
         io.eprintln(str.concat("error: cannot read `", str.concat(path, "`")))
         return 1
+    }
+    let pkg_root = pkg_find_root(path)
+    let pkg_ast = pkg_ast_load(pkg_root)
+    if !pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(pkg_root, pkg_ast))
+        return 1
+    }
+    if pkg_ast_read_arith_policy(pkg_ast) == PKG_ARITH_TRAP {
+        checked_arith = true
     }
 
     let norm_target = bp_normalize_target(raw_target)
@@ -971,11 +1033,7 @@ fn cmd_build(argc: i64) -> i64 with fs.Read + fs.Write {
         let mono_errs = mono_module(mod_node)
         expand_comptime_for_post_mono(mod_node)
         effects_lower_module(mod_node)
-        let pkg_root_w = pkg_find_root(path)
-        var pkg_caps_w = StrVec.new()
-        var pkg_tcaps_w = StrVec.new()
-        let pkg_enforced_w = pkg_read_caps(pkg_root_w, mut pkg_caps_w, mut pkg_tcaps_w)
-        chk_set_pkg_caps(pkg_enforced_w, pkg_caps_w, pkg_tcaps_w)
+        chk_apply_pkg_ast(pkg_ast)
         let errs = if mono_errs > 0 { diag_error_count() } else { check_module(mod_node) }
         let rendered = diag_render_all(src, path)
         if str.len(rendered) > 0 { io.eprint(rendered) }
@@ -1062,6 +1120,13 @@ fn web_std_docs_fresh(src_dir: str, index: str) -> bool with fs.Read {
 fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs.Read + fs.Write {
     let t0 = time.now_ns()
     var tp = t0
+    let site_pkg_root = pkg_find_root(site_dir)
+    let site_pkg_ast = pkg_ast_load(site_pkg_root)
+    if !site_pkg_ast.ok {
+        io.eprintln(pkg_ast_format_error(site_pkg_root, site_pkg_ast))
+        return 1
+    }
+    let site_checked_arith = pkg_ast_read_arith_policy(site_pkg_ast) == PKG_ARITH_TRAP
     if !fs.mkdir_all(out_dir) {
         io.eprintln(str.concat("error: cannot create ", out_dir))
         return 1
@@ -1103,13 +1168,20 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
     var srv_fn_count: i64 = 0
     var is_fullstack = false
     if has_app {
+        let app_pkg_root = pkg_find_root(app_entry)
+        let app_pkg_ast = pkg_ast_load(app_pkg_root)
+        if !app_pkg_ast.ok {
+            io.eprintln(pkg_ast_format_error(app_pkg_root, app_pkg_ast))
+            return 1
+        }
+        let app_checked = pkg_ast_read_arith_policy(app_pkg_ast) == PKG_ARITH_TRAP
         // The static prerender binary compiles concurrently with the client at -O1
         // (finishes before Wasm -O3 on cold builds and speeds up SSR execution).
         let ssr_pre = native_tmp(bp_cache_dir())
         var ssr_job: Thread = web_spawn_native_build(app_entry, ssr_pre, 1)
         // The child publishes its output atomically, so presence means success.
         defer { let _ = ssr_job.join(); let _ = fs.remove(ssr_pre) }
-        let cached_wasm = web_compile_client(app_entry, 3, false)
+        let cached_wasm = web_compile_client(app_entry, 3, app_checked)
         if str.len(cached_wasm) == 0 { return 1 }
         tp = web_phase("wasm", tp)
         defer { let _ = fs.remove(cached_wasm) }
@@ -1138,7 +1210,7 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
         println(ln.finish())
 
         if is_fullstack {
-            let srv_bin = web_compile_native_server_bin(app_entry, 3, false)
+            let srv_bin = web_compile_native_server_bin(app_entry, 3, app_checked)
             if str.len(srv_bin) == 0 {
                 if str.len(bp_last_error()) > 0 { io.eprintln(bp_last_error()) }
                 return 1
@@ -1200,11 +1272,7 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
                 let imono_errs = mono_module(imod)
                 expand_comptime_for_post_mono(imod)
                 effects_lower_module(imod)
-                let pkg_root_i = pkg_find_root(ipath)
-                var pkg_caps_i = StrVec.new()
-                var pkg_tcaps_i = StrVec.new()
-                let pkg_enforced_i = pkg_read_caps(pkg_root_i, mut pkg_caps_i, mut pkg_tcaps_i)
-                chk_set_pkg_caps(pkg_enforced_i, pkg_caps_i, pkg_tcaps_i)
+                if !chk_apply_pkg_policy(pkg_find_root(ipath)) { return 1 }
                 let ierrs = if imono_errs > 0 { diag_error_count() } else { check_module(imod) }
                 if ierrs > 0 {
                     io.eprint(diag_render_all(isrc, ipath))
@@ -1256,7 +1324,7 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
             if fs.is_file(site_pre) && fs.file_size(site_pre) > 0 { bin = site_pre }
         }
         if str.len(bin) == 0 {
-            bin = web_compile_native_server_bin(site_entry, 0, false)
+            bin = web_compile_native_server_bin(site_entry, 0, site_checked_arith)
         }
         if str.len(bin) == 0 { return 1 }
         defer { let _ = fs.remove(bin) }
@@ -1433,7 +1501,11 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
             }
             ai += 1
         }
-        if str.len(cpath) == 0 { cpath = pkg_resolve_default_entry(sys.cwd()) }
+        if str.len(cpath) == 0 {
+            let cwd_root = pkg_find_root(sys.cwd())
+            if str.len(cwd_root) > 0 && !pkg_validate_manifest(cwd_root) { return 1 }
+            cpath = pkg_resolve_default_entry(sys.cwd())
+        }
         if str.len(cpath) == 0 { io.eprintln("usage: grace check [file] [--target target]"); return 1 }
         return cmd_check(cpath, target)
     }
@@ -1475,17 +1547,19 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
     }
     if str.eq(cmd, "audit") {
         var strict = false
+        var strict_prod = false
         var fpath: str = ""
         var i: i64 = 2
         while i < argc {
             let a = sys.arg(i)
             if str.eq(a, "--strict-ffi") { strict = true }
+            else if str.eq(a, "--strict-prod") { strict_prod = true }
             else if str.len(fpath) == 0 { fpath = a }
             else { io.eprintln(str.concat("error: unexpected audit argument ", a)); return 1 }
             i += 1
         }
-        if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi]"); return 1 }
-        return cmd_audit(fpath, strict)
+        if str.len(fpath) == 0 { io.eprintln("usage: grace audit <file> [--strict-ffi] [--strict-prod]"); return 1 }
+        return cmd_audit(fpath, strict, strict_prod)
     }
     if str.eq(cmd, "opt-check") { return cmd_opt_check(argc) }
     if str.eq(cmd, "repl") { return cmd_repl() }

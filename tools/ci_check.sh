@@ -61,6 +61,9 @@ for f in compiler/*.grace std/*.grace; do
     fi
 done
 
+echo "==> lsp_smoke"
+python3 "$ROOT/tools/lsp_smoke.py"
+
 echo "==> diff_fuzz (--count $FUZZ_COUNT)"
 python3 "$ROOT/tools/diff_fuzz.py" --grace "$GRACE" --count "$FUZZ_COUNT" --seed 42 --jobs 4
 echo "==> proof_fuzz (--count $PROOF_FUZZ_COUNT)"
@@ -71,4 +74,7 @@ if [ "$(uname -s)" = Linux ]; then
     "$GRACE" opt-check tests/opt_check_sample.grace std/str.grace std/math.grace std/json_pure.grace \
         std/collections.grace std/time.grace examples/simd_toml_parser.grace
 fi
+
+echo "==> security_baseline"
+sh "$ROOT/tools/security_baseline.sh"
 echo "==> All quality checks passed"

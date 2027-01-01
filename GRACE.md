@@ -609,7 +609,7 @@ Package {
     }
 }
 ```
-Workspaces use `workspace.grace` (`workspace { members: ["crates/core", "crates/app"] }`, scaffolded via `grace new --workspace`). Pinned commits and BLAKE3 lock entries are stored in `grace.lock` (`grace pkg lock|update|why`; see [docs/guide-packages.md](docs/guide-packages.md)). When a manifest declares `caps: [...]`, ambient host capabilities used in `main` or `test` blocks outside an enclosing `with` handler are statically checked (`error[undeclared_capability]`); when `ffi:` is set, `extern` blocks are checked against the policy (`error[ffi_policy_denied]`).
+Workspaces use `workspace.grace` (`workspace { members: ["crates/core", "crates/app"] }`, scaffolded via `grace new --workspace`). Pinned commits and BLAKE3 lock entries are stored in `grace.lock` (`grace pkg lock|update|why`; see [docs/guide-packages.md](docs/guide-packages.md)). When a manifest declares `caps: [...]`, ambient host capabilities used in `main` or `test` blocks outside an enclosing `with` handler are statically checked (`error[undeclared_capability]`); when `ffi:` is set, `extern` blocks are checked against the policy (`error[ffi_policy_denied]`). Per-dependency `Dep.ffi` (defaulting to `.Deny` when omitted) / `Dep.caps` restrictions and structured `grants: [Grant { via, caps, ffi }]` for transitive dependencies are enforced and intersected with the root policy based on module origin tracked during discovery (root submodules are never treated as dependencies, and transitive dependencies without a matching root `Grant.via` chain fail closed with `caps: []` and `ffi: .Deny`; strict token-level AST manifest parsing is enforced, rejecting unknown fields, duplicate fields, and malformed syntax with `error[manifest_parse]` instead of silently failing open. `Grant.via` path attestation against `grace.lock` remains post-v0.5).
 
 **Extended schema (full structured `Grant` records — partially enforced in v0.5.5):**
 ```grace
@@ -686,8 +686,9 @@ A newline terminates a statement **unless**:
 - **Zero GC, Zero Hidden RC:** Values live inline on the stack or in uniquely owned heap buffers. Only explicit sharing types (`Shared[T]`, `Channel[T]`) use atomic reference counts.
 - **24-byte Buffers (64-bit) / 12-byte Buffers (32-bit Wasm):**
   - `Vec[T]` and `Bytes`: `{ ptr, len: usize, cap: usize }`.
-  - `str`: 24 bytes on 64-bit hosts with **23-byte Small String Optimization (SSO)** inline (12 bytes / 11-byte SSO on `wasm32`). Valid UTF-8 invariant enforced at construction.
+  - `str`: 24 bytes on 64-bit hosts with **23-byte Small String Optimization (SSO)** inline (12 bytes / 11-byte SSO on `wasm32`). Valid UTF-8 by convention, not enforced: see the note below.
   - `[T]` (slice): fat pointer `{ ptr, len: usize }`.
+- **UTF-8 in `str`:** `Bytes.to_str()` and `str.from_byte` copy bytes unchecked, so a `str` can hold text that is not UTF-8, and it ends at the first NUL byte. For bytes from outside the program, `std.bytes.to_str_checked(b)` returns `Option[str]` and `Bytes.to_str_lossy()` writes U+FFFD for each bad byte. `std.json` enforces UTF-8 itself: writers replace bad bytes with U+FFFD, and `parse` and `validate` reject them.
 - **Niche Optimizations (Guaranteed):**
   - `Option[NonNullPtr[T]]`, `Option[NonNullMut[T]]`, `Option[ref T]`, `Option[Box[T]]`, `Option[NonZeroUsize]` have the exact same size as their inner type.
   - `Option[bool]` is 1 byte.
@@ -938,7 +939,7 @@ Grace avoids untyped token-stream proc-macros (slow, opaque, cache-hostile) whil
 
 > **v0.5.5 Status (Modules, Visibility, Packages & FFI):**
 > - **Modules & visibility (intentional v0.5.5 model):** Each `.grace` file is its own module (`foo/bar.grace` or `foo/bar/mod.grace`), top-level items default to **file-private** (`pub` exports across modules), wildcard imports (`use mod.*`) are supported, and **struct field visibility (`pub`, `pub(read)`, private) is statically enforced** across modules (`error[private_field]`). Folder-as-module and package-private defaults remain post-v0.5.
-> - **Packages, workspaces & attenuated capabilities:** `workspace.grace` (`grace new --workspace`), `package.grace` (`path`/`github`/`git` deps, BLAKE3 `grace.lock` via `grace pkg lock|update|why`, `libs: [...]`, `ffi:` policy, per-dep grants, and enforced `caps`/`test_caps` -> `error[undeclared_capability]`), plus **non-escalatable attenuated runtime handlers** (`with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, `with net.allow_hosts([...])`, trapping `capability_denied` with intersection semantics across nested frames) and `std.memfs.MemFs`.
+> - **Packages, workspaces & attenuated capabilities:** `workspace.grace` (`grace new --workspace`), `package.grace` (`path`/`github`/`git` deps, BLAKE3 `grace.lock` via `grace pkg lock|update|why`, `libs: [...]`, root `ffi:` policy, enforced `caps`/`test_caps` -> `error[undeclared_capability]`), **per-dep `Dep.ffi` grants** (defaulting to `.Deny` when omitted; `.Deny` / `.SandboxWasm` / `.TrustedNative([...])` enforced against `extern` declarations in that dependency's modules and independently intersected with the root `ffi:` allowlist -> `error[ffi_policy_denied]`, rejecting empty allowlists and unannotated `extern "C"` blocks without a library name under `TrustedNative`), **per-dep `Dep.caps` restriction** of a direct dependency's ambient effects (root submodules remain governed only by root `caps`/`test_caps` and `with` handlers), **structured top-level `grants: [Grant { via: [...], caps: [...], ffi: ... }]`** for transitive dependencies matched against the full dependency chain tracked at module discovery (failing closed with `caps: []` and `ffi: .Deny` when no matching `Grant` exists, intersected with root `caps`/`ffi`), plus **non-escalatable attenuated runtime handlers** (`with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, `with net.allow_hosts([...])`, trapping `capability_denied` with intersection semantics across nested frames) and `std.memfs.MemFs`, **strict token-level manifest AST parsing** (unknown/duplicate/conflicting fields, invalid value kinds/enum variants, and syntax errors fail closed via `error[manifest_parse]` across all compiler, `pkg`, `audit`, `lint`, and `lsp` commands), and **manifest-level production guardrails** `arith: .Trap` (enables checked integer overflow in `run`/`build`/`test`/`web build`) and `hash: .Secure` (rejects unkeyed `std.collections` hash containers—`HashMap`, `HashSet`, `StrMap`, `Dict`, `Map[K, V]`, `Set[T]`, `IndexMap[K, V]`, `IndexSet[T]`—in user modules with `error[insecure_hash_default]`), auditable with `grace audit --strict-prod` and `tools/security_baseline.sh`. `Grant.via` path attestation against `grace.lock` remains post-v0.5.
 > - **Two-tier FFI & Safe ABI:** `extern (sandbox: wasm)` + pure-Grace bounds-checked **`std.wasm_sandbox.WasmSandbox`** SFI runtime, `extern (trusted: native)` and `extern "C"` direct C ABI (`extern struct`, `@packed`, 1..16-byte integer C structs passed and returned by value across `extern "C" { fn ... }`, defined `extern "C" fn ... { ... }`, and indirect `extern "C" fn(...)` callbacks on SysV AMD64, AAPCS64, and Win64 x64, varargs, `@link` / `-l` with `{target}` substitution and direct static `.o`/`.obj`/`.a`/`.lib` linking across ELF x64/ARM64, Mach-O ARM64/x64, and Windows PE x64/ARM64), enforced against `package.grace` `ffi: .Deny | .SandboxWasm | .TrustedNative([...])` (`error[ffi_policy_denied]`), audited by `grace audit`, and paired with **`std.ffi`** (`NonNullPtr[T]`, `NonNullMut[T]`, `CStr`, linear `must PinnedBuf`).
 
 ---
@@ -952,18 +953,18 @@ Grace avoids untyped token-stream proc-macros (slow, opaque, cache-hostile) whil
    - `v.pop()` / `m.remove(k)` -> `Option[T]`.
    - `v.iter()` / `m.iter()` -> lazy zero-alloc `Iter[ref T]` with `.filter`, `.map`, `.enumerate`, `.zip`, `.fold`, `.collect`.
    - Deep duplication occurs **only** via explicit `.clone()` / `.cloned()` / `.to_owned()`.
-2. **HashDoS-Safe by Default:** `Map[K, V]` and `Set[T]` use fast keyed hashing seeded from `Random` (automatically deterministic under `task.deterministic(seed)` and `comptime`).
+2. **HashDoS Safety (v0.5.5: opt-in):** `SecureMap` uses keyed SipHash-1-3 seeded from `Random` (automatically deterministic under `task.deterministic(seed)` and `comptime`); the default `HashMap` / `Map[K, V]` / `Set[T]` use fast unkeyed hashing for trusted data. **Network-facing code with attacker-controlled keys must use `SecureMap`** (see §12 v0.5.5 Status note).
 3. **Numerics & Conversions:**
    - Pointer-sized `usize` / `isize` for lengths, indices, and spans.
-   - Checked `+`, `-`, `*`, `/`, `%`, unary `-`, and shifts by default; verifier elides provably safe checks. Explicit `.wrapping_*`, `.saturating_*`, `.checked_*`, and scoped `@overflow(wrap)` blocks.
+   - Bounds and division-by-zero are always checked (unless DBM-proved); signed integer overflow traps are **opt-in in v0.5.5** via `--checked-arith` or `@overflow(trap)`, and the verifier elides provably safe checks. Explicit `.wrapping_*`, `.saturating_*`, `.checked_*`, and scoped `@overflow(wrap)` blocks are available. **Production builds handling untrusted numeric input should pass `--checked-arith`** (see §12 v0.5.5 Status note).
    - Honest conversions: lossless `u64.from(x)`, fallible `u8.try_from(x)`, explicit lossy `x.truncate[u8]()`, `x.saturate[i32]()`, `x.bitcast[u32]()`.
    - Full `std.ops` operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Bit*`, `Index`, `Eq`, `Ord`, `Hash`).
 4. **Guaranteed Tail Calls (`become`):** Explicit tail calls in MIR for interpreters, state machines, and recursive pipelines.
 5. **Built-in Testing & Verification:** Inline `test "..."` blocks, property tests with shrinking and `gt1_...` replay tokens, and finite-state model checking (`std.verify`) running at full native speed.
 
 > **v0.5.5 Status (Standard Library & Numerics):**
-> - **Strings, collections, iterators & hashing:** `std.str` provides **24-byte 23B-SSO `Str`** and **16-byte zero-copy `StrSlice`** (`s[a..b]`/`s[a..=b]`). `std.iter` provides lazy zero-silent-clone `Iter[T]` & `EnumIter[T]` pipelines (`for x in it`). `std.collections` provides insertion-order-preserving **`IndexMap[K, V]` & `IndexSet[T]`**, generic **`Map[K, V]` & `Set[T]`**, and monomorphic containers (`HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict`, `Deque`, `BinaryHeap`; plus `std.collections_ext`). `std.crypto` exposes pure-Grace **BLAKE3** (`blake3_raw`, `blake3_bytes`, `blake3_str`) alongside SHA-2/Ed25519/X25519/AES-GCM/ChaCha20-Poly1305. Keyed SipHash-1-3 HashDoS resistance is opt-in via **`SecureMap`**.
-> - **Numerics, conversions & operators:** `usize`/`isize`, honest conversions (`T.from`, `T.try_from -> Option[T]`, `.truncate[T]()`, `.saturate[T]()`, `.bitcast[T]()`, `.wrapping_*`, `.saturating_*`, `.checked_*`), `@overflow(wrap)`/`@overflow(trap)` blocks, and **`std.ops` algebraic operator overloading** are all implemented. Bounds and division-by-zero are always checked unless DBM-proved; integer overflow traps are enabled via `--checked-arith` or `@overflow(trap)` (including `INT64_MIN` negation).
+> - **Strings, collections, iterators & hashing:** `std.str` provides **24-byte 23B-SSO `Str`** and **16-byte zero-copy `StrSlice`** (`s[a..b]`/`s[a..=b]`). `std.iter` provides lazy zero-silent-clone `Iter[T]` & `EnumIter[T]` pipelines (`for x in it`). `std.collections` provides insertion-order-preserving **`IndexMap[K, V]` & `IndexSet[T]`**, generic **`Map[K, V]` & `Set[T]`**, and monomorphic containers (`HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict`, `Deque`, `BinaryHeap`; plus `std.collections_ext`). `std.crypto` exposes pure-Grace **BLAKE3** (`blake3_raw`, `blake3_bytes`, `blake3_str`) alongside SHA-2/Ed25519/X25519/AES-GCM/ChaCha20-Poly1305. Keyed SipHash-1-3 HashDoS resistance is opt-in via **`SecureMap`** and can be enforced at the package level with `hash: .Secure` (`error[insecure_hash_default]`).
+> - **Numerics, conversions & operators:** `usize`/`isize`, honest conversions (`T.from`, `T.try_from -> Option[T]`, `.truncate[T]()`, `.saturate[T]()`, `.bitcast[T]()`, `.wrapping_*`, `.saturating_*`, `.checked_*`), `@overflow(wrap)`/`@overflow(trap)` blocks, and **`std.ops` algebraic operator overloading** are all implemented. Bounds and division-by-zero are always checked unless DBM-proved; integer overflow traps are enabled via `--checked-arith`, `arith: .Trap` in `package.grace`, or `@overflow(trap)` (including `INT64_MIN` negation).
 > - **Testing & verification:** Inline `test "..."` (`grace test -k/--seed/--replay`), `std.test`, `std.prop` (deterministic `Tape` generators + shrinking), and `std.verify` (bounded BFS model checker) are all implemented natively (see [STDLIB.md](STDLIB.md)).
 
 ---
@@ -1014,10 +1015,12 @@ grace web <build|dev> [DIR] [-o OUT] [--port N] [--server] [--help]
 grace doc [PATH] [-o DIR] [--format html|md|json] [--title T] [--prefix P] [--repo URL] [--private] [--serve [--port N]] [--help]
 grace fmt [--check] <FILE>
 grace lint [--fix] <FILE>
-grace audit [--strict-ffi] <FILE>
+grace audit [--strict-ffi] [--strict-prod] <FILE>
 grace repl
 grace lsp
 ```
+
+Runtime traps (`grace_trap_at`, emitted for assertions, bounds/index checks, division-by-zero, `--checked-arith` / `arith: .Trap` / `@overflow(trap)` integer overflows, preconditions, `@budget` and let-else fallthrough) include the source `file:line | <source line>` in their stderr diagnostic (the snippet is captured at compile time, adding zero runtime cost). `grace lsp` (v0.2.0) tracks open documents in a per-URI map and provides package-policy-aware diagnostics, full-document `textDocument/formatting`, `documentSymbol`, `definition` and `hover`; incremental sync, completion, rename and cross-package stdlib navigation remain post-v0.5. DWARF debug info, stack unwinding, sanitizers (ASan/UBSan/TSan) and code coverage remain post-v0.5 tooling work.
 
 ---
 
@@ -1079,7 +1082,7 @@ pub fn parse_tags(
     mut arena: Arena,
     src: [u8],
 ) -> [ref str of(src)] of(arena) throws ParseError {
-    let text = std.str.from_utf8(src) ?? throw .InvalidUtf8
+    let text = std.bytes.to_str_checked(src) ?? throw .InvalidUtf8
     text.split(',')
         .map { part => part.trim() }
         .filter { part => !part.is_empty() }

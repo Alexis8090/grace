@@ -10,7 +10,6 @@
 // - Scratch memory (`mem.load/store`) at offset 32768
 
 use std.str
-use std.bytes
 use std.collections.{StrMap}
 use compiler.ast.*
 

@@ -1581,6 +1581,13 @@ fn mono_ty_is_must(ty: i64, cur_mod: i64, depth: i64) -> bool {
     false
 }
 
+/// Read-only lookup from a monomorphized struct/enum `SymId` to its original
+/// generic template AST node ID (or `-1` if not monomorphized). Safe under `par_run`.
+pub fn mono_origin_tmpl_ro(csym: i64) -> i64 {
+    if g_m_inited == 0 || csym <= 0 { return -1 }
+    g_m_origin_tmpl.get_or(csym, -1)
+}
+
 fn mono_record_origin(csym: i64, tmpl_id: i64, cargs: Vec) {
     let st = g_m_origin_args.len()
     var i: i64 = 0
@@ -5154,6 +5161,13 @@ pub fn mono_module(mod_node: i64) -> i64 {
     // =========================================================================
     // Pass 4: Rewrite concrete bodies & drain fixed-point monomorph worklist
     // =========================================================================
+    // A std module that only imports a generic (`std.bytes` returning `Option[str]`)
+    // needs its bodies rewritten just like one that declares some.
+    i = 0
+    while i < g_mod_imp_src.len() {
+        if std_gen_keys.contains(mono_key(g_mod_imp_src[i], g_mod_imp_sym[i])) { std_gen_mods.insert(g_mod_imp_cur[i]) }
+        i += 1
+    }
     i = 0
     while i < conc_globals.len() {
         let g = conc_globals[i]

@@ -171,3 +171,39 @@ grace build main.grace --supercompile -o build/precomputed
 ```
 
 When the whole-program analysis accepts a closed program, Grace evaluates it once and can emit a small ELF that writes the captured standard output and returns the captured exit status. Programs that read arguments or depend on external state generally keep the optimized native executable. Grace also keeps that executable if evaluation writes to standard error or returns an unsupported status. You cannot combine this mode with MIR dumps or test runners.
+
+## Production hardening (v0.5.5)
+
+Grace v0.5.5 prioritizes raw speed in its defaults; enable the following for services that accept untrusted input. These defaults are intentional and documented in [DESIGN.md](../DESIGN.md) and [GRACE.md](../GRACE.md).
+
+1. **Trap on integer overflow:** pass `--checked-arith` to `grace build` / `grace run` / `grace test`, declare `arith: .Trap` in `package.grace`, or annotate critical scopes with `@overflow(trap)`. Bounds and division-by-zero are already checked unless the DBM verifier proves them safe; signed overflow is opt-in in v0.5.5.
+2. **Use `SecureMap` / `BTreeMap` for attacker-controlled keys:** `Map[K, V]`, `Set[T]`, `IndexMap[K, V]`, `IndexSet[T]`, `HashMap`, `HashSet`, `StrMap`, and `Dict` use fast unkeyed hashes. `std.collections.SecureMap` uses keyed SipHash-1-3 (`i64 -> i64`) with a random key (deterministic under `with task.deterministic(seed)`), and `std.collections_ext.BTreeMap`/`BTreeSet` provide worst-case O(log N) ordering. Declaring `hash: .Secure` in `package.grace` makes the checker reject unkeyed `std.collections` hash container constructors with `error[insecure_hash_default]`.
+3. **Declare an explicit capability allowlist in `package.grace`:** set `caps: [...]` and `test_caps: [...]`, plus `ffi: .Deny` or `ffi: .SandboxWasm` (only use `ffi: .TrustedNative([...])` for audited libraries). Restrict direct dependencies with `Dep { ..., caps: [...], ffi: ... }` (omitted `Dep.ffi` defaults to `.Deny`); transitive dependencies fail closed (`caps: []`, `ffi: .Deny`) unless explicitly granted in `grants: [Grant { via: [...], caps: [...], ffi: ... }]` (see [guide-packages.md](guide-packages.md)). Without root `caps:` the root package does not constrain ambient effects; audit with `grace audit <file> --strict-ffi` and verify deps with `grace pkg verify`.
+4. **Attenuate ambient handlers:** prefer `with fs.scoped_dir(root, read_only)`, `with env.allow_keys([...])`, `with proc.allow_bins([...])`, and `with net.allow_hosts([...])`; nested frames intersect rather than escalate permissions.
+5. **Treat untrusted C libraries as privileged:** `extern (trusted: native)` bypasses Grace's memory safety. Keep them behind `extern (sandbox: wasm)` / `std.wasm_sandbox.WasmSandbox` where possible.
+6. **Keep platform expectations explicit:** direct `.o`/`.obj`/`.a`/`.lib` static linking works across ELF x64/ARM64, Mach-O ARM64/x64, and Windows PE x64/ARM64; `--emit shared` (`.so`) is Linux x86-64 only. Run `sh bootstrap/build.sh --verify` and `sh tools/ci_check.sh` as release gates (set `NO_COLOR=1` in CI pipelines that grep CLI output).
+
+A complete production manifest therefore declares `caps`, `ffi`, `arith: .Trap`, `hash: .Secure`, and explicit `caps`/`ffi` on every direct dependency:
+
+```grace
+Package {
+    name: "service"
+    version: "1.0.0"
+    entry: "src/main.grace"
+    caps: [.FsRead, .NetListen, .Clock]
+    ffi: .Deny
+    arith: .Trap
+    hash: .Secure
+    deps: {}
+}
+```
+
+Malformed manifests (unknown/duplicate fields, bad syntax) fail compilation with `error[manifest_parse]` instead of silently disabling checks. Verify the full gate locally with:
+
+```sh
+GRACE_CACHE_DIR="$PWD/build/cache" grace build src/main.grace --release -o build/app
+grace audit src/main.grace --strict-ffi --strict-prod
+grace pkg verify
+sh tools/security_baseline.sh
+```
+

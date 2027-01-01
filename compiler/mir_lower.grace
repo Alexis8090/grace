@@ -98,6 +98,7 @@ static mut ML_RT_HTTP_RESP_FREE: i64 = 0
 static mut ML_RT_HTTP_CRESP_FREE: i64 = 0
 static mut ML_RT_EVLOOP_FREE: i64 = 0
 static mut ML_RT_TRAP: i64 = 0
+static mut ML_RT_TRAP_AT: i64 = 0
 static mut ML_RT_ALLOC_STRUCT_SLOW: i64 = 0
 static mut ML_RT_ALLOC: i64 = 0
 static mut ML_RT_ARENA_PUSH: i64 = 0
@@ -235,7 +236,7 @@ static mut g_ml_fast_simd_lk: Vec[i64] = 0
 static mut g_ml_fast_ftag: Vec[i64] = 0
 static mut g_ml_fast_mth_fl: Vec[i64] = 0
 
-const MF_OWNED_STR_MTH: i64   = 1   // finish, get_str, at_str, get_path, to_str, tag, id, class, text, prop, to_json, to_html, join
+const MF_OWNED_STR_MTH: i64   = 1   // finish, get_str, at_str, get_path, to_str, to_str_lossy, tag, id, class, text, prop, to_json, to_html, join
 const MF_BOOL_MTH: i64        = 2   // is_empty, contains, starts_with, ends_with, has_prop, is_valid, is_match, has_key, has, ok, get_bool, test
 const MF_STR_OWNED_MTH: i64   = 4   // trim, to_ascii_lower, to_ascii_upper, to_lower, to_upper, slice, replace, replace_all, repeat, strip_prefix, strip_suffix, pad_left, pad_right
 const MF_NLL_SAFE_MOD: i64    = 8   // std.enc, std.crypto, std.crypto_pure, std.hash, std.fs, std.str, std.json, std.json_pure, std.bits, std.io, std.sort
@@ -302,6 +303,11 @@ static mut g_ml_fn_ret_is_ref: HashMap  = 0 // fn_sym -> 1 (scalar ref slot-poin
 static mut g_ml_fn_ret_borrowed: HashMap = 0 // fn_sym -> 1 (any NK_TY_REF return: non-owning)
 static mut g_ml_fn_take_mask: HashMap   = 0 // fn_sym -> bitmask of PM_TAKE params
 static mut g_ml_fn_take_str_mask: HashMap = 0 // fn_sym -> bitmask of PM_TAKE str params
+static mut g_ml_fn_take_opt_mask: HashMap = 0 // fn_sym -> bitmask of PM_TAKE `Option[str]` params the callee frees
+static mut g_ml_take_enum_fns: Vec[i64] = 0 // fn_syms with a PM_TAKE param that is not a str
+static mut g_ml_enum_ret_fns: Vec[i64]  = 0 // fn_syms returning an enum by value
+static mut g_ml_opt_str: HashMap        = 0 // en_sym -> 1 for enums stored as one nullable str pointer
+static mut g_ml_fn_own_opt: HashMap     = 0 // fn_sym -> 1 if the returned `Option[str]` owns its text
 static mut g_ml_take_self_mths: HashMap = 0 // raw method sym -> 1 if any impl has `take self`
 static mut g_ml_struct_is_copy: HashMap = 0 // st_sym -> 1 for `copy struct`
 static mut g_ml_fn_thunk_gid: HashMap   = 0 // fn_sym -> gid
@@ -428,6 +434,7 @@ fn ml_init_syms() {
     ML_RT_HTTP_CRESP_FREE = sym_intern_str("grace_http_cresp_free")
     ML_RT_EVLOOP_FREE = sym_intern_str("grace_evloop_free")
     ML_RT_TRAP = sym_intern_str("grace_trap")
+    ML_RT_TRAP_AT = sym_intern_str("grace_trap_at")
     ML_RT_ALLOC_STRUCT_SLOW = sym_intern_str("grace_alloc_struct_slow")
     ML_RT_ALLOC = sym_intern_str("grace_alloc")
     ML_RT_ARENA_PUSH = sym_intern_str("grace_arena_push")
@@ -644,6 +651,7 @@ fn ml_init_syms() {
     ml_reg_mfl("obj_get_str", MF_OWNED_STR_MTH)
     ml_reg_mfl("get_path", MF_OWNED_STR_MTH)
     ml_reg_mfl("to_str", MF_OWNED_STR_MTH)
+    ml_reg_mfl("to_str_lossy", MF_OWNED_STR_MTH)
     ml_reg_mfl("tag", MF_OWNED_STR_MTH)
     ml_reg_mfl("id", MF_OWNED_STR_MTH)
     ml_reg_mfl("class", MF_OWNED_STR_MTH)
@@ -836,6 +844,7 @@ pub struct MlCtx {
     fn_has_ens: i64,
     in_ens: i64,
     cur_fn_body: i64,
+    cur_loc_node: i64,
     last_block_node: i64,
     last_block_ftag: i64,
     fn_has_non_i64_loc: i64,
@@ -899,6 +908,7 @@ pub struct MlCtx {
     nll_sym: Vec[i64],
     nll_lu: Vec[i64],
     nll_pin: Vec[i64],
+    is_hold: Vec[i64], // (condition node, slot) pairs for `f() is .Some(s)`
 
     ro_oob_k: i64,
     ro_oob_m: i64,
@@ -1030,6 +1040,7 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         fn_has_ens: 0,
         in_ens: 0,
         cur_fn_body: -1,
+        cur_loc_node: -1,
         last_block_node: -1,
         last_block_ftag: FT_I64,
         fn_has_non_i64_loc: 0,
@@ -1085,6 +1096,7 @@ fn ml_ctx_new(is_par: i64) -> MlCtx {
         nll_sym: Vec[i64].with_capacity(64),
         nll_lu: Vec[i64].with_capacity(64),
         nll_pin: Vec[i64].with_capacity(64),
+        is_hold: Vec[i64].with_capacity(8),
         ro_oob_k: -1,
         ro_oob_m: -1,
         ro_ovf_k: -1,
@@ -1197,6 +1209,7 @@ fn ml_ctx_stub() -> MlCtx {
         fn_has_ens: 0,
         in_ens: 0,
         cur_fn_body: -1,
+        cur_loc_node: -1,
         last_block_node: -1,
         last_block_ftag: FT_I64,
         fn_has_non_i64_loc: 0,
@@ -1252,6 +1265,7 @@ fn ml_ctx_stub() -> MlCtx {
         nll_sym: Vec[i64].new(),
         nll_lu: Vec[i64].new(),
         nll_pin: Vec[i64].new(),
+        is_hold: Vec[i64].new(),
         ro_oob_k: -1,
         ro_oob_m: -1,
         ro_ovf_k: -1,
@@ -1598,6 +1612,11 @@ fn ml_init() {
         g_ml_fn_ret_borrowed.clear()
         g_ml_fn_take_mask.clear()
         g_ml_fn_take_str_mask.clear()
+        g_ml_fn_take_opt_mask.clear()
+        g_ml_take_enum_fns.clear()
+        g_ml_enum_ret_fns.clear()
+        g_ml_opt_str.clear()
+        g_ml_fn_own_opt.clear()
         g_ml_take_self_mths.clear()
         g_ml_struct_is_copy.clear()
         g_ml_fn_thunk_gid.clear()
@@ -1698,6 +1717,11 @@ fn ml_init() {
     g_ml_fn_ret_borrowed = HashMap.with_capacity(64)
     g_ml_fn_take_mask    = HashMap.with_capacity(64)
     g_ml_fn_take_str_mask = HashMap.with_capacity(32)
+    g_ml_fn_take_opt_mask = HashMap.with_capacity(16)
+    g_ml_take_enum_fns   = Vec[i64].with_capacity(32)
+    g_ml_enum_ret_fns    = Vec[i64].with_capacity(32)
+    g_ml_opt_str         = HashMap.with_capacity(8)
+    g_ml_fn_own_opt      = HashMap.with_capacity(16)
     g_ml_take_self_mths  = HashMap.with_capacity(32)
     g_ml_struct_is_copy  = HashMap.with_capacity(16)
     g_ml_fn_thunk_gid    = HashMap.with_capacity(64)
@@ -2345,11 +2369,18 @@ fn ml_emit_br_icmp(mut ml: MlCtx, mut m: MirMod, cc: i64, lhs: i64, rhs: i64, tr
     ml.terminated = 1
 }
 
-fn ml_emit_trap_ro(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64) {
-    if ml.terminated != 0 { return }
-    let kv = ml_emit_const_str_ro(mut ml, mut m, kro)
-    let mv = ml_emit_const_str_ro(mut ml, mut m, mro)
-    let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_TRAP, MT_VOID, kv, mv)
+fn ml_emit_trap_call(mut ml: MlCtx, mut m: MirMod, kv: i64, mv: i64, node: i64) {
+    var lv: i64 = -1
+    if node >= 0 {
+        let loc = ast_format_loc_ctx_ro(g_n_start[node])
+        if str.len(loc) > 0 { lv = mir_intern_str(mut m, loc) }
+    }
+    if lv >= 0 {
+        let loc_v = ml_emit_const_str_ro(mut ml, mut m, lv)
+        let _ = ml_emit_rt_call3(mut ml, mut m, ML_RT_TRAP_AT, MT_VOID, kv, mv, loc_v)
+    } else {
+        let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_TRAP, MT_VOID, kv, mv)
+    }
     let _ = mir_emit(mut m, ml.cur_bb, MOP_UNREACHABLE, MT_VOID, 0, -1, -1, -1, -1, 0)
     ml.terminated = 1
 }
@@ -2373,7 +2404,18 @@ fn ml_emit_trap_proof(mut ml: MlCtx, mut m: MirMod, msg: str) {
     ml_emit_trap(mut ml, mut m, "proof_violation", str.concat("the compiler proved this check cannot fail, but it did: ", msg))
 }
 
-fn ml_emit_trap_oob(mut ml: MlCtx, mut m: MirMod) {
+fn ml_emit_trap_ro_at(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64, node: i64) {
+    if ml.terminated != 0 { return }
+    let kv = ml_emit_const_str_ro(mut ml, mut m, kro)
+    let mv = ml_emit_const_str_ro(mut ml, mut m, mro)
+    ml_emit_trap_call(mut ml, mut m, kv, mv, node)
+}
+
+fn ml_emit_trap_ro(mut ml: MlCtx, mut m: MirMod, kro: i64, mro: i64) {
+    ml_emit_trap_ro_at(mut ml, mut m, kro, mro, -1)
+}
+
+fn ml_emit_trap_oob_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.proof_trap != 0 {
         ml_emit_trap_proof(mut ml, mut m, "index out of bounds")
@@ -2383,19 +2425,23 @@ fn ml_emit_trap_oob(mut ml: MlCtx, mut m: MirMod) {
         ml.ro_oob_k = mir_intern_str(mut m, "index_oob")
         ml.ro_oob_m = mir_intern_str(mut m, "index out of bounds")
     }
-    ml_emit_trap_ro(mut ml, mut m, ml.ro_oob_k, ml.ro_oob_m)
+    ml_emit_trap_ro_at(mut ml, mut m, ml.ro_oob_k, ml.ro_oob_m, node)
 }
 
-fn ml_emit_trap_ovf(mut ml: MlCtx, mut m: MirMod) {
+fn ml_emit_trap_oob(mut ml: MlCtx, mut m: MirMod) {
+    ml_emit_trap_oob_at(mut ml, mut m, -1)
+}
+
+fn ml_emit_trap_ovf_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.ro_ovf_k < 0 {
         ml.ro_ovf_k = mir_intern_str(mut m, "overflow")
         ml.ro_ovf_m = mir_intern_str(mut m, "integer overflow")
     }
-    ml_emit_trap_ro(mut ml, mut m, ml.ro_ovf_k, ml.ro_ovf_m)
+    ml_emit_trap_ro_at(mut ml, mut m, ml.ro_ovf_k, ml.ro_ovf_m, node)
 }
 
-fn ml_emit_trap_div0(mut ml: MlCtx, mut m: MirMod) {
+fn ml_emit_trap_div0_at(mut ml: MlCtx, mut m: MirMod, node: i64) {
     if ml.terminated != 0 { return }
     if ml.proof_trap != 0 {
         ml_emit_trap_proof(mut ml, mut m, "division by zero")
@@ -2405,16 +2451,18 @@ fn ml_emit_trap_div0(mut ml: MlCtx, mut m: MirMod) {
         ml.ro_div_k = mir_intern_str(mut m, "div_by_zero")
         ml.ro_div_m = mir_intern_str(mut m, "division by zero")
     }
-    ml_emit_trap_ro(mut ml, mut m, ml.ro_div_k, ml.ro_div_m)
+    ml_emit_trap_ro_at(mut ml, mut m, ml.ro_div_k, ml.ro_div_m, node)
 }
 
-fn ml_emit_trap(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str) {
+fn ml_emit_trap_at(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str, node: i64) {
     if ml.terminated != 0 { return }
     let kv = ml_const_str(mut ml, mut m, kind)
     let mv = ml_const_str(mut ml, mut m, msg)
-    let _ = ml_emit_rt_call2(mut ml, mut m, ML_RT_TRAP, MT_VOID, kv, mv)
-    let _ = mir_emit(mut m, ml.cur_bb, MOP_UNREACHABLE, MT_VOID, 0, -1, -1, -1, -1, 0)
-    ml.terminated = 1
+    ml_emit_trap_call(mut ml, mut m, kv, mv, node)
+}
+
+fn ml_emit_trap(mut ml: MlCtx, mut m: MirMod, kind: str, msg: str) {
+    ml_emit_trap_at(mut ml, mut m, kind, msg, -1)
 }
 
 // std.rt_alloc installs one block of state per Linux thread. Keep these
@@ -5288,6 +5336,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
                     let v0 = ast_child(ed, 0)
                     let v1 = ast_child(ed, 1)
                     if g_n_kind[v0] == NK_VARIANT && g_n_i0[v0] == 0 && g_n_kind[v1] == NK_VARIANT && g_n_i0[v1] == 1 && ast_clen(v1) >= 1 {
+                        if ml_opt_source(mut ml, g_n_i1[e]) != OSRC_NONE { ml.infer_owned = 1; return LK_OWNED_STR }
                         ml.infer_owned = 0
                         return ml_infer_type_node_kind(mut ml, g_n_i0[ast_child(v1, 0)])
                     }
@@ -5616,7 +5665,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
             return LK_SCALAR
         }
         if lk_is_bytes(rk) {
-            if msym == SYM_SLICE_STR || msym == SYM_TO_STR { ml.infer_owned = 1; return LK_OWNED_STR }
+            if msym == SYM_SLICE_STR || msym == SYM_TO_STR || msym == SYM_TO_STR_LOSSY { ml.infer_owned = 1; return LK_OWNED_STR }
             if msym == SYM_SLICE_COPY { ml.infer_owned = 1; return LK_BYTES }
             if msym == SYM_READ_F32_LE || msym == SYM_READ_F64_LE { ml.infer_owned = 0; return LK_FLOAT }
             if msym == SYM_SLICE_EQ || msym == SYM_SLICE_EQ_STR || msym == SYM_EQ || msym == SYM_IS_EMPTY {
@@ -5754,6 +5803,7 @@ pub fn ml_infer_expr_kind(mut ml: MlCtx, e: i64) -> i64 {
     if k == NK_MATCH {
         let na = ast_clen(e)
         if na > 0 {
+            if ml_match_owns_text(mut ml, e) { ml.infer_owned = 1; return LK_OWNED_STR }
             let scr: i64 = g_n_i0[e]
             let slk = ml_infer_expr_kind(mut ml, scr)
             let scr_owned = ml.infer_owned
@@ -5930,6 +5980,8 @@ fn ml_owned_result(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
         return false
     }
     if k == NK_INTERP_STR { return true }
+    if kind == LK_STR && k == NK_MATCH { return ml_match_yields_payload(e) && ml_syntax_owns_opt(mut ml, f, g_n_i0[e]) }
+    if kind == LK_STR && k == NK_BINARY && g_n_i0[e] == BOP_COALESCE { return ml_syntax_owns_opt(mut ml, f, g_n_i1[e]) }
     if k == NK_METHOD_CALL {
         let r: i64 = g_n_i0[e]
         let msym: i64 = g_n_sym0[e]
@@ -5954,7 +6006,7 @@ fn ml_owned_result(mut ml: MlCtx, f: i64, kind: i64, e: i64) -> bool {
         }
         if msym == SYM_SLICE_STR { return ml_bytes_param(mut ml, f, r) }
         if msym == SYM_FINISH || msym == SYM_GET_STR || msym == SYM_AT_STR ||
-            msym == SYM_TO_STR || msym == SYM_TRIM || msym == SYM_JOIN
+            msym == SYM_TO_STR || msym == SYM_TO_STR_LOSSY || msym == SYM_TRIM || msym == SYM_JOIN
         {
             return true
         }
@@ -5985,7 +6037,11 @@ fn ml_all_returns_owned(mut ml: MlCtx, f: i64, kind: i64, id: i64) -> bool {
         return ml_all_returns_owned(mut ml, f, kind, g_n_i0[id])
     }
     if k == NK_STMT_EXPR { return ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) }
-    if k == NK_STMT_LET || k == NK_STMT_VAR { return ml_all_returns_owned(mut ml, f, kind, g_n_i1[id]) }
+    if k == NK_STMT_LET || k == NK_STMT_VAR {
+        if ast_clen(id) > 0 && !ml_all_returns_owned(mut ml, f, kind, ast_child(id, 0)) { return false }
+        return ml_all_returns_owned(mut ml, f, kind, g_n_i1[id])
+    }
+    if k == NK_STMT_CHECK { return ml_all_returns_owned(mut ml, f, kind, g_n_i1[id]) }
     if k == NK_CATCH {
         return ml_all_returns_owned(mut ml, f, kind, g_n_i0[id]) && ml_all_returns_owned(mut ml, f, kind, g_n_i1[id])
     }
@@ -6665,7 +6721,7 @@ fn ml_narrow_int_checked(mut ml: MlCtx, mut m: MirMod, v0: i64, ft: i64) -> i64 
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_NE, narrowed, v, trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap_ovf(mut ml, mut m)
+        ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     narrowed
@@ -6689,7 +6745,7 @@ fn ml_emit_arith_op_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, 
             let ok_bb = mir_add_bb(mut m, ml.fid)
             ml_emit_br_icmp(mut ml, mut m, CC_NE, narrowed, raw, trap_bb, ok_bb)
             ml_switch_bb(mut ml, trap_bb)
-            ml_emit_trap_ovf(mut ml, mut m)
+            ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
             ml_switch_bb(mut ml, ok_bb)
         }
         return narrowed
@@ -6711,7 +6767,7 @@ fn ml_emit_arith_op_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, 
                 ml_emit_br_icmp(mut ml, mut m, CC_NE, hi, ml_const_i64(mut ml, mut m, 0), trap_bb, ok_bb)
             }
             ml_switch_bb(mut ml, trap_bb)
-            ml_emit_trap_ovf(mut ml, mut m)
+            ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
             ml_switch_bb(mut ml, ok_bb)
         }
         return out
@@ -6724,7 +6780,7 @@ fn ml_emit_arith_op_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64, 
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br(mut ml, mut m, ovf, trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap_ovf(mut ml, mut m)
+        ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     let out = mir_new_vreg(mut m, MT_I64)
@@ -6798,7 +6854,7 @@ fn ml_emit_div_or_mod_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_EQ, r, z, trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap_div0(mut ml, mut m)
+        ml_emit_trap_div0_at(mut ml, mut m, ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     if !ml_ftag_is_unsigned(ft) {
@@ -6818,7 +6874,7 @@ fn ml_emit_div_or_mod_ft(mut ml: MlCtx, mut m: MirMod, op: i64, l0: i64, r0: i64
             ml_emit_br_icmp(mut ml, mut m, CC_EQ, l, ml_const_i64(mut ml, mut m, type_min), ovf_bb, do_div_bb)
             if checked {
                 ml_switch_bb(mut ml, ovf_bb)
-                ml_emit_trap_ovf(mut ml, mut m)
+                ml_emit_trap_ovf_at(mut ml, mut m, ml.cur_loc_node)
                 ml_switch_bb(mut ml, do_div_bb)
                 let out = mir_new_vreg(mut m, MT_I64)
                 let mop = if op == BOP_MOD { MOP_SREM } else { MOP_SDIV }
@@ -6907,7 +6963,7 @@ fn ml_emit_compound_op_ft(mut ml: MlCtx, mut m: MirMod, aop: i64, cur: i64, rhs:
         let ok_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_UGE, r, ml_const_i64(mut ml, mut m, width), trap_bb, ok_bb)
         ml_switch_bb(mut ml, trap_bb)
-        ml_emit_trap(mut ml, mut m, "overflow", "shift overflow")
+        ml_emit_trap_at(mut ml, mut m, "overflow", "shift overflow", ml.cur_loc_node)
         ml_switch_bb(mut ml, ok_bb)
     }
     var mop = MOP_AND
@@ -7906,6 +7962,29 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
         return ml_const_i64(mut ml, mut m, 0)
     }
 
+    // `__rt.cli_term_is_tty()` and `__rt.cli_term_color_enabled()` probe stdout
+    // (fd 1) with the platform's real isatty equivalent (matching `std.cli` docs).
+    // `TERM` alone must never make piped output look interactive.
+    if str.eq(mth, "cli_term_is_tty") || str.eq(mth, "cli_term_color_enabled") {
+        let tty_rty = ml_lk_to_mty(rt_return_kind(mth))
+        let tty_sym = if str.eq(mth, "cli_term_is_tty") { "grace_term_is_tty" } else { "grace_term_color_enabled" }
+        ml.tmp_args.clear()
+        ml.tmp_args.push(ml_const_i64(mut ml, mut m, 1))
+        return ml_emit_rt_call(mut ml, mut m, tty_sym, tty_rty, ml.tmp_args)
+    }
+    if str.eq(mth, "cli_ansi_wrap") && av.len() >= 2 {
+        ml.tmp_args.clear()
+        ml.tmp_args.push(ml_const_i64(mut ml, mut m, 1))
+        let enabled = ml_emit_rt_call(
+            mut ml, mut m, "grace_term_color_enabled", ml_lk_to_mty(LK_BOOL), ml.tmp_args,
+        )
+        ml.tmp_args.clear()
+        ml.tmp_args.push(av[0])
+        ml.tmp_args.push(av[1])
+        ml.tmp_args.push(enabled)
+        return ml_emit_rt_call(mut ml, mut m, "grace_ansi_wrap", ml_lk_to_mty(LK_STR), ml.tmp_args)
+    }
+
     // General `__rt.<name>(...)` -> resolves to `grace_<name>` in MirMod (or ext sym)!
     let rtk = rt_return_kind(mth)
     let rty = ml_lk_to_mty(rtk)
@@ -7917,10 +7996,7 @@ fn ml_emit_rt_intrinsic(mut ml: MlCtx, mut m: MirMod, mth: str, av: Vec[i64]) ->
     else if str.eq(mth, "net_unix_connect") { sym = "grace_net_unix_connect_raw" }
     else if str.eq(mth, "net_tcp_listen") { sym = "grace_net_tcp_listen_raw" }
     else if str.eq(mth, "net_tcp_accept") { sym = "grace_net_tcp_accept_raw" }
-    else if str.eq(mth, "cli_term_is_tty") { sym = "grace_term_is_tty" }
     else if str.eq(mth, "cli_term_width") { sym = "grace_term_width" }
-    else if str.eq(mth, "cli_term_color_enabled") { sym = "grace_term_color_enabled" }
-    else if str.eq(mth, "cli_ansi_wrap") { sym = "grace_ansi_wrap" }
     else if str.eq(mth, "cli_ansi_strip") { sym = "grace_ansi_strip" }
     else if str.eq(mth, "regex_is_match") { sym = "grace_re_is_match" }
     else if str.eq(mth, "regex_find") { sym = "grace_re_find" }
@@ -8363,7 +8439,7 @@ fn ml_emit_index_addr(mut ml: MlCtx, mut m: MirMod, id: i64, base: i64, index: i
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, lv, ok_bb, oob_bb)
         ml_switch_bb(mut ml, oob_bb)
-        ml_emit_trap_oob(mut ml, mut m)
+        ml_emit_trap_oob_at(mut ml, mut m, id)
         ml_switch_bb(mut ml, ok_bb)
     }
 
@@ -8389,7 +8465,7 @@ fn ml_emit_flat_vec_elem_ptr(mut ml: MlCtx, mut m: MirMod, id: i64, base: i64, i
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, lv, ok_bb, oob_bb)
         ml_switch_bb(mut ml, oob_bb)
-        ml_emit_trap_oob(mut ml, mut m)
+        ml_emit_trap_oob_at(mut ml, mut m, id)
         ml_switch_bb(mut ml, ok_bb)
     }
 
@@ -8956,7 +9032,7 @@ fn ml_emit_instance_stdlib_sym(mut ml: MlCtx, mut m: MirMod, rk: i64, rv: i64, m
         }
         ml_prep_inst_args(mut ml, vp, av)
         let rsym = ml_inst_rt_sym(mut ml, LK_BYTES, "grace_bytes_", msym)
-        if msym == SYM_SLICE_STR || msym == SYM_TO_STR || msym == SYM_SLICE_COPY {
+        if msym == SYM_SLICE_STR || msym == SYM_TO_STR || msym == SYM_TO_STR_LOSSY || msym == SYM_SLICE_COPY {
             return ml_emit_rt_call_sym(mut ml, mut m, rsym, MT_PTR, ml.tmp_args)
         }
         if (ml_mth_fl(msym) & MF_BYTES_I64_MTH) != 0 {
@@ -9201,6 +9277,10 @@ fn ml_emit_enum_construct_sym(mut ml: MlCtx, mut m: MirMod, en_sym: i64, vidx: i
         if ml.terminated != 0 { return ml_const_i64(mut ml, mut m, 0) }
         if has_drop && a0 >= 0 && g_n_kind[a0] == NK_PATH {
             ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[a0])
+        }
+        // The caller frees what this function returns, so it cannot be shared text
+        if g_ml_opt_str.contains(en_sym) && g_ml_fn_own_opt.contains(ml.fn_sym) && !ml_owned_payload(mut ml, a0) {
+            return ml_ensure_ty(mut ml, mut m, ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, ml_ensure_ty(mut ml, mut m, av, MT_PTR)), MT_I64)
         }
         return av
     }
@@ -9738,9 +9818,19 @@ fn ml_emit_fn_ref_closure_sym(mut ml: MlCtx, mut m: MirMod, ms: i64) -> i64 {
         var i: i64 = 0
         while i < np {
             let av = mir_new_vreg(mut m, MT_I64)
-            let _ = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_I64, 0, av, -1, -1, -1, i + 1)
+            ml.alloca_anchor = mir_emit(mut m, ml.cur_bb, MOP_ARG, MT_I64, 0, av, -1, -1, -1, i + 1)
             let pty = ml_fn_param_mty_at_sym(ms, i)
             cargs.push(ml_ensure_ty(mut ml, mut m, av, pty))
+            i += 1
+        }
+        // The callee frees text it takes, and callers of a function value
+        // cannot know that, so give it a copy.
+        let ts = g_ml_fn_take_str_mask.get_or(ms, 0)
+        let to = g_ml_fn_take_opt_mask.get_or(ms, 0)
+        i = 0
+        while i < np && i < 62 {
+            if ((ts >> i) & 1) != 0 { cargs[i] = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, cargs[i]) }
+            else if ((to >> i) & 1) != 0 { cargs[i] = ml_ensure_ty(mut ml, mut m, ml_dup_opt_str(mut ml, mut m, cargs[i]), ml_fn_param_mty_at_sym(ms, i)) }
             i += 1
         }
         let target_fid = ml_queue_fn_sym(mut ml, mut m, ms)
@@ -10234,7 +10324,7 @@ fn ml_emit_inline_arr_elem_ptr(mut ml: MlCtx, mut m: MirMod, e: i64, base_e: i64
         let oob_bb = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, ml_const_i64(mut ml, mut m, alen), ok_bb, oob_bb)
         ml_switch_bb(mut ml, oob_bb)
-        ml_emit_trap_oob(mut ml, mut m)
+        ml_emit_trap_oob_at(mut ml, mut m, e)
         ml_switch_bb(mut ml, ok_bb)
     }
     let ep = mir_new_vreg(mut m, MT_PTR)
@@ -11421,6 +11511,8 @@ fn ml_declare_fn(mut ml: MlCtx, f: i64, owner_sym: i64) {
     if cfn_mask != 0 { g_ml_fn_cfn_mask.insert(sym, cfn_mask) }
     if take_mask != 0 { g_ml_fn_take_mask.insert(sym, take_mask) }
     if take_str_mask != 0 { g_ml_fn_take_str_mask.insert(sym, take_str_mask) }
+    if take_mask != take_str_mask && (fflags & (FN_EXTERN | FN_C_ABI)) == 0 { g_ml_take_enum_fns.push(sym) }
+    if !external && rst < 0 && !g_ml_fn_ret_borrowed.contains(sym) { g_ml_enum_ret_fns.push(sym) }
     g_ml_fn_param_count.insert(sym, np)
     if np > 0 { g_ml_fn_pmty_off.insert(sym, pmty_start) }
     if (fflags & (FN_EXTERN | FN_C_ABI)) != 0 {
@@ -11806,9 +11898,29 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
     }
     // Resolve wrappers independently of import order. Only promote a return
     // once every path is known to yield a newly allocated string.
+    ml_collect_opt_str(mut ml)
+    let saved_fn_sym = ml.fn_sym
     var changed = true
     while changed {
         changed = false
+        if g_ml_opt_str.len() > 0 {
+            i = 0
+            while i < g_ml_enum_ret_fns.len() {
+                let sym: i64 = g_ml_enum_ret_fns[i]
+                if !g_ml_fn_own_opt.contains(sym) && g_ml_opt_str.contains(0 - g_ml_fn_ret_stype.get_or(sym, 0)) {
+                    let f = g_ml_defined_fns.get_or(sym, -1)
+                    if f >= 0 {
+                        ml.cur_mod = g_n_mod[f]
+                        ml.fn_sym = sym
+                        if ml_fn_returns_owned_opt(mut ml, f) {
+                            g_ml_fn_own_opt.insert(sym, 1)
+                            changed = true
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
         i = g_ml_str_fns.len()
         while i > 0 {
             i -= 1
@@ -11816,6 +11928,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             if g_ml_fn_ret_kind.get_or(sym, LK_SCALAR) == LK_STR {
                 let f = g_ml_defined_fns.get_or(sym, -1)
                 ml.cur_mod = g_n_mod[f]
+                ml.fn_sym = sym
                 if ml_fn_returns_owned_str(mut ml, f) {
                     g_ml_fn_ret_kind.insert(sym, LK_OWNED_STR)
                     changed = true
@@ -11823,6 +11936,7 @@ fn ml_prescan(mut ml: MlCtx, root: i64) {
             }
         }
     }
+    ml.fn_sym = saved_fn_sym
     ml_prescan_synth_drops(mut ml, root)
 }
 
@@ -12849,7 +12963,9 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
                 ml_store_slot(mut ml, mut m, slot, mt, sub, pv)
                 ml_loc_push_all_sym(mut ml, psym, slot, kind, mt, sub, st, ml_encode_tuple_type_kinds(mut ml, ty), pve, refslot)
                 let is_drop_self = g_n_i2[p] != 0 && !test_body && g_n_sym0[f] == SYM_DROP
-                if is_take_p && !is_drop_self && !ml_ret_var_has(mut ml, psym) {
+                if is_take_p && !test_body && j < 62 && ((g_ml_fn_take_opt_mask.get_or(ml.fn_sym, 0) >> j) & 1) != 0 {
+                    ml_drop_push_ex(mut ml, psym, LK_OWNED_STR, slot, 0, -1, 1)
+                } else if is_take_p && !is_drop_self && !ml_ret_var_has(mut ml, psym) {
                     let sdrop = if st > 0 { ml_struct_drop_sym_id(mut ml, st) } else { 0 }
                     let edrop = if st < 0 { ml_enum_drop_sym_id(0 - st) } else { 0 }
                     if sdrop > 0 {
@@ -12912,9 +13028,9 @@ fn ml_lower_body(mut ml: MlCtx, mut m: MirMod, fid: i64, f: i64, root: i64) {
                         let fail_bb = mir_add_bb(mut m, ml.fid)
                         ml_emit_br(mut ml, mut m, cond, ok_bb, fail_bb)
                         ml_switch_bb(mut ml, fail_bb)
-                        let msg = str.concat("precondition failed in `", str.concat(ast_str0(f), str.concat("` at ", ast_format_loc_ro(g_n_start[ch]))))
-                        if need_rt_req { ml_emit_trap(mut ml, mut m, "precondition_failed", msg) }
-                        else { ml_emit_trap_proof(mut ml, mut m, msg) }
+                        let msg = str.concat("precondition failed in `", str.concat(ast_str0(f), "`"))
+                        if need_rt_req { ml_emit_trap_at(mut ml, mut m, "precondition_failed", msg, ch) }
+                        else { ml_emit_trap_proof(mut ml, mut m, str.concat(msg, str.concat(" at ", ast_format_loc_ro(g_n_start[ch])))) }
                         ml_switch_bb(mut ml, ok_bb)
                     }
                 }
@@ -13053,7 +13169,7 @@ fn ml_nll_expr_may_drop(mut ml: MlCtx, e: i64) -> bool {
         return false
     }
     if k == NK_IF { return true }
-    if k == NK_BINARY { return g_n_i0[e] == BOP_ADD }
+    if k == NK_BINARY { return g_n_i0[e] == BOP_ADD || g_n_i0[e] == BOP_COALESCE }
     if k == NK_UNARY { return g_n_i0[e] == UOP_TAKE }
     if k == NK_INDEX {
         let casym = ml_resolve_const_arr_sym(mut ml, g_n_i0[e])
@@ -13690,10 +13806,17 @@ fn ml_infer_vec_velem_from_pushes(mut ml: MlCtx, node: i64, var_sym: i64) -> i64
 
 fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64, nll_base: i64, nll_end: i64) {
     if s < 0 || ml.terminated != 0 { return }
+    let prev_loc = ml.cur_loc_node
+    ml.cur_loc_node = s
+    ml_emit_stmt_nll_inner(mut ml, mut m, s, dm, stmt_idx, nll_base, nll_end)
+    ml.cur_loc_node = prev_loc
+}
+
+fn ml_emit_stmt_nll_inner(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64, nll_base: i64, nll_end: i64) {
     let k = g_n_kind[s]
     let a = g_n_i0[s]
     let b = g_n_i1[s]
-    if k == NK_STMT_EXPR { let _ = ml_emit_expr(mut ml, mut m, a); return }
+    if k == NK_STMT_EXPR { ml_emit_discarded(mut ml, mut m, a); return }
     if k == NK_STMT_DEFER { ml_defer_push(mut ml, a, b & 1); return }
     if k == NK_STMT_CHECK || k == NK_STMT_ASSERT {
         let cond = ml_emit_expr(mut ml, mut m, a)
@@ -13707,9 +13830,9 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
             ml_emit_jmp(mut ml, mut m, ok)
         } else {
             let msg = if b >= 0 && g_n_kind[b] == NK_LIT_STR { ast_str0(b) } else {
-                str.concat("assertion failed at ", ast_format_loc_ro(g_n_start[s]))
+                "assertion failed"
             }
-            ml_emit_trap(mut ml, mut m, "assertion_failed", msg)
+            ml_emit_trap_at(mut ml, mut m, "assertion_failed", msg, s)
         }
         ml_switch_bb(mut ml, ok)
         return
@@ -13740,6 +13863,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
                 di -= 1
             }
         }
+        let opt_src = ml_opt_source(mut ml, b)
         let sv = ml_emit_expr(mut ml, mut m, b)
         if ml.terminated != 0 { return }
         var scr_tmp_slot: i64 = -1
@@ -13759,7 +13883,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
         }
         let _ = ml_emit_expr(mut ml, mut m, else_blk)
         if ml.terminated == 0 {
-            ml_emit_trap(mut ml, mut m, "unreachable", "let-else block fell through")
+            ml_emit_trap_at(mut ml, mut m, "unreachable", "let-else block fell through", s)
         }
         // Resume in `ok_bb` with all pattern bindings live in enclosing block
         ml_switch_bb(mut ml, ok_bb)
@@ -13811,6 +13935,13 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
                 ml_emit_drop_one_sym(mut ml, mut m, LK_ENUM_DROP, scr_tmp_slot, scr_edrop)
             }
         }
+        if opt_src == OSRC_TEMP {
+            let pb = ml_opt_pat_binding(pat)
+            if pb == 0 { ml_free_opt_str(mut ml, mut m, sv) }
+            else if pb > 0 && !ml_ret_var_has(mut ml, pb) && !ml_may_keep(mut ml, ml.cur_fn_body, pb, 0, false, false) {
+                ml_drop_push_ex(mut ml, pb, LK_OWNED_STR, ml.loc_slot[ml_loc_find_sym(mut ml, pb)], 0, -1, 1)
+            }
+        }
         return
     }
     var tk = ml_encode_tuple_type_kinds(mut ml, a)
@@ -13820,7 +13951,7 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
         if ml.terminated == 0 { ml_bind_pat(mut ml, mut m, pat, v, tk) }
         return
     }
-    if nsym <= 0 || nsym == SYM_UNDERSCORE { let _ = ml_emit_expr(mut ml, mut m, b); return }
+    if nsym <= 0 || nsym == SYM_UNDERSCORE { ml_emit_discarded(mut ml, mut m, b); return }
     let by_ref = g_n_i2[s] != 0 || (a >= 0 && g_n_kind[a] == NK_TY_REF)
     var ve = ml_velem_from_type_in(mut ml, a, ml.cur_mod)
     if ve == 0 && a < 0 {
@@ -13966,7 +14097,9 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
     let drop_fn = if need_drop { ml_struct_drop_sym_id(mut ml, st) } else { 0 }
     let edrop_fn = if need_drop && drop_fn == 0 { ml_enum_drop_sym_id(en) } else { 0 }
     let drop_builtin = if need_drop && drop_fn == 0 && edrop_fn == 0 { ml_drop_sym_id(kind) } else { 0 }
-    let will_drop = drop_fn > 0 || edrop_fn > 0 || drop_builtin > 0
+    let opt_drop = k == NK_STMT_LET && !by_ref && g_ml_opt_str.contains(en) && ml_opt_source(mut ml, b) == OSRC_TEMP &&
+        !ml_ret_var_has(mut ml, nsym) && !ml_may_keep(mut ml, ml.cur_fn_body, nsym, en, false, false)
+    let will_drop = drop_fn > 0 || edrop_fn > 0 || drop_builtin > 0 || opt_drop
     if k == NK_STMT_LET && !by_ref && sub != ML_PAIR && !will_drop {
         let ssa_v = ml_ensure_ty(mut ml, mut m, v, mt)
         ml_loc_push_all_sym(mut ml, nsym, ssa_v, kind, mt, sub, loc_tag, tk, ve, 2)
@@ -13994,7 +14127,9 @@ fn ml_emit_stmt_nll(mut ml: MlCtx, mut m: MirMod, s: i64, dm: i64, stmt_idx: i64
         let ns = ml_nll_lookup_slot(mut ml, nsym, nll_base, nll_end)
         let lu = if ns >= 0 { ml.nll_lu[ns] } else { -1 }
         let pin = if pin_take != 0 { 1 } else if ns >= 0 { ml.nll_pin[ns] } else { 1 }
-        if drop_fn > 0 {
+        if opt_drop {
+            ml_drop_push_ex(mut ml, nsym, LK_OWNED_STR, slot, 0, -1, 1)
+        } else if drop_fn > 0 {
             ml_drop_push_ex(mut ml, nsym, LK_STRUCT_DROP, slot, drop_fn, lu, pin)
         } else if edrop_fn > 0 {
             ml_drop_push_ex(mut ml, nsym, LK_ENUM_DROP, slot, edrop_fn, lu, pin)
@@ -14018,6 +14153,8 @@ fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
     let ty = if want_ref { MT_PTR } else { ml_lk_to_mty(kind) }
     let sub = if want_ref { 0 } else { ml_lk_to_vsub(kind) }
     let slot = ml_value_slot(mut ml, mut m, ty, sub)
+    let dm = ml.drop_kind.len()
+    ml_hold_is_temps(mut ml, mut m, g_n_i0[e], g_n_i0[e], g_n_i1[e])
     ml_emit_condition(mut ml, mut m, g_n_i0[e], yes, no)
     ml_switch_bb(mut ml, yes)
     let y = if want_ref { ml_emit_ref_expr(mut ml, mut m, g_n_i1[e]) } else { ml_emit_expr(mut ml, mut m, g_n_i1[e]) }
@@ -14038,8 +14175,10 @@ fn ml_emit_if(mut ml: MlCtx, mut m: MirMod, e: i64, want_ref: bool) -> i64 {
     }
     ml_store_slot(mut ml, mut m, slot, ty, sub, n)
     ml_emit_jmp(mut ml, mut m, join_bb)
-    if !yes_live && !no_live { return -1 }
+    if !yes_live && !no_live { ml_drop_truncate(mut ml, dm); return -1 }
     ml_switch_bb(mut ml, join_bb)
+    ml_emit_drops_from_sym(mut ml, mut m, dm, 0)
+    ml_drop_truncate(mut ml, dm)
     ml_load_slot(mut ml, mut m, slot, ty, sub)
 }
 
@@ -14083,6 +14222,7 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let step = if k == NK_FOR { mir_add_bb(mut m, ml.fid) } else { head }
     let res = ml_alloc_slot(mut ml, mut m, 8, 8)
     ml_store_slot(mut ml, mut m, res, MT_I64, 0, ml_const_i64(mut ml, mut m, 0))
+    let loop_dm = ml.drop_kind.len()
     var ctr = -1
     var limit = -1
     var incl = false
@@ -14156,8 +14296,11 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
                         ml.loop_rmty.push(MT_I64)
                         ml.loop_broke.push(0)
                         ml.loop_cont_hit.push(0)
-                        ml.loop_dmark.push(ml.drop_kind.len())
+                        ml.loop_dmark.push(loop_dm)
                         ml.loop_defmark.push(ml.defer_expr.len())
+                        if g_ml_opt_str.contains(en_sym) && g_ml_fn_own_opt.contains(next_fn) && !ml_may_keep(mut ml, g_n_i1[e], g_n_sym0[e], 0, false, false) {
+                            ml_drop_push_ex(mut ml, 0, LK_OWNED_STR, elem_slot, 0, -1, 1)
+                        }
                         let _ = ml_emit_expr(mut ml, mut m, g_n_i1[e])
                         let _ = ml.loop_cont.pop()
                         let _ = ml.loop_exit.pop()
@@ -14169,6 +14312,8 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
                         let _ = ml.loop_defmark.pop()
                         ml_loc_truncate(mut ml, lm)
                         let falls_it = ml.terminated == 0
+                        if falls_it { ml_emit_drops_from_sym(mut ml, mut m, loop_dm, 0) }
+                        ml_drop_truncate(mut ml, loop_dm)
                         ml_emit_jmp(mut ml, mut m, step)
                         if falls_it || continued_it != 0 {
                             ml_switch_bb(mut ml, step)
@@ -14204,7 +14349,7 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
         let tr_b = mir_add_bb(mut m, ml.fid)
         ml_emit_br_icmp(mut ml, mut m, CC_SLE, nxt_st, ml_const_i64(mut ml, mut m, ml.budget_steps_limit), ok_b, tr_b)
         ml_switch_bb(mut ml, tr_b)
-        ml_emit_trap(mut ml, mut m, "budget_exceeded", "loop exceeded @budget(max_steps) limit")
+        ml_emit_trap_at(mut ml, mut m, "budget_exceeded", "loop exceeded @budget(max_steps) limit", e)
         ml_switch_bb(mut ml, ok_b)
     }
     if k == NK_FOR {
@@ -14216,7 +14361,10 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
             ml_bind_element(mut ml, mut m, it, collection, ck, v, g_n_sym0[e])
         }
     } else {
-        if k == NK_WHILE { ml_emit_condition(mut ml, mut m, it, body, exit) }
+        if k == NK_WHILE {
+            ml_hold_is_temps(mut ml, mut m, it, it, g_n_i1[e])
+            ml_emit_condition(mut ml, mut m, it, body, exit)
+        }
         else { ml_emit_jmp(mut ml, mut m, body) }
         ml_switch_bb(mut ml, body)
     }
@@ -14226,7 +14374,7 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     ml.loop_rmty.push(MT_I64)
     ml.loop_broke.push(0)
     ml.loop_cont_hit.push(0)
-    ml.loop_dmark.push(ml.drop_kind.len())
+    ml.loop_dmark.push(loop_dm)
     ml.loop_defmark.push(ml.defer_expr.len())
     let _ = ml_emit_expr(mut ml, mut m, if k == NK_LOOP { it } else { g_n_i1[e] })
     let _ = ml.loop_cont.pop()
@@ -14239,6 +14387,7 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let _ = ml.loop_defmark.pop()
     ml_loc_truncate(mut ml, lm)
     let falls = ml.terminated == 0
+    if falls { ml_emit_drops_from_sym(mut ml, mut m, loop_dm, 0) }
     ml_emit_jmp(mut ml, mut m, step)
     if k == NK_FOR && (falls || continued != 0) {
         ml_switch_bb(mut ml, step)
@@ -14254,6 +14403,9 @@ fn ml_emit_loop(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     }
     if k == NK_LOOP && broke == 0 { return -1 }
     ml_switch_bb(mut ml, exit)
+    // A false condition leaves with its options still held
+    ml_emit_drops_from_sym(mut ml, mut m, loop_dm, 0)
+    ml_drop_truncate(mut ml, loop_dm)
     if k == NK_FOR && g_ast_for_take.len() > 0 && g_ast_for_take.contains(e) && collection >= 0 && lk_is_any_vec(ck) {
         let _ = ml_emit_rt_call1(mut ml, mut m, ML_RT_VEC_CLEAR, MT_VOID, ml_ensure_ty(mut ml, mut m, collection, MT_PTR))
     }
@@ -14320,6 +14472,7 @@ fn ml_push_args_rmask(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64,
     let rmask = (if sym > 0 { g_ml_fn_ref_mask.get_or(sym, 0) } else { 0 }) | extra_rmask
     let tmask = if sym > 0 { g_ml_fn_take_mask.get_or(sym, 0) } else { 0 }
     let tsmask = if sym > 0 { g_ml_fn_take_str_mask.get_or(sym, 0) } else { 0 }
+    let tomask = if sym > 0 { g_ml_fn_take_opt_mask.get_or(sym, 0) } else { 0 }
     if recv >= 0 { ml.arg_stk.push(recv) }
     var i = 0
     while i < cl && ml.terminated == 0 {
@@ -14328,7 +14481,7 @@ fn ml_push_args_rmask(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64,
         let idx = ml.arg_stk.len() - mark
         let is_take = g_n_i1[anode] == PM_TAKE || (idx < 62 && ((tmask >> idx) & 1) != 0)
         let is_take_str = is_take && idx < 62 && ((tsmask >> idx) & 1) != 0
-        let take_field = is_take && !is_take_str && !(idx < 62 && ((rmask >> idx) & 1) != 0) &&
+        let take_field = is_take && !is_take_str && !(idx < 62 && ((tomask >> idx) & 1) != 0) && !(idx < 62 && ((rmask >> idx) & 1) != 0) &&
             arg >= 0 && g_n_kind[arg] == NK_FIELD_ACCESS
         var av = if take_field {
             ml_emit_take_field(mut ml, mut m, arg)
@@ -14353,6 +14506,8 @@ fn ml_push_args_rmask(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64,
                 if !is_owned_str {
                     av = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, av)
                 }
+            } else if idx < 62 && ((tomask >> idx) & 1) != 0 {
+                av = ml_give_opt_str(mut ml, mut m, inner, av)
             } else if inner >= 0 && g_n_kind[inner] == NK_PATH {
                 ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[inner])
             }
@@ -14440,12 +14595,15 @@ fn ml_direct_sym(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64, tail
             if mks == SYM_MOD_STD_STR {
                 ml_release_text_args_stk(mut ml, mut m, e, mark)
             }
+            ml_release_opt_args(mut ml, mut m, e, sym, recv, mark)
             ml.arg_stk.set_len(mark)
             return result
         }
         ml_load_call_args(mut ml, mark, end)
+        let result = ml_emit_direct_fn_call_sym(mut ml, mut m, sym, ml.call_args)
+        ml_release_opt_args(mut ml, mut m, e, sym, recv, mark)
         ml.arg_stk.set_len(mark)
-        return ml_emit_direct_fn_call_sym(mut ml, mut m, sym, ml.call_args)
+        return result
     }
     let fid = ml_queue_fn_sym(mut ml, mut m, sym)
     if fid == -1 { ml.arg_stk.set_len(mark); return ml_error(mut ml, mut m, e, "tail call requires a Grace function") }
@@ -14801,7 +14959,9 @@ fn ml_method(mut ml: MlCtx, mut m: MirMod, e: i64, tail: bool) -> i64 {
     if rbase > 0 {
         let sym = g_ml_impl_mth.get_or(ml_pack2(rbase, msym), 0)
         if sym > 0 && g_ml_defined_fns.contains(sym) {
-            if (g_ml_fn_take_mask.get_or(sym, 0) & 1) != 0 {
+            if (g_ml_fn_take_opt_mask.get_or(sym, 0) & 1) != 0 {
+                rv = ml_give_opt_str(mut ml, mut m, if rkind == NK_UNARY && g_n_i0[r] == UOP_TAKE { g_n_i1[r] } else { r }, rv)
+            } else if (g_ml_fn_take_mask.get_or(sym, 0) & 1) != 0 {
                 let r_unw = if rkind == NK_UNARY && g_n_i0[r] == UOP_TAKE { g_n_i1[r] } else { r }
                 if r_unw >= 0 && g_n_kind[r_unw] == NK_PATH {
                     ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[r_unw])
@@ -15548,6 +15708,8 @@ fn ml_emit_condition(mut ml: MlCtx, mut m: MirMod, cond: i64, yes: i64, no: i64)
         let sve = ml_infer_expr_velem(mut ml, scr)
         let v = ml_emit_expr(mut ml, mut m, scr)
         if ml.terminated != 0 { return }
+        let hold = ml_is_hold_slot(ml, cond)
+        if hold >= 0 { ml_store_slot(mut ml, mut m, hold, MT_PTR, 0, ml_ensure_ty(mut ml, mut m, v, MT_PTR)) }
         ml_pat_test_ex(mut ml, mut m, g_n_i1[cond], v, lk, tk, sst, sve, yes, no, ml.loc_kind.len())
     } else {
         let v = ml_emit_expr(mut ml, mut m, cond)
@@ -15692,8 +15854,755 @@ fn ml_expr_escapes_sym(ml: MlCtx, e: i64, sym: i64, tail_escapes: bool) -> bool 
     false
 }
 
+// ===========================================================================
+// Owned `Option[str]` (and any enum shaped like it)
+//
+// Such an enum is the bare string pointer, with 0 for the empty variant, so an
+// owned one is freed exactly like an owned string. Payloads are often literals
+// or borrowed text, though, so ownership has to be proved, as it is for `str`:
+//   - a function returns an owned option if every return builds one (payloads
+//     that are not fresh strings are copied) or forwards a call that does;
+//   - whoever receives one frees it, or hands the payload on if it escapes;
+//   - anything that cannot be proved is left alone and never freed.
+// ===========================================================================
+
+const OPT_BAD: i64   = 1 // not provably owned
+const OPT_OWNED: i64 = 2 // holds a string nothing else refers to
+const OPT_DUP: i64   = 4 // built here from text that would have to be copied
+
+const OSRC_NONE: i64  = 0
+const OSRC_TEMP: i64  = 1 // an owned temporary
+const OSRC_LOCAL: i64 = 2 // a local that frees its option at scope end
+
+fn ml_abs_tag(t: i64) -> i64 {
+    if t < 0 { 0 - t } else { t }
+}
+
+fn ml_free_opt_str(mut ml: MlCtx, mut m: MirMod, v: i64) {
+    ml_emit_drop_ptr_val_sym(mut ml, mut m, v, ML_RT_STR_FREE, 0)
+}
+
+// Copies the payload of an option, keeping the empty variant empty.
+fn ml_dup_opt_str(mut ml: MlCtx, mut m: MirMod, v: i64) -> i64 {
+    let p = ml_ensure_ty(mut ml, mut m, v, MT_PTR)
+    let slot = ml_value_slot(mut ml, mut m, MT_PTR, 0)
+    ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, p)
+    let some_bb = mir_add_bb(mut m, ml.fid)
+    let end_bb = mir_add_bb(mut m, ml.fid)
+    ml_emit_br_icmp(mut ml, mut m, CC_NE, p, ml_const_i64(mut ml, mut m, 0), some_bb, end_bb)
+    ml_switch_bb(mut ml, some_bb)
+    ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, p))
+    ml_emit_jmp(mut ml, mut m, end_bb)
+    ml_switch_bb(mut ml, end_bb)
+    ml_load_slot(mut ml, mut m, slot, MT_PTR, 0)
+}
+
+// The option type whose variant `e` names, or 0. `want_payload` selects
+// `Some(x)` over `None`.
+fn ml_opt_ctor(mut ml: MlCtx, e: i64, want_payload: bool) -> i64 {
+    if e < 0 || g_ml_opt_str.len() == 0 { return 0 }
+    let k: i64 = g_n_kind[e]
+    var en: i64 = 0
+    var vsym: i64 = g_n_sym0[e]
+    if k == NK_PATH || k == NK_CALL {
+        if k == NK_CALL {
+            let cal: i64 = g_n_i0[e]
+            if cal < 0 || g_n_kind[cal] != NK_PATH { return 0 }
+            vsym = g_n_sym0[cal]
+        }
+        if ml_loc_find_sym(mut ml, vsym) >= 0 || ml_resolve_local_sym(mut ml, ml.cur_mod, vsym) >= 0 { return 0 }
+        en = ml_resolve_variant_en_sym(mut ml, vsym, vsym)
+    } else if k == NK_FIELD_ACCESS || k == NK_METHOD_CALL {
+        let r: i64 = g_n_i0[e]
+        if r < 0 { return 0 }
+        if g_n_kind[r] == NK_PATH {
+            let rsym: i64 = g_n_sym0[r]
+            if ml_loc_find_sym(mut ml, rsym) >= 0 || mod_resolve_alias_sym(ml.cur_mod, rsym) >= 0 { return 0 }
+            let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, rsym)
+            if nid < 0 || g_n_kind[nid] != NK_ENUM { return 0 }
+            let st = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
+            if g_ml_impl_mth.contains(ml_pack2(st, vsym)) { return 0 }
+            en = if g_ml_var_tag.contains(ml_pack2(st, vsym)) { st }
+                else { ml_resolve_variant_en_sym(mut ml, vsym, ml_sym_concat_dot(mut ml, rsym, vsym)) }
+        } else if g_n_kind[r] == NK_FIELD_ACCESS && g_n_i0[r] >= 0 && g_n_kind[g_n_i0[r]] == NK_PATH {
+            let bsym: i64 = g_n_sym0[g_n_i0[r]]
+            let mid = if ml_loc_find_sym(mut ml, bsym) < 0 { mod_resolve_alias_sym(ml.cur_mod, bsym) } else { -1 }
+            if mid >= 0 { en = ml_mod_mangle_sym(mut ml, mid, g_n_sym0[r]) }
+        }
+    }
+    if en <= 0 || !g_ml_opt_str.contains(en) { return 0 }
+    let tag = g_ml_var_tag.get_or(ml_pack2(en, vsym), -1)
+    if want_payload {
+        if tag == 1 && (k == NK_CALL || k == NK_METHOD_CALL) && ast_clen(e) == 1 { en } else { 0 }
+    } else {
+        if tag == 0 { en } else { 0 }
+    }
+}
+
+// The Grace function a call expression reaches directly, or 0.
+fn ml_call_target(mut ml: MlCtx, e: i64) -> i64 {
+    let k: i64 = g_n_kind[e]
+    var sym: i64 = 0
+    if k == NK_CALL {
+        let cal: i64 = g_n_i0[e]
+        if cal < 0 || g_n_kind[cal] != NK_PATH || ml_loc_find_sym(mut ml, g_n_sym0[cal]) >= 0 { return 0 }
+        let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, g_n_sym0[cal])
+        if nid < 0 || g_n_kind[nid] != NK_FN { return 0 }
+        sym = ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym)
+    } else if k == NK_METHOD_CALL {
+        let r: i64 = g_n_i0[e]
+        let msym: i64 = g_n_sym0[e]
+        if r < 0 { return 0 }
+        if g_n_kind[r] == NK_PATH && ml_loc_find_sym(mut ml, g_n_sym0[r]) < 0 {
+            let rsym: i64 = g_n_sym0[r]
+            if (ml_sym_flags(ml, rsym) & SYMF_STD_INTRINSIC) != 0 { return 0 }
+            let tmod = mod_resolve_alias_sym(ml.cur_mod, rsym)
+            if tmod >= 0 {
+                let nid = ml_resolve_member_sym(mut ml, tmod, msym)
+                if nid < 0 || g_n_kind[nid] != NK_FN { return 0 }
+                sym = ml_mod_mangle_sym(mut ml, tmod, msym)
+            } else {
+                let nid = ml_resolve_local_sym(mut ml, ml.cur_mod, rsym)
+                if nid >= 0 && (g_n_kind[nid] == NK_STRUCT || g_n_kind[nid] == NK_ENUM) {
+                    sym = g_ml_impl_mth.get_or(ml_pack2(ml_mod_mangle_sym(mut ml, ml.res_mod, ml.res_sym), msym), 0)
+                }
+            }
+        }
+        if sym == 0 {
+            let t = ml_infer_expr_type_tag(mut ml, r)
+            if t != 0 { sym = g_ml_impl_mth.get_or(ml_pack2(if t > 0 { t } else { 0 - t }, msym), 0) }
+        }
+    }
+    if sym > 0 && g_ml_defined_fns.contains(sym) { sym } else { 0 }
+}
+
+// A callee that cannot keep an argument: no `mut` parameter to put it in, and
+// a result that cannot refer to it.
+fn ml_callee_only_reads(mut ml: MlCtx, sym: i64) -> bool {
+    let f = g_ml_defined_fns.get_or(sym, -1)
+    if f < 0 || g_ml_fn_ret_borrowed.contains(sym) || g_ml_fn_ret_is_ref.contains(sym) { return false }
+    var i: i64 = 0
+    while i < ast_clen(f) {
+        let p = ast_child(f, i)
+        if g_n_kind[p] == NK_PARAM && g_n_i0[p] == PM_MUT { return false }
+        i += 1
+    }
+    let rty: i64 = g_n_i1[f]
+    if rty < 0 { return true }
+    let rk = g_ml_fn_ret_kind.get_or(sym, LK_SCALAR)
+    if rk == LK_OWNED_STR || rk == LK_BOOL || rk == LK_FLOAT { return true }
+    rk == LK_SCALAR && g_ml_fn_ret_stype.get_or(sym, 0) == 0 && g_n_kind[rty] == NK_TY_PATH &&
+        g_n_sym1[rty] < ML_EXTRA_SYM_BIT && (sym_flags(g_n_sym1[rty]) & SYMF_PRIM_ANY) != 0
+}
+
+fn ml_is_sym_path(e: i64, sym: i64) -> bool {
+    e >= 0 && g_n_kind[e] == NK_PATH && g_n_sym0[e] == sym
+}
+
+// `Some(x)`, `Some(_)`, `None`, `_`, or a literal payload: the only patterns
+// whose bindings are tracked. Yields the bound name, 0 for none, -1 otherwise.
+fn ml_opt_pat_binding(pat: i64) -> i64 {
+    if pat < 0 { return -1 }
+    let pk: i64 = g_n_kind[pat]
+    if pk == NK_PAT_WILD { return 0 }
+    if pk != NK_PAT_VARIANT { return -1 }
+    if ast_clen(pat) == 0 { return 0 }
+    if ast_clen(pat) != 1 { return -1 }
+    let sub = ast_child(pat, 0)
+    let sk: i64 = g_n_kind[sub]
+    if sk == NK_PAT_WILD || sk == NK_PAT_LIT { return 0 }
+    if sk == NK_PAT_IDENT {
+        let s: i64 = g_n_sym0[sub]
+        return if s == SYM_UNDERSCORE { 0 } else { s }
+    }
+    -1
+}
+
+// Whether text or an option named `sym` may still be referred to after `e`.
+// `en` is the option type, or 0 when `sym` is a string. A use counts as a plain
+// read only where that is known, so the answer errs towards true. `tail_ok`
+// accepts `sym` as the value of `e`; `strict` rejects every mention (closures).
+fn ml_may_keep(mut ml: MlCtx, e: i64, sym: i64, en: i64, tail_ok: bool, strict: bool) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_FLOAT || k == NK_LIT_STR || k == NK_LIT_CSTR ||
+        k == NK_LIT_CHAR || k == NK_LIT_BYTE || k == NK_LIT_BSTR || k == NK_LIT_BYTES || k == NK_LIT_TAGSTR || k == NK_CONTINUE
+    {
+        return false
+    }
+    if k == NK_PATH { return g_n_sym0[e] == sym && !tail_ok }
+    if k == NK_BLOCK {
+        var i: i64 = 0
+        while i < ast_clen(e) {
+            if ml_may_keep(mut ml, ast_child(e, i), sym, en, false, strict) { return true }
+            i += 1
+        }
+        return ml_may_keep(mut ml, g_n_i0[e], sym, en, tail_ok, strict)
+    }
+    let is_text = en == 0
+    if k == NK_BINARY {
+        let op: i64 = g_n_i0[e]
+        let l: i64 = g_n_i1[e]
+        let r: i64 = g_n_i2[e]
+        let l_reads = !strict && (if op == BOP_COALESCE { !is_text } else { is_text || (op != BOP_AND && op != BOP_OR) })
+        let r_reads = !strict && is_text && op != BOP_COALESCE
+        return (!(l_reads && ml_is_sym_path(l, sym)) && ml_may_keep(mut ml, l, sym, en, false, strict)) ||
+            (!(r_reads && ml_is_sym_path(r, sym)) && ml_may_keep(mut ml, r, sym, en, false, strict))
+    }
+    if k == NK_INTERP_STR || k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE {
+        var i: i64 = 0
+        while i < ast_clen(e) {
+            var ch = ast_child(e, i)
+            if g_n_kind[ch] == NK_ARG || k == NK_STRUCT_LIT { ch = g_n_i0[ch] }
+            let reads = !strict && is_text && k == NK_INTERP_STR && ml_is_sym_path(ch, sym)
+            if !reads && ml_may_keep(mut ml, ch, sym, en, false, strict) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_INDEX {
+        let reads = !strict && is_text && ml_is_sym_path(g_n_i0[e], sym)
+        return (!reads && ml_may_keep(mut ml, g_n_i0[e], sym, en, false, strict)) ||
+            ml_may_keep(mut ml, g_n_i1[e], sym, en, false, strict)
+    }
+    if k == NK_ASSIGN {
+        let l: i64 = g_n_i1[e]
+        let r: i64 = g_n_i2[e]
+        // `x += text` copies; `x = text` keeps
+        let reads = !strict && is_text && g_n_i0[e] != AOP_ASSIGN && ml_is_sym_path(r, sym)
+        return ml_may_keep(mut ml, l, sym, en, false, strict) || (!reads && ml_may_keep(mut ml, r, sym, en, false, strict))
+    }
+    if k == NK_CALL || k == NK_METHOD_CALL {
+        let r: i64 = g_n_i0[e]
+        let msym: i64 = g_n_sym0[e]
+        var target: i64 = 0
+        var args_read = false
+        var recv_read = false
+        if !strict {
+            target = ml_call_target(mut ml, e)
+            var has_mut = false
+            var i: i64 = 0
+            while i < ast_clen(e) {
+                if g_n_i1[ast_child(e, i)] == PM_MUT { has_mut = true }
+                i += 1
+            }
+            if target > 0 {
+                args_read = !has_mut && ml_callee_only_reads(mut ml, target)
+                recv_read = args_read
+            } else if k == NK_CALL {
+                args_read = is_text && r >= 0 && g_n_kind[r] == NK_PATH && (ml_mth_fl(g_n_sym0[r]) & MF_NLL_PRINT_FN) != 0
+            } else if is_text {
+                if ml_is_sym_path(r, sym) {
+                    recv_read = (ml_mth_fl(msym) & (MF_STR_CMP_MTH | MF_STR_OWNED_MTH)) != 0 || msym == SYM_LEN ||
+                        msym == SYM_IS_EMPTY || msym == SYM_CONTAINS || msym == SYM_SPLIT || msym == SYM_LINES || msym == SYM_TRIM
+                    args_read = recv_read
+                } else {
+                    // Built-in text containers store their own copy
+                    let rk = if r >= 0 { ml_infer_expr_kind(mut ml, r) } else { LK_SCALAR }
+                    args_read = lk_is_str(rk) || rk == LK_STRVEC || rk == LK_SB || rk == LK_DICT || lk_is_bytes(rk)
+                }
+            }
+        }
+        if !(recv_read && k == NK_METHOD_CALL && ml_is_sym_path(r, sym)) && ml_may_keep(mut ml, r, sym, en, false, strict) { return true }
+        let tmask = if target > 0 { g_ml_fn_take_mask.get_or(target, 0) } else { 0 }
+        let owned_mask = if target > 0 {
+            if is_text { g_ml_fn_take_str_mask.get_or(target, 0) } else { g_ml_fn_take_opt_mask.get_or(target, 0) }
+        } else { 0 }
+        // A method's receiver is its parameter 0
+        let base = if target > 0 && ast_clen(e) < g_ml_fn_param_count.get_or(target, 0) { 1 } else { 0 }
+        if base == 1 && ml_is_sym_path(r, sym) && (tmask & 1) != 0 && (owned_mask & 1) == 0 { return true }
+        var i: i64 = 0
+        while i < ast_clen(e) {
+            let av: i64 = g_n_i0[ast_child(e, i)]
+            let inner = if av >= 0 && g_n_kind[av] == NK_UNARY && g_n_i0[av] == UOP_TAKE { g_n_i1[av] } else { av }
+            let idx = i + base
+            let taken = inner != av || g_n_i1[ast_child(e, i)] == PM_TAKE || (idx < 62 && ((tmask >> idx) & 1) != 0)
+            let ok = args_read && (!taken || (idx < 62 && ((owned_mask >> idx) & 1) != 0))
+            if !(ok && ml_is_sym_path(inner, sym)) && ml_may_keep(mut ml, av, sym, en, false, strict) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_MATCH {
+        let scr: i64 = g_n_i0[e]
+        let on_sym = !strict && ml_is_sym_path(scr, sym)
+        if !on_sym && ml_may_keep(mut ml, scr, sym, en, false, strict) { return true }
+        var i: i64 = 0
+        while i < ast_clen(e) {
+            let arm = ast_child(e, i)
+            if on_sym {
+                let pat: i64 = g_n_i0[arm]
+                // Payload bindings of an option are checked when it is lowered
+                if is_text { if g_n_kind[pat] != NK_PAT_LIT && g_n_kind[pat] != NK_PAT_WILD { return true } }
+                else if ml_opt_pat_binding(pat) < 0 { return true }
+            }
+            if ml_may_keep(mut ml, g_n_i1[arm], sym, en, false, strict) || ml_may_keep(mut ml, g_n_i2[arm], sym, en, false, strict) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == NK_IS {
+        let scr: i64 = g_n_i0[e]
+        if strict || !ml_is_sym_path(scr, sym) { return ml_may_keep(mut ml, scr, sym, en, false, strict) }
+        if is_text { return true }
+        let b = ml_opt_pat_binding(g_n_i1[e])
+        return b < 0 || (b > 0 && ml_may_keep(mut ml, ml.cur_fn_body, b, 0, false, false))
+    }
+    if k == NK_STMT_LET || k == NK_STMT_VAR {
+        let init: i64 = g_n_i1[e]
+        if ast_clen(e) > 0 {
+            if ml_may_keep(mut ml, ast_child(e, 0), sym, en, false, strict) { return true }
+            if !strict && !is_text && ml_is_sym_path(init, sym) {
+                let b = ml_opt_pat_binding(g_n_i3[e])
+                return b < 0 || (b > 0 && ml_may_keep(mut ml, ml.cur_fn_body, b, 0, false, false))
+            }
+        }
+        return ml_may_keep(mut ml, init, sym, en, false, strict)
+    }
+    if k == NK_IF {
+        return ml_may_keep(mut ml, g_n_i0[e], sym, en, false, strict) || ml_may_keep(mut ml, g_n_i1[e], sym, en, false, strict) ||
+            ml_may_keep(mut ml, g_n_i2[e], sym, en, false, strict)
+    }
+    if k == NK_UNARY { return ml_may_keep(mut ml, g_n_i1[e], sym, en, false, strict) }
+    if k == NK_STMT_EXPR || k == NK_STMT_DEFER || k == NK_RETURN || k == NK_THROW || k == NK_BREAK || k == NK_TRY ||
+        k == NK_COMPTIME || k == NK_LOOP || k == NK_FIELD_ACCESS || k == NK_CAST
+    {
+        return ml_may_keep(mut ml, g_n_i0[e], sym, en, false, strict)
+    }
+    if k == NK_WHILE || k == NK_FOR || k == NK_RANGE || k == NK_CATCH || k == NK_STMT_ASSERT || k == NK_STMT_CHECK {
+        return ml_may_keep(mut ml, g_n_i0[e], sym, en, false, strict) || ml_may_keep(mut ml, g_n_i1[e], sym, en, false, strict)
+    }
+    if k == NK_CLOSURE { return ml_may_keep(mut ml, g_n_i0[e], sym, en, false, true) }
+    true
+}
+
+// A string expression that yields a fresh allocation, judged by syntax alone
+// (`f` is the enclosing function; its locals are not in scope yet).
+fn ml_fresh_text(mut ml: MlCtx, f: i64, e: i64) -> bool {
+    if e < 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BINARY && g_n_i0[e] == BOP_ADD { return true }
+    if k == NK_INDEX && g_n_i1[e] >= 0 && g_n_kind[g_n_i1[e]] == NK_RANGE { return true }
+    ml_is_dup_call(ml, e) || ml_owned_result(mut ml, f, LK_STR, e)
+}
+
+// `__mem.dup_if_str(x)`, which has the type of `x` but is a copy
+fn ml_is_dup_call(ml: MlCtx, e: i64) -> bool {
+    e >= 0 && g_n_kind[e] == NK_METHOD_CALL && g_n_i0[e] >= 0 && g_n_kind[g_n_i0[e]] == NK_PATH &&
+        g_n_sym0[g_n_i0[e]] == SYM_MEM && str.eq(ml_sym_str(ml, g_n_sym0[e]), "dup_if_str")
+}
+
+fn ml_let_init(node: i64, sym: i64) -> i64 {
+    if node < 0 || g_n_kind[node] != NK_BLOCK { return -1 }
+    var i: i64 = 0
+    while i < ast_clen(node) {
+        let s = ast_child(node, i)
+        if g_n_kind[s] == NK_STMT_LET && g_n_sym0[s] == sym && ast_clen(s) == 0 { return g_n_i1[s] }
+        i += 1
+    }
+    -1
+}
+
+// OPT_* bits for the value of `e`. With `f >= 0` this runs before lowering and
+// judges by syntax; with `f < 0` the locals of the current function are in scope.
+fn ml_opt_bits(mut ml: MlCtx, f: i64, e: i64) -> i64 {
+    if e < 0 { return OPT_BAD }
+    if ml_expr_diverges(e) { return 0 }
+    let k: i64 = g_n_kind[e]
+    if k == NK_BLOCK { return ml_opt_bits(mut ml, f, g_n_i0[e]) }
+    if k == NK_IF { return ml_opt_bits(mut ml, f, g_n_i1[e]) | ml_opt_bits(mut ml, f, g_n_i2[e]) }
+    if k == NK_MATCH {
+        if f < 0 { return OPT_BAD }
+        var bits: i64 = 0
+        var i: i64 = 0
+        while i < ast_clen(e) { bits = bits | ml_opt_bits(mut ml, f, g_n_i2[ast_child(e, i)]); i += 1 }
+        return bits
+    }
+    if k == NK_PATH || k == NK_FIELD_ACCESS {
+        return if ml_opt_ctor(mut ml, e, false) > 0 { 0 } else { OPT_BAD }
+    }
+    if k != NK_CALL && k != NK_METHOD_CALL { return OPT_BAD }
+    if ml_opt_ctor(mut ml, e, true) > 0 {
+        let a: i64 = g_n_i0[ast_child(e, 0)]
+        if f < 0 { return if ml_owned_payload(mut ml, a) || g_ml_fn_own_opt.contains(ml.fn_sym) { OPT_OWNED } else { OPT_BAD } }
+        if ml_fresh_text(mut ml, f, a) { return OPT_OWNED }
+        if a >= 0 && g_n_kind[a] == NK_PATH && ml_fresh_text(mut ml, f, ml_let_init(g_n_i2[f], g_n_sym0[a])) { return OPT_OWNED }
+        return OPT_DUP
+    }
+    let sym = ml_call_target(mut ml, e)
+    if sym > 0 && g_ml_fn_own_opt.contains(sym) { OPT_OWNED } else { OPT_BAD }
+}
+
+// Whether `Some(a)` can take over the string `a` yields.
+fn ml_owned_payload(mut ml: MlCtx, a: i64) -> bool {
+    if a < 0 || g_n_kind[a] == NK_PATH || g_n_kind[a] == NK_BLOCK { return false }
+    if ml_is_dup_call(ml, a) { return true }
+    if g_n_kind[a] == NK_UNARY { return false }
+    ml_infer_expr_kind(mut ml, a) == LK_OWNED_STR && ml.infer_owned != 0
+}
+
+// OPT_* bits over every `return` inside `e`.
+fn ml_opt_return_bits(mut ml: MlCtx, f: i64, e: i64) -> i64 {
+    if e < 0 { return 0 }
+    let k: i64 = g_n_kind[e]
+    if k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_FLOAT || k == NK_LIT_STR || k == NK_LIT_CSTR || k == NK_LIT_CHAR ||
+        k == NK_LIT_BYTE || k == NK_LIT_BSTR || k == NK_LIT_BYTES || k == NK_LIT_TAGSTR || k == NK_CONTINUE || k == NK_PATH || k == NK_CLOSURE
+    {
+        return 0
+    }
+    if k == NK_RETURN { return ml_opt_bits(mut ml, f, g_n_i0[e]) | ml_opt_return_bits(mut ml, f, g_n_i0[e]) }
+    var bits: i64 = 0
+    var i: i64 = 0
+    if k == NK_BLOCK || k == NK_CALL || k == NK_METHOD_CALL || k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_TUPLE || k == NK_INTERP_STR {
+        while i < ast_clen(e) {
+            let ch = ast_child(e, i)
+            let arg = k == NK_CALL || k == NK_METHOD_CALL || k == NK_STRUCT_LIT || g_n_kind[ch] == NK_ARG
+            bits = bits | ml_opt_return_bits(mut ml, f, if arg { g_n_i0[ch] } else { ch })
+            i += 1
+        }
+        if k == NK_BLOCK || k == NK_CALL || k == NK_METHOD_CALL { bits = bits | ml_opt_return_bits(mut ml, f, g_n_i0[e]) }
+        return bits
+    }
+    if k == NK_MATCH {
+        while i < ast_clen(e) {
+            let arm = ast_child(e, i)
+            bits = bits | ml_opt_return_bits(mut ml, f, g_n_i1[arm]) | ml_opt_return_bits(mut ml, f, g_n_i2[arm])
+            i += 1
+        }
+        return bits | ml_opt_return_bits(mut ml, f, g_n_i0[e])
+    }
+    if k == NK_STMT_LET || k == NK_STMT_VAR {
+        if ast_clen(e) > 0 { bits = ml_opt_return_bits(mut ml, f, ast_child(e, 0)) }
+        return bits | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+    }
+    if k == NK_IF { return ml_opt_return_bits(mut ml, f, g_n_i0[e]) | ml_opt_return_bits(mut ml, f, g_n_i1[e]) | ml_opt_return_bits(mut ml, f, g_n_i2[e]) }
+    if k == NK_BINARY || k == NK_ASSIGN { return ml_opt_return_bits(mut ml, f, g_n_i1[e]) | ml_opt_return_bits(mut ml, f, g_n_i2[e]) }
+    if k == NK_UNARY { return ml_opt_return_bits(mut ml, f, g_n_i1[e]) }
+    if k == NK_STMT_EXPR || k == NK_STMT_DEFER || k == NK_THROW || k == NK_BREAK || k == NK_TRY || k == NK_COMPTIME ||
+        k == NK_LOOP || k == NK_FIELD_ACCESS || k == NK_CAST || k == NK_IS
+    {
+        return ml_opt_return_bits(mut ml, f, g_n_i0[e])
+    }
+    if k == NK_WHILE || k == NK_FOR || k == NK_RANGE || k == NK_INDEX || k == NK_CATCH || k == NK_STMT_ASSERT || k == NK_STMT_CHECK {
+        return ml_opt_return_bits(mut ml, f, g_n_i0[e]) | ml_opt_return_bits(mut ml, f, g_n_i1[e])
+    }
+    OPT_BAD
+}
+
+fn ml_fn_returns_owned_opt(mut ml: MlCtx, f: i64) -> bool {
+    let body: i64 = g_n_i2[f]
+    if body < 0 || g_n_i3[f] >= 0 || (g_n_i0[f] & (FN_EXTERN | FN_C_ABI)) != 0 { return false }
+    let bits = ml_opt_return_bits(mut ml, f, body) | (if g_n_kind[body] == NK_BLOCK && g_n_i0[body] < 0 { 0 } else { ml_opt_bits(mut ml, f, body) })
+    (bits & OPT_BAD) == 0 && (bits & OPT_OWNED) != 0
+}
+
+// Finds the enums stored as a bare string pointer and the `take` parameters of
+// those types whose function can free them.
+fn ml_collect_opt_str(mut ml: MlCtx) {
+    var i: i64 = 0
+    while i < g_ml_enum_list.len() {
+        let en: i64 = g_ml_enum_list[i]
+        if g_ml_enum_niche.get_or(en, 0) == 2 {
+            let ed = g_ml_enum_decl.get_or(en, -1)
+            let pty: i64 = g_n_i0[ast_child(ast_child(ed, 1), 0)]
+            if g_n_kind[pty] != NK_TY_REF && lk_is_str(ml_infer_type_node_kind(mut ml, pty)) { g_ml_opt_str.insert(en, 1) }
+        }
+        i += 1
+    }
+    if g_ml_opt_str.len() == 0 { return }
+    let saved_mod = ml.cur_mod
+    let saved_body = ml.cur_fn_body
+    i = 0
+    while i < g_ml_take_enum_fns.len() {
+        let sym: i64 = g_ml_take_enum_fns[i]
+        let f = g_ml_defined_fns.get_or(sym, -1)
+        if f >= 0 && g_n_i2[f] >= 0 {
+            ml.cur_mod = g_n_mod[f]
+            ml.cur_fn_body = g_n_i2[f]
+            var mask: i64 = 0
+            var np: i64 = 0
+            var j: i64 = 0
+            while j < ast_clen(f) {
+                let p = ast_child(f, j)
+                if g_n_kind[p] == NK_PARAM {
+                    if g_n_i0[p] == PM_TAKE && np < 62 {
+                        let t = if g_n_i2[p] != 0 { ml_abs_tag(g_ml_owner.get_or(sym, 0)) } else { 0 - ml_resolve_type_tag_in(mut ml, g_n_i1[p], ml.cur_mod) }
+                        if t > 0 && g_ml_opt_str.contains(t) && !ml_may_keep(mut ml, g_n_i2[f], g_n_sym0[p], t, false, false) { mask = mask | (1 << np) }
+                    }
+                    np += 1
+                }
+                j += 1
+            }
+            if mask != 0 { g_ml_fn_take_opt_mask.insert(sym, mask) }
+        }
+        i += 1
+    }
+    ml.cur_mod = saved_mod
+    ml.cur_fn_body = saved_body
+}
+
+// How the option `e` is held where it is taken apart: OSRC_*.
+fn ml_opt_source(mut ml: MlCtx, e: i64) -> i64 {
+    if e < 0 || g_ml_opt_str.len() == 0 { return OSRC_NONE }
+    if g_n_kind[e] == NK_PATH {
+        let sym: i64 = g_n_sym0[e]
+        let li = ml_loc_find_sym(mut ml, sym)
+        // `self` carries its enum without the sign that marks one elsewhere
+        if li < 0 || !g_ml_opt_str.contains(ml_abs_tag(ml.loc_stype[li])) { return OSRC_NONE }
+        var di: i64 = ml.drop_kind.len() - 1
+        while di >= ml.drop_base {
+            if ml.drop_sym[di] == sym {
+                return if ml.drop_kind[di] == LK_OWNED_STR && ml.drop_slot[di] == ml.loc_slot[li] { OSRC_LOCAL } else { OSRC_NONE }
+            }
+            di -= 1
+        }
+        return OSRC_NONE
+    }
+    if !g_ml_opt_str.contains(ml_infer_expr_enum(mut ml, e)) { return OSRC_NONE }
+    if ml_opt_bits(mut ml, -1, e) == OPT_OWNED { OSRC_TEMP } else { OSRC_NONE }
+}
+
+fn ml_rebinds_sym(blk: i64, sym: i64) -> bool {
+    if blk < 0 || g_n_kind[blk] != NK_BLOCK { return false }
+    var i: i64 = 0
+    while i < ast_clen(blk) {
+        let s = ast_child(blk, i)
+        let k: i64 = g_n_kind[s]
+        if (k == NK_STMT_LET || k == NK_STMT_VAR) && (g_n_sym0[s] == sym || g_n_i3[s] >= 0) { return true }
+        i += 1
+    }
+    ml_rebinds_sym(g_n_i0[blk], sym)
+}
+
+fn ml_arm_yields_payload(arm: i64) -> bool {
+    let b = ml_opt_pat_binding(g_n_i0[arm])
+    b > 0 && ml_tail_path_sym(g_n_i2[arm]) == b && !ml_rebinds_sym(g_n_i2[arm], b)
+}
+
+fn ml_match_yields_payload(e: i64) -> bool {
+    var any = false
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        if ml_opt_pat_binding(g_n_i0[ast_child(e, i)]) < 0 { return false }
+        if ml_arm_yields_payload(ast_child(e, i)) { any = true }
+        i += 1
+    }
+    any
+}
+
+// `ml_opt_source(e) != OSRC_NONE`, decided before lowering: a call known to
+// return an owned option, or a `take` parameter `f` frees.
+fn ml_syntax_owns_opt(mut ml: MlCtx, f: i64, e: i64) -> bool {
+    if e < 0 || g_ml_opt_str.len() == 0 { return false }
+    let k: i64 = g_n_kind[e]
+    if k == NK_CALL || k == NK_METHOD_CALL { return g_ml_fn_own_opt.contains(ml_call_target(mut ml, e)) }
+    if k != NK_PATH { return false }
+    let mask = g_ml_fn_take_opt_mask.get_or(ml.fn_sym, 0)
+    var idx: i64 = 0
+    var i: i64 = 0
+    while i < ast_clen(f) && mask != 0 {
+        let p = ast_child(f, i)
+        if g_n_kind[p] == NK_PARAM {
+            if g_n_sym0[p] == g_n_sym0[e] { return idx < 62 && ((mask >> idx) & 1) != 0 }
+            idx += 1
+        }
+        i += 1
+    }
+    false
+}
+
+// A match that takes the string out of an owned option yields an owned string;
+// arms that yield other text are copied.
+fn ml_match_owns_text(mut ml: MlCtx, e: i64) -> bool {
+    g_ml_opt_str.len() > 0 && ml_match_yields_payload(e) && ml_opt_source(mut ml, g_n_i0[e]) != OSRC_NONE
+}
+
+// Makes the string `v`, the value of `e`, one the receiver may free.
+fn ml_own_text(mut ml: MlCtx, mut m: MirMod, e: i64, v: i64, owned: bool) -> i64 {
+    if owned || ml.terminated != 0 { return v }
+    ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, ml_ensure_ty(mut ml, mut m, v, MT_PTR))
+}
+
+fn ml_text_is_owned(mut ml: MlCtx, e: i64) -> bool {
+    ml_tail_path_sym(e) == 0 && ml_infer_expr_kind(mut ml, e) == LK_OWNED_STR && ml.infer_owned != 0
+}
+
+// OSRC_* for a match whose patterns are all simple enough to track.
+fn ml_match_opt_source(mut ml: MlCtx, e: i64) -> i64 {
+    if g_ml_opt_str.len() == 0 { return OSRC_NONE }
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        if ml_opt_pat_binding(g_n_i0[ast_child(e, i)]) < 0 { return OSRC_NONE }
+        i += 1
+    }
+    ml_opt_source(mut ml, g_n_i0[e])
+}
+
+fn ml_emit_match_opt_str(mut ml: MlCtx, mut m: MirMod, e: i64, src: i64) -> i64 {
+    let scr = g_n_i0[e]
+    let owns = ml_match_owns_text(mut ml, e)
+    let lk = ml_infer_expr_kind(mut ml, scr)
+    let tk = ml_infer_expr_tkinds(mut ml, scr)
+    let sst = ml_infer_expr_type_tag(mut ml, scr)
+    let kind = ml_infer_expr_kind(mut ml, e)
+    let res_owned = ml.infer_owned != 0
+    let v = ml_emit_expr(mut ml, mut m, scr)
+    if ml.terminated != 0 { return -1 }
+    let outer_dm = ml.drop_kind.len()
+    // The option is freed through `hold`, unless an arm hands its string on and
+    // clears it. A local the function ends with can be emptied the same way.
+    var hold: i64 = -1
+    if src == OSRC_TEMP {
+        hold = ml_value_slot(mut ml, mut m, MT_PTR, 0)
+        ml_store_slot(mut ml, mut m, hold, MT_PTR, 0, ml_ensure_ty(mut ml, mut m, v, MT_PTR))
+        ml_drop_push_ex(mut ml, 0, LK_OWNED_STR, hold, 0, -1, 1)
+    } else if ml.cur_fn_body >= 0 && g_n_kind[ml.cur_fn_body] == NK_BLOCK && g_n_i0[ml.cur_fn_body] == e && ml.defer_expr.len() == ml.defer_base {
+        hold = ml.loc_slot[ml_loc_find_sym(mut ml, g_n_sym0[scr])]
+    }
+    let mt = ml_lk_to_mty(kind)
+    let sub = ml_lk_to_vsub(kind)
+    let slot = ml_value_slot(mut ml, mut m, mt, sub)
+    let done = mir_add_bb(mut m, ml.fid)
+    let mark = ml.loc_kind.len()
+    let dm_base = ml.drop_kind.len()
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        let arm = ast_child(e, i)
+        let guard = g_n_i1[arm]
+        let body_e = g_n_i2[arm]
+        let hit = mir_add_bb(mut m, ml.fid)
+        let next = mir_add_bb(mut m, ml.fid)
+        ml_pat_test_ex(mut ml, mut m, g_n_i0[arm], v, lk, tk, sst, 0, hit, next, mark)
+        ml_switch_bb(mut ml, hit)
+        let b = ml_opt_pat_binding(g_n_i0[arm])
+        let yields = owns && ml_arm_yields_payload(arm)
+        let keeps = b > 0 && (ml_may_keep(mut ml, guard, b, 0, false, false) || ml_may_keep(mut ml, body_e, b, 0, yields, false))
+        if guard >= 0 {
+            let body = mir_add_bb(mut m, ml.fid)
+            ml_emit_condition(mut ml, mut m, guard, body, next)
+        }
+        if ml.terminated == 0 {
+            if (keeps || yields) && hold >= 0 {
+                ml_store_slot(mut ml, mut m, hold, MT_PTR, 0, ml_zero_val(mut ml, mut m, MT_PTR, 0))
+            } else if keeps {
+                let bli = ml_loc_find_sym(mut ml, b)
+                let own = ml_emit_rt_call1(mut ml, mut m, ML_RT_STR_DUP, MT_PTR, ml_load_slot(mut ml, mut m, ml.loc_slot[bli], MT_PTR, 0))
+                ml_store_slot(mut ml, mut m, ml.loc_slot[bli], MT_PTR, 0, own)
+            }
+            let fresh = if yields { hold >= 0 && !keeps } else { !owns || ml_text_is_owned(mut ml, body_e) }
+            var value = ml_emit_expr(mut ml, mut m, body_e)
+            if ml.terminated == 0 {
+                value = ml_own_text(mut ml, mut m, body_e, value, fresh)
+                let skip = if !owns && res_owned { ml_tail_path_sym(body_e) } else { 0 }
+                ml_emit_drops_from_sym(mut ml, mut m, dm_base, skip)
+                if skip > 0 { ml_null_local_drop_slot(mut ml, mut m, skip) }
+                ml_store_slot(mut ml, mut m, slot, mt, sub, value)
+                ml_emit_jmp(mut ml, mut m, done)
+            }
+        }
+        ml_drop_truncate(mut ml, dm_base)
+        ml_loc_truncate(mut ml, mark)
+        ml_switch_bb(mut ml, next)
+        i += 1
+    }
+    ml_store_slot(mut ml, mut m, slot, mt, sub, ml_zero_val(mut ml, mut m, mt, sub))
+    ml_emit_jmp(mut ml, mut m, done)
+    ml_switch_bb(mut ml, done)
+    ml_emit_drops_from_sym(mut ml, mut m, outer_dm, 0)
+    ml_drop_truncate(mut ml, outer_dm)
+    ml_load_slot(mut ml, mut m, slot, mt, sub)
+}
+
+// `opt ?? text` on an owned option: the string itself, or a copy when the
+// option keeps it, or the fallback.
+fn ml_emit_coalesce_opt_str(mut ml: MlCtx, mut m: MirMod, src: i64, opt_v: i64, rhs: i64) -> i64 {
+    let some_bb = mir_add_bb(mut m, ml.fid)
+    let none_bb = mir_add_bb(mut m, ml.fid)
+    let end_bb = mir_add_bb(mut m, ml.fid)
+    let slot = ml_value_slot(mut ml, mut m, MT_PTR, 0)
+    let p = ml_ensure_ty(mut ml, mut m, opt_v, MT_PTR)
+    ml_emit_br_icmp(mut ml, mut m, CC_NE, p, ml_const_i64(mut ml, mut m, 0), some_bb, none_bb)
+    ml_switch_bb(mut ml, some_bb)
+    ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, ml_own_text(mut ml, mut m, -1, p, src == OSRC_TEMP))
+    ml_emit_jmp(mut ml, mut m, end_bb)
+    ml_switch_bb(mut ml, none_bb)
+    let owned = ml_text_is_owned(mut ml, rhs)
+    let rv = ml_emit_expr(mut ml, mut m, rhs)
+    if ml.terminated == 0 {
+        ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, ml_ensure_ty(mut ml, mut m, ml_own_text(mut ml, mut m, rhs, rv, owned), MT_PTR))
+        ml_emit_jmp(mut ml, mut m, end_bb)
+    }
+    ml_switch_bb(mut ml, end_bb)
+    ml_load_slot(mut ml, mut m, slot, MT_PTR, 0)
+}
+
+// Owned options tested by `is` in a condition live until the statement ends.
+// Their slots are cleared first because `a && f() is .Some(s)` may skip one.
+fn ml_hold_is_temps(mut ml: MlCtx, mut m: MirMod, whole: i64, cond: i64, then_e: i64) {
+    if cond < 0 || g_ml_opt_str.len() == 0 { return }
+    if g_n_kind[cond] == NK_BINARY && g_n_i0[cond] == BOP_AND {
+        ml_hold_is_temps(mut ml, mut m, whole, g_n_i1[cond], then_e)
+        ml_hold_is_temps(mut ml, mut m, whole, g_n_i2[cond], then_e)
+        return
+    }
+    if g_n_kind[cond] != NK_IS || ml_opt_source(mut ml, g_n_i0[cond]) != OSRC_TEMP { return }
+    let b = ml_opt_pat_binding(g_n_i1[cond])
+    if b < 0 || (b > 0 && (ml_may_keep(mut ml, whole, b, 0, false, false) || ml_may_keep(mut ml, then_e, b, 0, false, false))) { return }
+    let slot = ml_value_slot(mut ml, mut m, MT_PTR, 0)
+    ml_store_slot(mut ml, mut m, slot, MT_PTR, 0, ml_zero_val(mut ml, mut m, MT_PTR, 0))
+    ml_drop_push_ex(mut ml, 0, LK_OWNED_STR, slot, 0, -1, 1)
+    ml.is_hold.push(cond)
+    ml.is_hold.push(slot)
+}
+
+fn ml_is_hold_slot(ml: MlCtx, cond: i64) -> i64 {
+    var i: i64 = ml.is_hold.len() - 2
+    while i >= 0 {
+        if ml.is_hold[i] == cond { return ml.is_hold[i + 1] }
+        i -= 2
+    }
+    -1
+}
+
+fn ml_emit_discarded(mut ml: MlCtx, mut m: MirMod, e: i64) {
+    let k: i64 = if e >= 0 { g_n_kind[e] } else { -1 }
+    let src = if k == NK_CALL || k == NK_METHOD_CALL { ml_opt_source(mut ml, e) } else { OSRC_NONE }
+    let v = ml_emit_expr(mut ml, mut m, e)
+    if src == OSRC_TEMP && ml.terminated == 0 { ml_free_opt_str(mut ml, mut m, v) }
+}
+
+// Passes the option `v`, the value of `e`, to a parameter that frees it.
+fn ml_give_opt_str(mut ml: MlCtx, mut m: MirMod, e: i64, v: i64) -> i64 {
+    let src = ml_opt_source(mut ml, e)
+    if src == OSRC_TEMP { return v }
+    if src == OSRC_LOCAL { ml_null_local_drop_slot(mut ml, mut m, g_n_sym0[e]); return v }
+    ml_dup_opt_str(mut ml, mut m, v)
+}
+
+// Frees options passed straight to a call that only reads them.
+fn ml_release_opt_args(mut ml: MlCtx, mut m: MirMod, e: i64, sym: i64, recv: i64, mark: i64) {
+    if g_ml_opt_str.len() == 0 || ml.terminated != 0 || !ml_callee_only_reads(mut ml, sym) { return }
+    let tmask = g_ml_fn_take_mask.get_or(sym, 0)
+    let base = if recv >= 0 { 1 } else { 0 }
+    var i: i64 = 0
+    while i < ast_clen(e) {
+        if g_n_i1[ast_child(e, i)] == PM_MUT { return }
+        i += 1
+    }
+    i = 0 - base
+    while i < ast_clen(e) {
+        let a: i64 = if i < 0 { g_n_i0[e] } else { g_n_i0[ast_child(e, i)] }
+        let idx = i + base
+        let taken = idx >= 62 || ((tmask >> idx) & 1) != 0 || (i >= 0 && g_n_i1[ast_child(e, i)] == PM_TAKE)
+        if !taken && ml_opt_source(mut ml, a) == OSRC_TEMP { ml_free_opt_str(mut ml, mut m, ml.arg_stk[mark + idx]) }
+        i += 1
+    }
+}
+
 fn ml_emit_match(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let scr = g_n_i0[e]
+    let opt_src = ml_match_opt_source(mut ml, e)
+    if opt_src != OSRC_NONE { return ml_emit_match_opt_str(mut ml, mut m, e, opt_src) }
     let lk = ml_infer_expr_kind(mut ml, scr)
     let scr_owned = ml.infer_owned
     let owned_str = scr_owned != 0 && lk == LK_OWNED_STR
@@ -15968,15 +16877,19 @@ fn ml_emit_pattern_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let no = mir_add_bb(mut m, ml.fid)
     let done = mir_add_bb(mut m, ml.fid)
     let slot = ml_alloc_typed_slot(mut ml, mut m, MT_BOOL)
+    let dm = ml.drop_kind.len()
+    ml_hold_is_temps(mut ml, mut m, e, e, -1)
     ml_emit_condition(mut ml, mut m, e, yes, no)
     ml_loc_truncate(mut ml, mark)
-    if ml.terminated != 0 { return -1 }
+    if ml.terminated != 0 { ml_drop_truncate(mut ml, dm); return -1 }
     ml_store_slot(mut ml, mut m, slot, MT_BOOL, 0, ml_const_bool(mut ml, mut m, 1))
     ml_emit_jmp(mut ml, mut m, done)
     ml_switch_bb(mut ml, no)
     ml_store_slot(mut ml, mut m, slot, MT_BOOL, 0, ml_const_bool(mut ml, mut m, 0))
     ml_emit_jmp(mut ml, mut m, done)
     ml_switch_bb(mut ml, done)
+    ml_emit_drops_from_sym(mut ml, mut m, dm, 0)
+    ml_drop_truncate(mut ml, dm)
     ml_load_slot(mut ml, mut m, slot, MT_BOOL, 0)
 }
 
@@ -16136,7 +17049,7 @@ fn ml_indexed(mut ml: MlCtx, mut m: MirMod, e: i64, aop: i64, val: i64, rk: i64)
             let oob_bb = mir_add_bb(mut m, ml.fid)
             ml_emit_br_icmp(mut ml, mut m, CC_ULT, iv, ml_const_i64(mut ml, mut m, alen), ok_bb, oob_bb)
             ml_switch_bb(mut ml, oob_bb)
-            ml_emit_trap_oob(mut ml, mut m)
+            ml_emit_trap_oob_at(mut ml, mut m, idx)
             ml_switch_bb(mut ml, ok_bb)
         }
         let bp = ml_emit_const_arr_ptr(mut ml, mut m, casym)
@@ -16642,6 +17555,14 @@ fn ml_sequence(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
 pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     if ml.terminated != 0 { return -1 }
     if e < 0 { return ml_const_i64(mut ml, mut m, 0) }
+    let prev_loc = ml.cur_loc_node
+    ml.cur_loc_node = e
+    let res = ml_emit_expr_inner(mut ml, mut m, e)
+    ml.cur_loc_node = prev_loc
+    res
+}
+
+fn ml_emit_expr_inner(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
     let k = g_n_kind[e]
     let a = g_n_i0[e]
     let b = g_n_i1[e]
@@ -16673,8 +17594,10 @@ pub fn ml_emit_expr(mut ml: MlCtx, mut m: MirMod, e: i64) -> i64 {
                     let v0 = ast_child(ed, 0)
                     let v1 = ast_child(ed, 1)
                     if g_n_kind[v0] == NK_VARIANT && g_n_i0[v0] == 0 && g_n_kind[v1] == NK_VARIANT && g_n_i0[v1] == 1 && ast_clen(v1) >= 1 {
+                        let opt_src = ml_opt_source(mut ml, b)
                         let opt_v = ml_emit_expr(mut ml, mut m, b)
                         if ml.terminated != 0 { return -1 }
+                        if opt_src != OSRC_NONE { return ml_emit_coalesce_opt_str(mut ml, mut m, opt_src, opt_v, right) }
                         return ml_emit_coalesce_opt(mut ml, mut m, l_en, opt_v, right)
                     }
                 }
@@ -17544,6 +18467,7 @@ pub fn mir_lower_module_sharded(
 ) -> bool {
     let prof = sys.has_env("GRACE_PROFILE")
     let t0 = if prof { time.now_ns() } else { 0 }
+    ast_prepare_line_indexes()
     ml_init()
     g_ml_checked_arith = if checked_arith { 1 } else { 0 }
     var c0 = ml_ctx_new(0)
@@ -18496,6 +19420,7 @@ pub fn mir_build_shard_index(
 }
 
 pub fn mir_lower_module(mod_node: i64, checked_arith: bool, is_test_runner: bool) -> MirMod {
+    ast_prepare_line_indexes()
     var master_m = mir_new()
     var shards = Vec[MirMod].new()
     var fn_owner = Vec[i64].new()

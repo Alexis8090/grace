@@ -19,7 +19,7 @@ Grace Pure-Grace Zero-Copy SIMD TOML v1.0.0 Parser & Serializer (`std.toml`).
 
 ## Types & Structs
 
-### `TomlDoc` · [L1925](https://github.com/egoist/grace/blob/master/std/toml.grace#L1925)
+### `TomlDoc` · [L1938](https://github.com/egoist/grace/blob/master/std/toml.grace#L1938)
 
 ```grace
 pub struct TomlDoc {
@@ -35,7 +35,7 @@ pub struct TomlDoc {
 
 Parsed zero-copy 16-byte flat-node TOML v1.0.0 document (RAII-freed at scope exit).
 
-### `TomlBuilder` · [L2558](https://github.com/egoist/grace/blob/master/std/toml.grace#L2558)
+### `TomlBuilder` · [L2571](https://github.com/egoist/grace/blob/master/std/toml.grace#L2571)
 
 ```grace
 pub struct TomlBuilder {
@@ -47,7 +47,7 @@ Streaming TOML v1.0.0 serializer with automatic key quoting and string escaping 
 
 ## Functions
 
-### `parse` · [L2691](https://github.com/egoist/grace/blob/master/std/toml.grace#L2691)
+### `parse` · [L2704](https://github.com/egoist/grace/blob/master/std/toml.grace#L2704)
 
 ```grace
 pub fn parse(s: str) -> TomlDoc
@@ -55,7 +55,7 @@ pub fn parse(s: str) -> TomlDoc
 
 Parses TOML string `s` into a zero-copy `TomlDoc` (RAII-freed on scope exit).
 
-### `validate` · [L2696](https://github.com/egoist/grace/blob/master/std/toml.grace#L2696)
+### `validate` · [L2709](https://github.com/egoist/grace/blob/master/std/toml.grace#L2709)
 
 ```grace
 pub fn validate(s: str) -> bool
@@ -63,7 +63,7 @@ pub fn validate(s: str) -> bool
 
 Validates strict TOML v1.0.0 syntax.
 
-### `to_json` · [L2702](https://github.com/egoist/grace/blob/master/std/toml.grace#L2702)
+### `to_json` · [L2715](https://github.com/egoist/grace/blob/master/std/toml.grace#L2715)
 
 ```grace
 pub fn to_json(s: str) -> str
@@ -71,7 +71,7 @@ pub fn to_json(s: str) -> str
 
 Parses TOML `s` and converts it directly into compact RFC 8259 JSON.
 
-### `builder` · [L2708](https://github.com/egoist/grace/blob/master/std/toml.grace#L2708)
+### `builder` · [L2721](https://github.com/egoist/grace/blob/master/std/toml.grace#L2721)
 
 ```grace
 pub fn builder() -> TomlBuilder
@@ -81,7 +81,7 @@ Creates a new streaming `TomlBuilder` (RAII-freed on scope exit).
 
 ## Methods
 
-### `TomlDoc.parse` · [L1938](https://github.com/egoist/grace/blob/master/std/toml.grace#L1938)
+### `TomlDoc.parse` · [L1951](https://github.com/egoist/grace/blob/master/std/toml.grace#L1951)
 
 ```grace
 pub fn parse(s: str) -> TomlDoc
@@ -89,7 +89,7 @@ pub fn parse(s: str) -> TomlDoc
 
 Parses TOML string `s` into a zero-copy flat-node `TomlDoc`.
 
-### `TomlDoc.is_valid` · [L2380](https://github.com/egoist/grace/blob/master/std/toml.grace#L2380)
+### `TomlDoc.is_valid` · [L2393](https://github.com/egoist/grace/blob/master/std/toml.grace#L2393)
 
 ```grace
 pub fn is_valid(self) -> bool
@@ -97,7 +97,7 @@ pub fn is_valid(self) -> bool
 
 Returns `true` if `s` parsed as valid TOML v1.0.0.
 
-### `TomlDoc.len` · [L2383](https://github.com/egoist/grace/blob/master/std/toml.grace#L2383)
+### `TomlDoc.len` · [L2396](https://github.com/egoist/grace/blob/master/std/toml.grace#L2396)
 
 ```grace
 pub fn len(self) -> i64
@@ -105,7 +105,7 @@ pub fn len(self) -> i64
 
 Returns the number of top-level keys/tables in the document.
 
-### `TomlDoc.count_nodes` · [L2389](https://github.com/egoist/grace/blob/master/std/toml.grace#L2389)
+### `TomlDoc.count_nodes` · [L2402](https://github.com/egoist/grace/blob/master/std/toml.grace#L2402)
 
 ```grace
 pub fn count_nodes(self) -> i64
@@ -113,7 +113,7 @@ pub fn count_nodes(self) -> i64
 
 Returns total number of parsed nodes in the document arena.
 
-### `TomlDoc.has_key` · [L2395](https://github.com/egoist/grace/blob/master/std/toml.grace#L2395)
+### `TomlDoc.has_key` · [L2408](https://github.com/egoist/grace/blob/master/std/toml.grace#L2408)
 
 ```grace
 pub fn has_key(self, key: str) -> bool
@@ -121,7 +121,7 @@ pub fn has_key(self, key: str) -> bool
 
 Returns `true` if the root table contains `key`.
 
-### `TomlDoc.get_str` · [L2401](https://github.com/egoist/grace/blob/master/std/toml.grace#L2401)
+### `TomlDoc.get_str` · [L2414](https://github.com/egoist/grace/blob/master/std/toml.grace#L2414)
 
 ```grace
 pub fn get_str(self, key: str) -> str
@@ -129,7 +129,7 @@ pub fn get_str(self, key: str) -> str
 
 Returns unescaped string (or formatted scalar/datetime) for top-level `key`, or `""`.
 
-### `TomlDoc.get_i64` · [L2411](https://github.com/egoist/grace/blob/master/std/toml.grace#L2411)
+### `TomlDoc.get_i64` · [L2424](https://github.com/egoist/grace/blob/master/std/toml.grace#L2424)
 
 ```grace
 pub fn get_i64(self, key: str) -> i64
@@ -137,7 +137,7 @@ pub fn get_i64(self, key: str) -> i64
 
 Returns integer value for top-level `key` (or `0`).
 
-### `TomlDoc.get_f64` · [L2424](https://github.com/egoist/grace/blob/master/std/toml.grace#L2424)
+### `TomlDoc.get_f64` · [L2437](https://github.com/egoist/grace/blob/master/std/toml.grace#L2437)
 
 ```grace
 pub fn get_f64(self, key: str) -> f64
@@ -145,7 +145,7 @@ pub fn get_f64(self, key: str) -> f64
 
 Returns floating-point value for top-level `key` (or `0.0`).
 
-### `TomlDoc.get_bool` · [L2436](https://github.com/egoist/grace/blob/master/std/toml.grace#L2436)
+### `TomlDoc.get_bool` · [L2449](https://github.com/egoist/grace/blob/master/std/toml.grace#L2449)
 
 ```grace
 pub fn get_bool(self, key: str) -> bool
@@ -153,7 +153,7 @@ pub fn get_bool(self, key: str) -> bool
 
 Returns boolean value for top-level `key`.
 
-### `TomlDoc.has_path` · [L2445](https://github.com/egoist/grace/blob/master/std/toml.grace#L2445)
+### `TomlDoc.has_path` · [L2458](https://github.com/egoist/grace/blob/master/std/toml.grace#L2458)
 
 ```grace
 pub fn has_path(self, path: str) -> bool
@@ -161,7 +161,7 @@ pub fn has_path(self, path: str) -> bool
 
 Returns `true` if dotted/indexed path (e.g. `"database.ports.0"`) exists.
 
-### `TomlDoc.get_path` · [L2450](https://github.com/egoist/grace/blob/master/std/toml.grace#L2450)
+### `TomlDoc.get_path` · [L2463](https://github.com/egoist/grace/blob/master/std/toml.grace#L2463)
 
 ```grace
 pub fn get_path(self, path: str) -> str
@@ -169,7 +169,7 @@ pub fn get_path(self, path: str) -> str
 
 Resolves dotted/indexed path (e.g. `"products.1.name"`) as a string, or `""`.
 
-### `TomlDoc.get_path_i64` · [L2457](https://github.com/egoist/grace/blob/master/std/toml.grace#L2457)
+### `TomlDoc.get_path_i64` · [L2470](https://github.com/egoist/grace/blob/master/std/toml.grace#L2470)
 
 ```grace
 pub fn get_path_i64(self, path: str) -> i64
@@ -177,7 +177,7 @@ pub fn get_path_i64(self, path: str) -> i64
 
 Resolves dotted/indexed path as an `i64`, or `0`.
 
-### `TomlDoc.get_path_f64` · [L2469](https://github.com/egoist/grace/blob/master/std/toml.grace#L2469)
+### `TomlDoc.get_path_f64` · [L2482](https://github.com/egoist/grace/blob/master/std/toml.grace#L2482)
 
 ```grace
 pub fn get_path_f64(self, path: str) -> f64
@@ -185,7 +185,7 @@ pub fn get_path_f64(self, path: str) -> f64
 
 Resolves dotted/indexed path as an `f64`, or `0.0`.
 
-### `TomlDoc.get_path_bool` · [L2480](https://github.com/egoist/grace/blob/master/std/toml.grace#L2480)
+### `TomlDoc.get_path_bool` · [L2493](https://github.com/egoist/grace/blob/master/std/toml.grace#L2493)
 
 ```grace
 pub fn get_path_bool(self, path: str) -> bool
@@ -193,7 +193,7 @@ pub fn get_path_bool(self, path: str) -> bool
 
 Resolves dotted/indexed path as a `bool`.
 
-### `TomlDoc.path_len` · [L2488](https://github.com/egoist/grace/blob/master/std/toml.grace#L2488)
+### `TomlDoc.path_len` · [L2501](https://github.com/egoist/grace/blob/master/std/toml.grace#L2501)
 
 ```grace
 pub fn path_len(self, path: str) -> i64
@@ -201,7 +201,7 @@ pub fn path_len(self, path: str) -> i64
 
 Returns number of children of the table or array at `path` (or `0`).
 
-### `TomlDoc.path_kind` · [L2495](https://github.com/egoist/grace/blob/master/std/toml.grace#L2495)
+### `TomlDoc.path_kind` · [L2508](https://github.com/egoist/grace/blob/master/std/toml.grace#L2508)
 
 ```grace
 pub fn path_kind(self, path: str) -> i64
@@ -209,7 +209,7 @@ pub fn path_kind(self, path: str) -> i64
 
 Returns value kind tag at `path` (`0=null, 1=bool, 2=int, 3=float, 4/5=str, 6=datetime, 7=array, 8=table`, or `-1`).
 
-### `TomlDoc.keys` · [L2502](https://github.com/egoist/grace/blob/master/std/toml.grace#L2502)
+### `TomlDoc.keys` · [L2515](https://github.com/egoist/grace/blob/master/std/toml.grace#L2515)
 
 ```grace
 pub fn keys(self) -> StrVec
@@ -217,7 +217,7 @@ pub fn keys(self) -> StrVec
 
 Returns top-level keys of the root table as a `StrVec`.
 
-### `TomlDoc.to_json` · [L2528](https://github.com/egoist/grace/blob/master/std/toml.grace#L2528)
+### `TomlDoc.to_json` · [L2541](https://github.com/egoist/grace/blob/master/std/toml.grace#L2541)
 
 ```grace
 pub fn to_json(self) -> str
@@ -225,7 +225,7 @@ pub fn to_json(self) -> str
 
 Transcodes the parsed TOML document into compact RFC 8259 JSON.
 
-### `TomlBuilder.new` · [L2564](https://github.com/egoist/grace/blob/master/std/toml.grace#L2564)
+### `TomlBuilder.new` · [L2577](https://github.com/egoist/grace/blob/master/std/toml.grace#L2577)
 
 ```grace
 pub fn new() -> TomlBuilder
@@ -233,7 +233,7 @@ pub fn new() -> TomlBuilder
 
 Creates a new empty `TomlBuilder`.
 
-### `TomlBuilder.with_capacity` · [L2569](https://github.com/egoist/grace/blob/master/std/toml.grace#L2569)
+### `TomlBuilder.with_capacity` · [L2582](https://github.com/egoist/grace/blob/master/std/toml.grace#L2582)
 
 ```grace
 pub fn with_capacity(cap: i64) -> TomlBuilder
@@ -241,7 +241,7 @@ pub fn with_capacity(cap: i64) -> TomlBuilder
 
 Creates a `TomlBuilder` pre-allocated with `cap` bytes.
 
-### `TomlBuilder.table` · [L2579](https://github.com/egoist/grace/blob/master/std/toml.grace#L2579)
+### `TomlBuilder.table` · [L2592](https://github.com/egoist/grace/blob/master/std/toml.grace#L2592)
 
 ```grace
 pub fn table(mut self, name: str)
@@ -249,7 +249,7 @@ pub fn table(mut self, name: str)
 
 Emits a `[name]` table header.
 
-### `TomlBuilder.array_table` · [L2590](https://github.com/egoist/grace/blob/master/std/toml.grace#L2590)
+### `TomlBuilder.array_table` · [L2603](https://github.com/egoist/grace/blob/master/std/toml.grace#L2603)
 
 ```grace
 pub fn array_table(mut self, name: str)
@@ -257,7 +257,7 @@ pub fn array_table(mut self, name: str)
 
 Emits a `[[name]]` array-of-tables header.
 
-### `TomlBuilder.kv_str` · [L2600](https://github.com/egoist/grace/blob/master/std/toml.grace#L2600)
+### `TomlBuilder.kv_str` · [L2613](https://github.com/egoist/grace/blob/master/std/toml.grace#L2613)
 
 ```grace
 pub fn kv_str(mut self, k: str, v: str)
@@ -265,7 +265,7 @@ pub fn kv_str(mut self, k: str, v: str)
 
 Emits `k = "v"` with TOML escaping.
 
-### `TomlBuilder.kv_i64` · [L2609](https://github.com/egoist/grace/blob/master/std/toml.grace#L2609)
+### `TomlBuilder.kv_i64` · [L2622](https://github.com/egoist/grace/blob/master/std/toml.grace#L2622)
 
 ```grace
 pub fn kv_i64(mut self, k: str, v: i64)
@@ -273,7 +273,7 @@ pub fn kv_i64(mut self, k: str, v: i64)
 
 Emits `k = v` for integer `v`.
 
-### `TomlBuilder.kv_f64` · [L2618](https://github.com/egoist/grace/blob/master/std/toml.grace#L2618)
+### `TomlBuilder.kv_f64` · [L2631](https://github.com/egoist/grace/blob/master/std/toml.grace#L2631)
 
 ```grace
 pub fn kv_f64(mut self, k: str, v: f64)
@@ -281,7 +281,7 @@ pub fn kv_f64(mut self, k: str, v: f64)
 
 Emits `k = v` for floating-point `v`.
 
-### `TomlBuilder.kv_bool` · [L2627](https://github.com/egoist/grace/blob/master/std/toml.grace#L2627)
+### `TomlBuilder.kv_bool` · [L2640](https://github.com/egoist/grace/blob/master/std/toml.grace#L2640)
 
 ```grace
 pub fn kv_bool(mut self, k: str, v: bool)
@@ -289,7 +289,7 @@ pub fn kv_bool(mut self, k: str, v: bool)
 
 Emits `k = true|false`.
 
-### `TomlBuilder.kv_i64_array` · [L2639](https://github.com/egoist/grace/blob/master/std/toml.grace#L2639)
+### `TomlBuilder.kv_i64_array` · [L2652](https://github.com/egoist/grace/blob/master/std/toml.grace#L2652)
 
 ```grace
 pub fn kv_i64_array(mut self, k: str, v: Vec[i64])
@@ -297,7 +297,7 @@ pub fn kv_i64_array(mut self, k: str, v: Vec[i64])
 
 Emits `k = [a, b, c]` from a `Vec[i64]`.
 
-### `TomlBuilder.kv_str_array` · [L2654](https://github.com/egoist/grace/blob/master/std/toml.grace#L2654)
+### `TomlBuilder.kv_str_array` · [L2667](https://github.com/egoist/grace/blob/master/std/toml.grace#L2667)
 
 ```grace
 pub fn kv_str_array(mut self, k: str, v: StrVec)
@@ -305,7 +305,7 @@ pub fn kv_str_array(mut self, k: str, v: StrVec)
 
 Emits `k = ["a", "b"]` from a `StrVec`.
 
-### `TomlBuilder.comment` · [L2670](https://github.com/egoist/grace/blob/master/std/toml.grace#L2670)
+### `TomlBuilder.comment` · [L2683](https://github.com/egoist/grace/blob/master/std/toml.grace#L2683)
 
 ```grace
 pub fn comment(mut self, text: str)
@@ -313,7 +313,7 @@ pub fn comment(mut self, text: str)
 
 Emits a `# text` comment line.
 
-### `TomlBuilder.blank` · [L2679](https://github.com/egoist/grace/blob/master/std/toml.grace#L2679)
+### `TomlBuilder.blank` · [L2692](https://github.com/egoist/grace/blob/master/std/toml.grace#L2692)
 
 ```grace
 pub fn blank(mut self)
@@ -321,7 +321,7 @@ pub fn blank(mut self)
 
 Emits a blank separator line.
 
-### `TomlBuilder.finish` · [L2685](https://github.com/egoist/grace/blob/master/std/toml.grace#L2685)
+### `TomlBuilder.finish` · [L2698](https://github.com/egoist/grace/blob/master/std/toml.grace#L2698)
 
 ```grace
 pub fn finish(self) -> str

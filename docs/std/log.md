@@ -21,7 +21,7 @@ Grace Structured Logging Suite (`std.log`).
 
 ## Types & Structs
 
-### `LogRecord` · [L151](https://github.com/egoist/grace/blob/master/std/log.grace#L151)
+### `LogRecord` · [L155](https://github.com/egoist/grace/blob/master/std/log.grace#L155)
 
 ```grace
 pub struct LogRecord {
@@ -39,7 +39,7 @@ pub struct LogRecord {
 
 Fluent structured log entry builder returned by `Logger.info(...)` / `log.info(...)`.
 
-### `Logger` · [L291](https://github.com/egoist/grace/blob/master/std/log.grace#L291)
+### `Logger` · [L295](https://github.com/egoist/grace/blob/master/std/log.grace#L295)
 
 ```grace
 pub struct Logger {
@@ -122,7 +122,7 @@ pub fn parse_level(s: str) -> i64
 Parses a case-insensitive level string (`"trace"`, `"debug"`, `"info"`, `"warn"`,
 `"warning"`, `"error"`, `"off"`), defaulting to `LOG_INFO`.
 
-### `set_level` · [L424](https://github.com/egoist/grace/blob/master/std/log.grace#L424)
+### `set_level` · [L428](https://github.com/egoist/grace/blob/master/std/log.grace#L428)
 
 ```grace
 pub fn set_level(level: i64)
@@ -130,7 +130,7 @@ pub fn set_level(level: i64)
 
 Sets the global default logger minimum level (`LOG_TRACE` .. `LOG_OFF`).
 
-### `get_level` · [L429](https://github.com/egoist/grace/blob/master/std/log.grace#L429)
+### `get_level` · [L433](https://github.com/egoist/grace/blob/master/std/log.grace#L433)
 
 ```grace
 pub fn get_level() -> i64
@@ -138,7 +138,7 @@ pub fn get_level() -> i64
 
 Returns the current global default logger minimum level.
 
-### `set_json` · [L434](https://github.com/egoist/grace/blob/master/std/log.grace#L434)
+### `set_json` · [L438](https://github.com/egoist/grace/blob/master/std/log.grace#L438)
 
 ```grace
 pub fn set_json(enabled: bool)
@@ -146,7 +146,7 @@ pub fn set_json(enabled: bool)
 
 Enables (`true`) or disables (`false`) compact JSON-lines output on the global logger.
 
-### `is_json` · [L439](https://github.com/egoist/grace/blob/master/std/log.grace#L439)
+### `is_json` · [L443](https://github.com/egoist/grace/blob/master/std/log.grace#L443)
 
 ```grace
 pub fn is_json() -> bool
@@ -154,7 +154,7 @@ pub fn is_json() -> bool
 
 Returns `true` if the global logger is configured for JSON output.
 
-### `set_ansi` · [L444](https://github.com/egoist/grace/blob/master/std/log.grace#L444)
+### `set_ansi` · [L448](https://github.com/egoist/grace/blob/master/std/log.grace#L448)
 
 ```grace
 pub fn set_ansi(enabled: bool)
@@ -162,7 +162,7 @@ pub fn set_ansi(enabled: bool)
 
 Enables or disables ANSI color output on the global logger (text format).
 
-### `set_timestamps` · [L449](https://github.com/egoist/grace/blob/master/std/log.grace#L449)
+### `set_timestamps` · [L453](https://github.com/egoist/grace/blob/master/std/log.grace#L453)
 
 ```grace
 pub fn set_timestamps(enabled: bool)
@@ -170,7 +170,7 @@ pub fn set_timestamps(enabled: bool)
 
 Enables or disables ISO-8601 UTC timestamps on the global logger.
 
-### `default_logger` · [L454](https://github.com/egoist/grace/blob/master/std/log.grace#L454)
+### `default_logger` · [L458](https://github.com/egoist/grace/blob/master/std/log.grace#L458)
 
 ```grace
 pub fn default_logger() -> Logger
@@ -178,7 +178,7 @@ pub fn default_logger() -> Logger
 
 Returns a `Logger` snapshot matching the current global configuration.
 
-### `trace` · [L465](https://github.com/egoist/grace/blob/master/std/log.grace#L465)
+### `trace` · [L469](https://github.com/egoist/grace/blob/master/std/log.grace#L469)
 
 ```grace
 pub fn trace(msg: str) -> LogRecord
@@ -186,7 +186,7 @@ pub fn trace(msg: str) -> LogRecord
 
 Starts a `TRACE` record using the global logger configuration.
 
-### `debug` · [L468](https://github.com/egoist/grace/blob/master/std/log.grace#L468)
+### `debug` · [L472](https://github.com/egoist/grace/blob/master/std/log.grace#L472)
 
 ```grace
 pub fn debug(msg: str) -> LogRecord
@@ -194,7 +194,7 @@ pub fn debug(msg: str) -> LogRecord
 
 Starts a `DEBUG` record using the global logger configuration.
 
-### `info` · [L471](https://github.com/egoist/grace/blob/master/std/log.grace#L471)
+### `info` · [L475](https://github.com/egoist/grace/blob/master/std/log.grace#L475)
 
 ```grace
 pub fn info(msg: str) -> LogRecord
@@ -202,7 +202,7 @@ pub fn info(msg: str) -> LogRecord
 
 Starts an `INFO` record using the global logger configuration.
 
-### `warn` · [L474](https://github.com/egoist/grace/blob/master/std/log.grace#L474)
+### `warn` · [L478](https://github.com/egoist/grace/blob/master/std/log.grace#L478)
 
 ```grace
 pub fn warn(msg: str) -> LogRecord
@@ -210,7 +210,7 @@ pub fn warn(msg: str) -> LogRecord
 
 Starts a `WARN` record using the global logger configuration.
 
-### `error` · [L477](https://github.com/egoist/grace/blob/master/std/log.grace#L477)
+### `error` · [L481](https://github.com/egoist/grace/blob/master/std/log.grace#L481)
 
 ```grace
 pub fn error(msg: str) -> LogRecord
@@ -220,7 +220,7 @@ Starts an `ERROR` record using the global logger configuration.
 
 ## Methods
 
-### `LogRecord.is_enabled` · [L165](https://github.com/egoist/grace/blob/master/std/log.grace#L165)
+### `LogRecord.is_enabled` · [L169](https://github.com/egoist/grace/blob/master/std/log.grace#L169)
 
 ```grace
 pub fn is_enabled(self) -> bool
@@ -228,7 +228,7 @@ pub fn is_enabled(self) -> bool
 
 Returns `true` if this record passes the logger's minimum severity threshold.
 
-### `LogRecord.at_timestamp` · [L170](https://github.com/egoist/grace/blob/master/std/log.grace#L170)
+### `LogRecord.at_timestamp` · [L174](https://github.com/egoist/grace/blob/master/std/log.grace#L174)
 
 ```grace
 pub fn at_timestamp(take self, unix_sec: i64) -> LogRecord
@@ -236,7 +236,7 @@ pub fn at_timestamp(take self, unix_sec: i64) -> LogRecord
 
 Overrides the record's Unix timestamp (in seconds) — useful for deterministic formatting/tests.
 
-### `LogRecord.kv_str` · [L176](https://github.com/egoist/grace/blob/master/std/log.grace#L176)
+### `LogRecord.kv_str` · [L180](https://github.com/egoist/grace/blob/master/std/log.grace#L180)
 
 ```grace
 pub fn kv_str(take self, k: str, v: str) -> LogRecord
@@ -244,7 +244,7 @@ pub fn kv_str(take self, k: str, v: str) -> LogRecord
 
 Attaches a string structured field `k = v`.
 
-### `LogRecord.kv_i64` · [L189](https://github.com/egoist/grace/blob/master/std/log.grace#L189)
+### `LogRecord.kv_i64` · [L193](https://github.com/egoist/grace/blob/master/std/log.grace#L193)
 
 ```grace
 pub fn kv_i64(take self, k: str, v: i64) -> LogRecord
@@ -252,7 +252,7 @@ pub fn kv_i64(take self, k: str, v: i64) -> LogRecord
 
 Attaches a 64-bit integer structured field `k = v`.
 
-### `LogRecord.kv_f64` · [L198](https://github.com/egoist/grace/blob/master/std/log.grace#L198)
+### `LogRecord.kv_f64` · [L202](https://github.com/egoist/grace/blob/master/std/log.grace#L202)
 
 ```grace
 pub fn kv_f64(take self, k: str, v: f64) -> LogRecord
@@ -260,7 +260,7 @@ pub fn kv_f64(take self, k: str, v: f64) -> LogRecord
 
 Attaches a floating-point structured field `k = v` (encodes non-finite values as `null` in JSON).
 
-### `LogRecord.kv_bool` · [L211](https://github.com/egoist/grace/blob/master/std/log.grace#L211)
+### `LogRecord.kv_bool` · [L215](https://github.com/egoist/grace/blob/master/std/log.grace#L215)
 
 ```grace
 pub fn kv_bool(take self, k: str, v: bool) -> LogRecord
@@ -268,7 +268,7 @@ pub fn kv_bool(take self, k: str, v: bool) -> LogRecord
 
 Attaches a boolean structured field `k = true|false`.
 
-### `LogRecord.kv_null` · [L220](https://github.com/egoist/grace/blob/master/std/log.grace#L220)
+### `LogRecord.kv_null` · [L224](https://github.com/egoist/grace/blob/master/std/log.grace#L224)
 
 ```grace
 pub fn kv_null(take self, k: str) -> LogRecord
@@ -276,7 +276,7 @@ pub fn kv_null(take self, k: str) -> LogRecord
 
 Attaches a `null` structured field `k = null`.
 
-### `LogRecord.format` · [L230](https://github.com/egoist/grace/blob/master/std/log.grace#L230)
+### `LogRecord.format` · [L234](https://github.com/egoist/grace/blob/master/std/log.grace#L234)
 
 ```grace
 pub fn format(self) -> str
@@ -285,7 +285,7 @@ pub fn format(self) -> str
 Renders this record as a formatted line (`""` if filtered out by min level).
 Does not write to stderr, making it ideal for testing or custom sinks.
 
-### `LogRecord.emit` · [L284](https://github.com/egoist/grace/blob/master/std/log.grace#L284)
+### `LogRecord.emit` · [L288](https://github.com/egoist/grace/blob/master/std/log.grace#L288)
 
 ```grace
 pub fn emit(self)
@@ -293,7 +293,7 @@ pub fn emit(self)
 
 Formats and writes this log record to `stderr` (no-op if filtered by min level).
 
-### `Logger.new` · [L301](https://github.com/egoist/grace/blob/master/std/log.grace#L301)
+### `Logger.new` · [L305](https://github.com/egoist/grace/blob/master/std/log.grace#L305)
 
 ```grace
 pub fn new() -> Logger
@@ -301,7 +301,7 @@ pub fn new() -> Logger
 
 Creates a new logger with default settings (`LOG_INFO`, plain text, ISO-8601 timestamps).
 
-### `Logger.with_level` · [L312](https://github.com/egoist/grace/blob/master/std/log.grace#L312)
+### `Logger.with_level` · [L316](https://github.com/egoist/grace/blob/master/std/log.grace#L316)
 
 ```grace
 pub fn with_level(level: i64) -> Logger
@@ -309,7 +309,7 @@ pub fn with_level(level: i64) -> Logger
 
 Creates a plain-text logger with explicit minimum severity `level`.
 
-### `Logger.text` · [L323](https://github.com/egoist/grace/blob/master/std/log.grace#L323)
+### `Logger.text` · [L327](https://github.com/egoist/grace/blob/master/std/log.grace#L327)
 
 ```grace
 pub fn text(level: i64) -> Logger
@@ -317,7 +317,7 @@ pub fn text(level: i64) -> Logger
 
 Creates a plain-text logger at `level`.
 
-### `Logger.pretty` · [L328](https://github.com/egoist/grace/blob/master/std/log.grace#L328)
+### `Logger.pretty` · [L332](https://github.com/egoist/grace/blob/master/std/log.grace#L332)
 
 ```grace
 pub fn pretty(level: i64) -> Logger
@@ -325,7 +325,7 @@ pub fn pretty(level: i64) -> Logger
 
 Creates an ANSI-colorized terminal text logger at `level`.
 
-### `Logger.json` · [L339](https://github.com/egoist/grace/blob/master/std/log.grace#L339)
+### `Logger.json` · [L343](https://github.com/egoist/grace/blob/master/std/log.grace#L343)
 
 ```grace
 pub fn json(level: i64) -> Logger
@@ -333,7 +333,7 @@ pub fn json(level: i64) -> Logger
 
 Creates a compact RFC 8259 JSON-lines logger at `level`.
 
-### `Logger.named` · [L350](https://github.com/egoist/grace/blob/master/std/log.grace#L350)
+### `Logger.named` · [L354](https://github.com/egoist/grace/blob/master/std/log.grace#L354)
 
 ```grace
 pub fn named(name: str, level: i64) -> Logger
@@ -341,7 +341,7 @@ pub fn named(name: str, level: i64) -> Logger
 
 Creates a named component logger at `level`.
 
-### `Logger.set_level` · [L361](https://github.com/egoist/grace/blob/master/std/log.grace#L361)
+### `Logger.set_level` · [L365](https://github.com/egoist/grace/blob/master/std/log.grace#L365)
 
 ```grace
 pub fn set_level(mut self, level: i64)
@@ -349,7 +349,7 @@ pub fn set_level(mut self, level: i64)
 
 Sets the minimum severity threshold.
 
-### `Logger.set_format` · [L364](https://github.com/egoist/grace/blob/master/std/log.grace#L364)
+### `Logger.set_format` · [L368](https://github.com/egoist/grace/blob/master/std/log.grace#L368)
 
 ```grace
 pub fn set_format(mut self, fmt: i64)
@@ -357,7 +357,7 @@ pub fn set_format(mut self, fmt: i64)
 
 Sets the output format (`LOG_FMT_TEXT` or `LOG_FMT_JSON`).
 
-### `Logger.set_json` · [L367](https://github.com/egoist/grace/blob/master/std/log.grace#L367)
+### `Logger.set_json` · [L371](https://github.com/egoist/grace/blob/master/std/log.grace#L371)
 
 ```grace
 pub fn set_json(mut self, enabled: bool)
@@ -365,7 +365,7 @@ pub fn set_json(mut self, enabled: bool)
 
 Switches between JSON lines (`true`) and human-readable text (`false`).
 
-### `Logger.set_ansi` · [L372](https://github.com/egoist/grace/blob/master/std/log.grace#L372)
+### `Logger.set_ansi` · [L376](https://github.com/egoist/grace/blob/master/std/log.grace#L376)
 
 ```grace
 pub fn set_ansi(mut self, enabled: bool)
@@ -373,7 +373,7 @@ pub fn set_ansi(mut self, enabled: bool)
 
 Enables or disables ANSI color sequences in text mode.
 
-### `Logger.set_timestamps` · [L375](https://github.com/egoist/grace/blob/master/std/log.grace#L375)
+### `Logger.set_timestamps` · [L379](https://github.com/egoist/grace/blob/master/std/log.grace#L379)
 
 ```grace
 pub fn set_timestamps(mut self, enabled: bool)
@@ -381,7 +381,7 @@ pub fn set_timestamps(mut self, enabled: bool)
 
 Enables or disables ISO-8601 UTC timestamps.
 
-### `Logger.set_name` · [L378](https://github.com/egoist/grace/blob/master/std/log.grace#L378)
+### `Logger.set_name` · [L382](https://github.com/egoist/grace/blob/master/std/log.grace#L382)
 
 ```grace
 pub fn set_name(mut self, name: str)
@@ -389,7 +389,7 @@ pub fn set_name(mut self, name: str)
 
 Sets the logger component name.
 
-### `Logger.is_enabled` · [L381](https://github.com/egoist/grace/blob/master/std/log.grace#L381)
+### `Logger.is_enabled` · [L385](https://github.com/egoist/grace/blob/master/std/log.grace#L385)
 
 ```grace
 pub fn is_enabled(self, level: i64) -> bool
@@ -397,7 +397,7 @@ pub fn is_enabled(self, level: i64) -> bool
 
 Returns `true` if records at `level` will be emitted.
 
-### `Logger.log` · [L386](https://github.com/egoist/grace/blob/master/std/log.grace#L386)
+### `Logger.log` · [L390](https://github.com/egoist/grace/blob/master/std/log.grace#L390)
 
 ```grace
 pub fn log(self, level: i64, msg: str) -> LogRecord
@@ -405,7 +405,7 @@ pub fn log(self, level: i64, msg: str) -> LogRecord
 
 Starts building a structured `LogRecord` at `level` with message `msg`.
 
-### `Logger.trace` · [L404](https://github.com/egoist/grace/blob/master/std/log.grace#L404)
+### `Logger.trace` · [L408](https://github.com/egoist/grace/blob/master/std/log.grace#L408)
 
 ```grace
 pub fn trace(self, msg: str) -> LogRecord
@@ -413,7 +413,7 @@ pub fn trace(self, msg: str) -> LogRecord
 
 Starts a `TRACE` structured log record.
 
-### `Logger.debug` · [L407](https://github.com/egoist/grace/blob/master/std/log.grace#L407)
+### `Logger.debug` · [L411](https://github.com/egoist/grace/blob/master/std/log.grace#L411)
 
 ```grace
 pub fn debug(self, msg: str) -> LogRecord
@@ -421,7 +421,7 @@ pub fn debug(self, msg: str) -> LogRecord
 
 Starts a `DEBUG` structured log record.
 
-### `Logger.info` · [L410](https://github.com/egoist/grace/blob/master/std/log.grace#L410)
+### `Logger.info` · [L414](https://github.com/egoist/grace/blob/master/std/log.grace#L414)
 
 ```grace
 pub fn info(self, msg: str) -> LogRecord
@@ -429,7 +429,7 @@ pub fn info(self, msg: str) -> LogRecord
 
 Starts an `INFO` structured log record.
 
-### `Logger.warn` · [L413](https://github.com/egoist/grace/blob/master/std/log.grace#L413)
+### `Logger.warn` · [L417](https://github.com/egoist/grace/blob/master/std/log.grace#L417)
 
 ```grace
 pub fn warn(self, msg: str) -> LogRecord
@@ -437,7 +437,7 @@ pub fn warn(self, msg: str) -> LogRecord
 
 Starts a `WARN` structured log record.
 
-### `Logger.error` · [L416](https://github.com/egoist/grace/blob/master/std/log.grace#L416)
+### `Logger.error` · [L420](https://github.com/egoist/grace/blob/master/std/log.grace#L420)
 
 ```grace
 pub fn error(self, msg: str) -> LogRecord
