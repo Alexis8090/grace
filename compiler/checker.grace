@@ -4,7 +4,7 @@
 
 use std.str
 use std.bits
-use std.collections.{HashMap, HashSet, StrMap}
+use std.collections.{HashMap, HashSet, StrMap, Dict}
 use std.sync.AtomicI64
 use std.time
 use std.io
@@ -115,6 +115,24 @@ static mut g_chk_pkg_caps: StrMap = 0
 static mut g_chk_pkg_test_caps: StrMap = 0
 static mut g_chk_pkg_ffi_pol: i64 = 0
 static mut g_chk_pkg_ffi_libs: StrMap = 0
+static mut g_chk_dep_ffi_init: i64 = 0
+static mut g_chk_dep_ffi: Dict = 0       // dep alias -> "Deny" | "SandboxWasm" | "TrustedNative"
+static mut g_chk_dep_ffi_libs: Dict = 0  // dep alias -> comma-separated TrustedNative libraries
+static mut g_chk_dep_caps: Dict = 0      // dep alias -> "*" (unconstrained) or comma-separated caps
+static mut g_chk_direct_deps: StrMap = 0 // direct dependency aliases from root package.grace
+static mut g_chk_grant_vias: StrVec = 0
+static mut g_chk_grant_caps: StrVec = 0
+static mut g_chk_grant_ffi: StrVec = 0
+static mut g_chk_grant_ffi_libs: StrVec = 0
+
+struct GrantInfo {
+    alias: str,
+    caps: str,
+    ffi: str,
+    libs: str,
+    constrained: bool,
+    is_dep: bool,
+}
 
 pub fn chk_set_pkg_ffi_policy(policy: i64, trusted_libs: StrVec) {
     if g_chk_pkg_caps_init == 0 {
@@ -156,6 +174,132 @@ pub fn chk_set_pkg_caps(enforced: bool, caps: StrVec, test_caps: StrVec) {
             i += 1
         }
     }
+}
+
+pub fn chk_set_pkg_dep_grants(
+    aliases: StrVec, caps_csv: StrVec, ffi_tiers: StrVec, ffi_libs_csv: StrVec,
+) {
+    if g_chk_dep_ffi_init == 0 {
+        g_chk_dep_ffi = Dict.with_capacity(8)
+        g_chk_dep_ffi_libs = Dict.with_capacity(8)
+        g_chk_dep_caps = Dict.with_capacity(8)
+        g_chk_direct_deps = StrMap.with_capacity(8)
+        g_chk_grant_vias = StrVec.with_capacity(8)
+        g_chk_grant_caps = StrVec.with_capacity(8)
+        g_chk_grant_ffi = StrVec.with_capacity(8)
+        g_chk_grant_ffi_libs = StrVec.with_capacity(8)
+        g_chk_dep_ffi_init = 1
+    } else {
+        g_chk_dep_ffi.clear()
+        g_chk_dep_ffi_libs.clear()
+        g_chk_dep_caps.clear()
+        g_chk_direct_deps.clear()
+        g_chk_grant_vias.clear()
+        g_chk_grant_caps.clear()
+        g_chk_grant_ffi.clear()
+        g_chk_grant_ffi_libs.clear()
+    }
+    var i: i64 = 0
+    while i < aliases.len() {
+        let al = aliases.get(i)
+        g_chk_direct_deps.insert(al, 1)
+        g_chk_dep_ffi.set(al, ffi_tiers.get(i))
+        g_chk_dep_ffi_libs.set(al, ffi_libs_csv.get(i))
+        g_chk_dep_caps.set(al, caps_csv.get(i))
+        i += 1
+    }
+}
+
+pub fn chk_set_pkg_grants(vias: StrVec, caps_csv: StrVec, ffi_tiers: StrVec, ffi_libs_csv: StrVec) {
+    if g_chk_dep_ffi_init == 0 {
+        g_chk_dep_ffi = Dict.with_capacity(8)
+        g_chk_dep_ffi_libs = Dict.with_capacity(8)
+        g_chk_dep_caps = Dict.with_capacity(8)
+        g_chk_direct_deps = StrMap.with_capacity(8)
+        g_chk_grant_vias = StrVec.with_capacity(8)
+        g_chk_grant_caps = StrVec.with_capacity(8)
+        g_chk_grant_ffi = StrVec.with_capacity(8)
+        g_chk_grant_ffi_libs = StrVec.with_capacity(8)
+        g_chk_dep_ffi_init = 1
+    } else {
+        g_chk_grant_vias.clear()
+        g_chk_grant_caps.clear()
+        g_chk_grant_ffi.clear()
+        g_chk_grant_ffi_libs.clear()
+    }
+    var i: i64 = 0
+    while i < vias.len() {
+        g_chk_grant_vias.push(vias.get(i))
+        g_chk_grant_caps.push(caps_csv.get(i))
+        g_chk_grant_ffi.push(ffi_tiers.get(i))
+        g_chk_grant_ffi_libs.push(ffi_libs_csv.get(i))
+        i += 1
+    }
+}
+
+/// Resolves the effective capability and FFI grant for a module purely from
+/// read-only module-origin and manifest tables (safe under `par_run`).
+fn chk_resolve_grant_for_module(mid: i64) -> GrantInfo {
+    if mid < 0 || mid >= g_mod_key.len() || g_mod_is_std[mid] != 0 || g_chk_dep_ffi_init == 0 {
+        return GrantInfo { alias: "", caps: "*", ffi: "", libs: "", constrained: false, is_dep: false }
+    }
+    let orig: i64 = if mid < g_mod_origin.len() { g_mod_origin[mid] } else { MOD_ORIGIN_ROOT }
+    if orig == MOD_ORIGIN_ROOT {
+        return GrantInfo { alias: "", caps: "*", ffi: "", libs: "", constrained: false, is_dep: false }
+    }
+    let chain = if mid < g_mod_dep_chain.len() { g_mod_dep_chain.get(mid) } else { "" }
+    let label = if str.len(chain) > 0 { chain } else { g_mod_key.get(mid) }
+    if orig == MOD_ORIGIN_DIRECT_DEP {
+        if g_chk_direct_deps.contains(chain) {
+            let dc = g_chk_dep_caps.get_or(chain, "*")
+            let df = g_chk_dep_ffi.get_or(chain, "Deny")
+            let dl = g_chk_dep_ffi_libs.get_or(chain, "")
+            let cons = !(str.eq(dc, "*") && str.len(df) == 0)
+            return GrantInfo { alias: label, caps: dc, ffi: df, libs: dl, constrained: cons, is_dep: true }
+        }
+        return GrantInfo { alias: label, caps: "", ffi: "Deny", libs: "", constrained: true, is_dep: true }
+    }
+    // Transitive dependency: match an explicit root `Grant { via: [...] }` by full
+    // dependency chain (e.g. "foreign/trans"). Fail closed if no grant matches.
+    var best: i64 = -1
+    var i: i64 = 0
+    while i < g_chk_grant_vias.len() {
+        if str.eq(g_chk_grant_vias.get(i), chain) {
+            best = i
+            break
+        }
+        i += 1
+    }
+    if best < 0 {
+        return GrantInfo { alias: label, caps: "", ffi: "Deny", libs: "", constrained: true, is_dep: true }
+    }
+    GrantInfo {
+        alias: label,
+        caps: g_chk_grant_caps.get(best),
+        ffi: g_chk_grant_ffi.get(best),
+        libs: g_chk_grant_ffi_libs.get(best),
+        constrained: true,
+        is_dep: true,
+    }
+}
+
+fn chk_csv_has(csv: str, needle: str) -> bool {
+    if str.len(csv) == 0 { return false }
+    if str.eq(str.trim(csv), needle) { return true }
+    let parts = str.split(csv, ",")
+    var i: i64 = 0
+    while i < parts.len() {
+        if str.eq(str.trim(parts.get(i)), needle) { return true }
+        i += 1
+    }
+    false
+}
+
+fn chk_cap_in_csv(csv: str, eff: str) -> bool {
+    if str.eq(csv, "*") { return true }
+    if !chk_is_builtin_host_cap(eff) { return true }
+    if chk_csv_has(csv, "All") || chk_csv_has(csv, "IO") { return true }
+    chk_csv_has(csv, eff)
 }
 
 fn chk_is_builtin_host_cap(eff: str) -> bool {
@@ -6531,11 +6675,16 @@ fn check_view_node(mut c: ChkCtx, vn: i64, is_html: bool) {
 fn check_effect_requirement(mut c: ChkCtx, eff_sym: i64, who: str, st: i64, en: i64) {
     if has_with_effect(c, eff_sym) { return }
     if c.cur_fn_is_main_or_test != 0 {
-        if g_chk_pkg_caps_enforced != 0 && c.cur_mod == 0 {
+        if c.cur_mod >= 0 && (c.cur_mod == 0 || g_mod_is_std[c.cur_mod] == 0) {
             let eff = c_sym_str(c, eff_sym)
             let is_test = c.cur_fn_is_main_or_test == 2
-            if !chk_pkg_allows_cap(eff, is_test) {
-                let sec = if is_test { "`caps` or `test_caps`" } else { "`caps`" }
+            let root_ok = if g_chk_pkg_caps_enforced != 0 { chk_pkg_allows_cap(eff, is_test) } else { true }
+            let g = chk_resolve_grant_for_module(c.cur_mod)
+            let dep_ok = chk_cap_in_csv(g.caps, eff)
+            if !root_ok || (g.constrained && !dep_ok) {
+                let sec = if g.is_dep {
+                    "`Dep.caps` / `Grant { via: [...] }`"
+                } else if is_test { "`caps` or `test_caps`" } else { "`caps`" }
                 c_diag_error(mut c,
                     "undeclared_capability",
                     str.concat("package.grace does not grant capability `", str.concat(eff, str.concat("` required by `", str.concat(who, "`")))),
@@ -10424,7 +10573,23 @@ fn check_fn_node(mut c: ChkCtx, f: i64, owner_sym: i64) {
         let ch = ast_child(f, i)
         let ck: i64 = g_n_kind[ch]
         if ck == NK_CLAUSE_EFF {
-            c.cur_fn_effs.push(g_n_sym0[ch])
+            let eff_sym = g_n_sym0[ch]
+            let eff = c_sym_str(c, eff_sym)
+            if c.cur_mod > 0 && g_mod_is_std[c.cur_mod] == 0 && chk_is_builtin_host_cap(eff) {
+                let g = chk_resolve_grant_for_module(c.cur_mod)
+                if g.is_dep {
+                    let root_ok = if g_chk_pkg_caps_enforced != 0 { chk_pkg_allows_cap(eff, false) } else { true }
+                    if !root_ok || (g.constrained && !chk_cap_in_csv(g.caps, eff)) {
+                        let dmsg = str.concat("package.grace does not grant capability `", str.concat(eff, str.concat("` to dependency `", str.concat(g.alias, str.concat("` (module `", str.concat(g_mod_key.get(c.cur_mod), "`)" ))))))
+                        c_diag_error(mut c,
+                            "undeclared_capability",
+                            dmsg,
+                            g_n_start[ch], g_n_end[ch],
+                            "grant it via `Dep.caps` or a root `Grant { via: [...], caps: [...] }` in package.grace, or handle it in a `with ... { ... }` block")
+                    }
+                }
+            }
+            c.cur_fn_effs.push(eff_sym)
         } else if ck == NK_CLAUSE_REQ {
             let req_e: i64 = g_n_i0[ch]
             let rty = check_expr(mut c, req_e, false)
@@ -10717,45 +10882,96 @@ pub fn check_module(mod_node: i64) -> i64 {
         let it = ast_child(mod_node, i)
         let k: i64 = g_n_kind[it]
         if k == NK_TYPE_ALIAS { g_chk_has_alias = 1 }
-        else if k == NK_EXTERN && g_chk_pkg_ffi_pol != FFI_POL_UNSPECIFIED && g_mod_is_std[g_n_mod[it]] == 0 {
+        else if k == NK_EXTERN && g_mod_is_std[g_n_mod[it]] == 0 {
             let tier: i64 = g_n_i0[it]
             let lib_sym: i64 = g_n_sym1[it]
             let lib_name = if lib_sym > 0 { sym_str(lib_sym) } else { "" }
-            if g_chk_pkg_ffi_pol == FFI_POL_DENY {
+            let g = chk_resolve_grant_for_module(g_n_mod[it])
+            let dep_tier = g.ffi
+            let dep_label = if str.len(g.alias) > 0 { g.alias } else { g_mod_key.get(g_n_mod[it]) }
+            // Root policy and per-dep grants intersect: a dependency can only
+            // restrict FFI further, never escalate beyond the root manifest.
+            let eff_deny = g_chk_pkg_ffi_pol == FFI_POL_DENY || str.eq(dep_tier, "Deny")
+            let eff_sandbox = g_chk_pkg_ffi_pol == FFI_POL_SANDBOX_WASM || str.eq(dep_tier, "SandboxWasm")
+            if eff_deny {
                 diag_error(
                     "ffi_policy_denied",
-                    "package.grace sets `ffi: .Deny`, forbidding all `extern` FFI declarations",
+                    if str.eq(dep_tier, "Deny") && g_chk_pkg_ffi_pol != FFI_POL_DENY {
+                        str.concat("package.grace denies FFI (`ffi: .Deny`) for dependency `", str.concat(dep_label, "`"))
+                    } else {
+                        "package.grace sets `ffi: .Deny`, forbidding all `extern` FFI declarations"
+                    },
                     g_n_start[it], g_n_end[it],
                     "set `ffi: .SandboxWasm` for sandboxed Wasm FFI or `ffi: .TrustedNative([...])` for native FFI"
                 )
-            } else if g_chk_pkg_ffi_pol == FFI_POL_SANDBOX_WASM && tier != EXTERN_TIER_SANDBOX_WASM {
+            } else if eff_sandbox && tier != EXTERN_TIER_SANDBOX_WASM {
                 diag_error(
                     "ffi_policy_denied",
                     "package.grace restricts FFI to `FfiGrant.SandboxWasm`, but this `extern` block is not `extern (sandbox: wasm)`",
                     g_n_start[it], g_n_end[it],
                     "annotate with `extern (sandbox: wasm)` or grant `ffi: .TrustedNative([...])` in package.grace"
                 )
-            } else if g_chk_pkg_ffi_pol == FFI_POL_TRUSTED_NATIVE && tier != EXTERN_TIER_SANDBOX_WASM &&
-                      g_chk_pkg_ffi_libs.len() > 0 && str.len(lib_name) > 0
-            {
-                var lcur: i64 = 0
-                let llen = str.len(lib_name)
-                while lcur < llen {
-                    let nl = str.find_from(lib_name, "\n", lcur)
-                    let lend = if nl < 0 { llen } else { nl }
-                    if lend > lcur {
-                        let one_lib = str.slice(lib_name, lcur, lend)
-                        if !g_chk_pkg_ffi_libs.contains(one_lib) {
-                            diag_error(
-                                "ffi_policy_denied",
-                                str.concat("native FFI library `", str.concat(one_lib, "` is not in package.grace `TrustedNative` allowlist")),
-                                g_n_start[it], g_n_end[it],
-                                str.concat("add `\"", str.concat(one_lib, "\"` to `ffi: .TrustedNative([...])` in package.grace"))
-                            )
+            } else if tier != EXTERN_TIER_SANDBOX_WASM {
+                if g_chk_pkg_ffi_pol == FFI_POL_TRUSTED_NATIVE {
+                    if str.len(lib_name) == 0 {
+                        diag_error(
+                            "ffi_policy_denied",
+                            "unannotated native `extern` block has no library name under package.grace `TrustedNative` allowlist",
+                            g_n_start[it], g_n_end[it],
+                            "specify a library with `extern (trusted: native) \"<lib>\"` or `@link(\"<lib>\")` and allowlist it in `ffi: .TrustedNative([...])`"
+                        )
+                    } else {
+                        var lcur: i64 = 0
+                        let llen = str.len(lib_name)
+                        while lcur < llen {
+                            let nl = str.find_from(lib_name, "\n", lcur)
+                            let lend = if nl < 0 { llen } else { nl }
+                            if lend > lcur {
+                                let one_lib = str.slice(lib_name, lcur, lend)
+                                if !g_chk_pkg_ffi_libs.contains(one_lib) {
+                                    diag_error(
+                                        "ffi_policy_denied",
+                                        str.concat("native FFI library `", str.concat(one_lib, "` is not in package.grace `TrustedNative` allowlist")),
+                                        g_n_start[it], g_n_end[it],
+                                        str.concat("add `\"", str.concat(one_lib, "\"` to `ffi: .TrustedNative([...])` in package.grace"))
+                                    )
+                                }
+                            }
+                            if nl < 0 { break }
+                            lcur = nl + 1
                         }
                     }
-                    if nl < 0 { break }
-                    lcur = nl + 1
+                }
+                if str.eq(dep_tier, "TrustedNative") {
+                    let dep_libs = g.libs
+                    if str.len(lib_name) == 0 {
+                        diag_error(
+                            "ffi_policy_denied",
+                            str.concat("unannotated native `extern` block in dependency `", str.concat(dep_label, "` has no library name under `TrustedNative` allowlist")),
+                            g_n_start[it], g_n_end[it],
+                            "specify a library with `extern (trusted: native) \"<lib>\"` or `@link(\"<lib>\")` and allowlist it in the dependency's `ffi: .TrustedNative([...])` grant"
+                        )
+                    } else {
+                        var lcur2: i64 = 0
+                        let llen2 = str.len(lib_name)
+                        while lcur2 < llen2 {
+                            let nl2 = str.find_from(lib_name, "\n", lcur2)
+                            let lend2 = if nl2 < 0 { llen2 } else { nl2 }
+                            if lend2 > lcur2 {
+                                let one_lib2 = str.slice(lib_name, lcur2, lend2)
+                                if !chk_csv_has(dep_libs, one_lib2) {
+                                    diag_error(
+                                        "ffi_policy_denied",
+                                        str.concat("native FFI library `", str.concat(one_lib2, str.concat("` is not granted to dependency `", str.concat(dep_label, "`")))),
+                                        g_n_start[it], g_n_end[it],
+                                        str.concat("add `\"", str.concat(one_lib2, "\"` to the dependency's `ffi: .TrustedNative([...])` grant"))
+                                    )
+                                }
+                            }
+                            if nl2 < 0 { break }
+                            lcur2 = nl2 + 1
+                        }
+                    }
                 }
             }
         }
