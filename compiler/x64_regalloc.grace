@@ -29,6 +29,7 @@
 //     prologue/epilogue overhead!).
 
 use std.bits
+use std.str
 use std.time
 use compiler.mir.*
 use compiler.x64_enc.*
@@ -2491,6 +2492,17 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
         r += 1
     }
 
+    let darwin_cb_tls = darwin && fid < m.fn_flags.len() &&
+        (m.fn_flags[fid] & (MF_C_ABI | MF_EXPORT)) != 0 &&
+        (fid >= m.fn_names.len() || (
+            !str.eq(m.fn_names.get(fid), "main") &&
+            !str.eq(m.fn_names.get(fid), "grace_darwin_tls_get") &&
+            !str.ends_with(m.fn_names.get(fid), "__grace_darwin_tls_get")
+        ))
+    if darwin_cb_tls {
+        has_any_call = true
+    }
+
     res.uses_ymm = uses_ymm
     res.has_calls = has_any_call
     let tp_p23 = if prof_en { time.now_ns() } else { 0 }
@@ -3325,6 +3337,10 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
         di_idx += 1
     }
 
+    if darwin_cb_tls {
+        used_callee = used_callee | (1 << R15)
+    }
+
     res.used_callee_mask = used_callee
     res.num_spills = num_spills
 
@@ -3338,6 +3354,7 @@ fn x64_regalloc_core(m: MirMod, fid: i64, darwin: bool, mut res: RegAllocResult)
 
     let push_pop_frame =
         !omit_fp &&
+        !darwin_cb_tls &&
         can_try_rbp &&
         num_spills == 0
 

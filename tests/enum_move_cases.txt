@@ -97,11 +97,11 @@ fn f0(d: BD) -> i64 { match d { .Full(x) => x.id, .Empty => 0 } }
 0 0 ## only_str ## let v = mks(); let o = BS.Full(v); noise(); match o { .Full(x) => { }, .Empty => {} }
 0 0 ## only_strct ## let v = W { v: mkv() }; let o = BW.Full(v); noise(); match o { .Full(x) => { }, .Empty => {} }
 1 5 ## only_drop ## let v = mk(5); let o = BD.Full(v); noise(); match o { .Full(x) => { }, .Empty => {} }
-0 0 ## structlit ## let v = mkv(); { let o = W { v: v } }; noise(); assert v[3] == 3
+use_after_move ## structlit ## let v = mkv(); { let o = W { v: v } }; noise(); assert v[3] == 3
 0 0 ## structparam ## let v = mkv(); let a = f_structparam(v); noise(); assert v[3] == 3 ## fn f_structparam(v: Vec[i64]) -> i64 { let o = W { v: v }; 1 }
-0 0 ## tuple ## let v = mkv(); { let o = (v, 1) }; noise(); assert v[3] == 3
-0 0 ## push ## let v = mkv(); { var o: Vec[Vec[i64]] = Vec.new(); o.push(v) }; noise(); assert v[3] == 3
-0 0 ## struct_in_enum ## let v = mkv(); { let o = BW.Full(W { v: v }) }; noise(); assert v[3] == 3
+use_after_move ## tuple ## let v = mkv(); { let o = (v, 1) }; noise(); assert v[3] == 3
+use_after_move ## push ## let v = mkv(); { var o: Vec[Vec[i64]] = Vec.new(); o.push(v) }; noise(); assert v[3] == 3
+use_after_move ## struct_in_enum ## let v = mkv(); { let o = BW.Full(W { v: v }) }; noise(); assert v[3] == 3
 0 0 ## branch_ok ## var v = mkv(); if v.len() > 90 { let o = BV.Full(v) } else { assert v[3] == 3 }; noise()
 0 0 ## reassign_ok ## var v = mkv(); { let o = BV.Full(v) }; v = mkv(); noise(); assert v[3] == 3
 0 0 ## take_kw ## let v = mkv(); { let o = BV.Full(take v) }; noise()
@@ -113,9 +113,9 @@ fn f0(d: BD) -> i64 { match d { .Full(x) => x.id, .Empty => 0 } }
 0 0 ## tk_loop_break_ok ## let v = mkv(); for i in 0..3 { eat(take v); break }; noise()
 0 0 ## tk_pattern_only ## let o = BV.Full(mkv()); match o { .Full(x) => { eat(take x) }, .Empty => {} }; noise()
 0 0 ## tk_pattern_temp ## match BV.Full(mkv()) { .Full(x) => { eat(take x) }, .Empty => {} }; noise()
-0 0 ## m_let_if ## let v = mkv(); { let x = if v.len() > 3 { v } else { mkv() } }; noise(); assert v[3] == 3
+use_after_move ## m_let_if ## let v = mkv(); { let x = if v.len() > 3 { v } else { mkv() } }; noise(); assert v[3] == 3
 0 0 ## m_let_if_only ## let v = mkv(); { let x = if v.len() > 3 { v } else { mkv() }; assert x[3] == 3 }; noise()
-0 0 ## m_let_block ## let v = mkv(); { let x = { let q = 1; v } }; noise(); assert v[3] == 3
+use_after_move ## m_let_block ## let v = mkv(); { let x = { let q = 1; v } }; noise(); assert v[3] == 3
 0 0 ## m_ifexpr_only ## let v = mkv(); { let o = BV.Full(if v.len() > 3 { v } else { mkv() }) }; noise()
 1 5 ## m_ifexpr_d ## { let v = mk(5); let o = BD.Full(if v.id > 3 { v } else { mk(7) }) }; assert g_n == 1
 2 8 ## m_ifexpr_d2 ## { let v = mk(1); let o = BD.Full(if v.id > 3 { v } else { mk(7) }) }; assert g_n == 2
@@ -134,16 +134,16 @@ fn f0(d: BD) -> i64 { match d { .Full(x) => x.id, .Empty => 0 } }
 0 0 ## m_str_only_freed ## let v = mks(); let o = BS.Full(v); noise(); match o { .Full(x) => { assert x == mks() }, .Empty => {} }
 0 0 ## m_movecl_once ## let v = mkv(); let f = move || { eat(take v); 1 }; let a = f(); noise()
 0 0 ## m_ctor_arena ## let v = mkv(); let o = BV.Full(v); match o { .Full(x) => { let p = BV.Full(x); match p { .Full(y) => { assert y[3] == 3 }, _ => {} } }, _ => {} }
-0 0 ## st_sl_read ## let v = mkv(); let w = W { v: v }; noise(); assert w.v[3] == 3 && v[3] == 3
+use_after_move ## st_sl_read ## let v = mkv(); let w = W { v: v }; noise(); assert w.v[3] == 3 && v[3] == 3
 0 0 ## st_pushtake_ok ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); o.push(take v); noise(); assert o[0][3] == 3
 0 0 ## st_refill_ok ## var v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); for i in 0..3 { o.push(v); v = mkv() }; eat(take v); noise(); assert o[2][3] == 3
 0 0 ## st_refill_ctor_ok ## var v = mkv(); var o: Vec[BV] = Vec.new(); for i in 0..3 { o.push(BV.Full(v)); v = mkv() }; noise(); match o[1] { .Full(x) => { assert x[3] == 3 }, _ => {} }; assert v[3] == 3
 0 0 ## st_ret_struct_ok ## let w = mk_st_ret_struct_ok(); noise(); assert w.v[3] == 3 ## fn mk_st_ret_struct_ok() -> W { let v = mkv(); W { v: v } }
-0 0 ## st_store_then_ret ## let w = mk_st_store_then_ret(); noise(); assert w[3] == 3 ## fn mk_st_store_then_ret() -> Vec[i64] { let v = mkv(); let w = W { v: v }; v }
+use_after_move ## st_store_then_ret ## let w = mk_st_store_then_ret(); noise(); assert w[3] == 3 ## fn mk_st_store_then_ret() -> Vec[i64] { let v = mkv(); let w = W { v: v }; v }
 0 0 ## st_store_str_ok ## let s = mks(); var o: Vec[str] = Vec.new(); o.push(s); eats(take s); noise(); let z: str = o[0]; assert z == mks()
-0 0 ## st_push_twice ## let v = mkv(); { var o: Vec[Vec[i64]] = Vec.new(); o.push(v); o.push(v) }; noise(); assert v[3] == 3
+use_after_move ## st_push_twice ## let v = mkv(); { var o: Vec[Vec[i64]] = Vec.new(); o.push(v); o.push(v) }; noise(); assert v[3] == 3
 0 0 ## st_coal_rhs_ok ## let v = mkv(); let e: Option[Vec[i64]] = .None; let o = BV.Full(e ?? v); match o { .Full(x) => { assert x[3] == 3 }, _ => {} }
-0 0 ## st_fld_from ## let w = W { v: mkv() }; let x = W { v: w.v }; noise(); assert x.v[3] == 3 && w.v[3] == 3
+use_after_move ## st_fld_from ## let w = W { v: mkv() }; let x = W { v: w.v }; noise(); assert x.v[3] == 3 && w.v[3] == 3
 0 0 ## st_fld_push_refill_ok ## var w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); w.v = mkv(); eat(take w.v); w.v = mkv(); noise(); assert o[0][3] == 3 && w.v[3] == 3
 0 0 ## st_fld_str_ok ## let w = (mks(), 1); var o: Vec[str] = Vec.new(); o.push(w.0); eats(take w.0); noise(); let z: str = o[0]; assert z == mks()
 0 0 ## st_enum_in_struct_ok ## let v = mkv(); let t = (BV.Full(v), 2); noise(); match t.0 { .Full(x) => { assert x[3] == 3 }, _ => {} }
@@ -225,24 +225,24 @@ use_after_move ## m_infer_opt ## let v = mkv(); { let o = Option.Some(v) }; nois
 cannot_move_borrowed ## m_imap ## var m = IndexMap[i64, Vec[i64]].new(); m.insert(1, mkv()); { let o = m.get(1) }; noise(); { let o = m.get(1) }; noise(); let z = m.get(1) ?? mkv(); assert z[3] == 3
 cannot_move_borrowed ## m_map ## var m = Map[i64, Vec[i64]].new(); m.insert(1, mkv()); { let o = m.get(1) }; noise(); { let o = m.get(1) }; noise(); let z = m.get(1) ?? mkv(); assert z[3] == 3
 cannot_move_borrowed ## m_map_d ## { var m = Map[i64, D].new(); m.insert(1, mk(5)); { let o = m.get(1) }; { let o = m.get(1) } };
-cannot_move_borrowed ## st_sl_take ## let v = mkv(); let w = W { v: v }; eat(take v); noise(); assert w.v[3] == 3
-cannot_move_borrowed ## st_sl_ctor ## let v = mkv(); let w = W { v: v }; let o = BV.Full(v); noise(); assert w.v[3] == 3
-cannot_move_borrowed ## st_push_take ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); o.push(v); eat(take v); noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_tup_take ## let v = mkv(); let t = (v, 1); eat(take v); noise(); assert t.0[3] == 3
-cannot_move_borrowed ## st_arr_take ## let v = mkv(); let t = [v]; eat(take v); noise(); assert t[0][3] == 3
-cannot_move_borrowed ## st_asg_take ## let v = mkv(); var w = W { v: Vec.new() }; w.v = v; eat(take v); noise(); assert w.v[3] == 3
-cannot_move_borrowed ## st_idx_take ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); o.push(Vec.new()); o[0] = v; eat(take v); noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_push_loop_take ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); for i in 0..2 { o.push(v) ; if i == 1 { eat(take v); break } }; noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_branch_store ## let v = mkv(); var w = W { v: Vec.new() }; if v.len() > 3 { w.v = v }; eat(take v); noise(); assert w.v[3] == 3
+use_after_move ## st_sl_take ## let v = mkv(); let w = W { v: v }; eat(take v); noise(); assert w.v[3] == 3
+use_after_move ## st_sl_ctor ## let v = mkv(); let w = W { v: v }; let o = BV.Full(v); noise(); assert w.v[3] == 3
+use_after_move ## st_push_take ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); o.push(v); eat(take v); noise(); assert o[0][3] == 3
+use_after_move ## st_tup_take ## let v = mkv(); let t = (v, 1); eat(take v); noise(); assert t.0[3] == 3
+use_after_move ## st_arr_take ## let v = mkv(); let t = [v]; eat(take v); noise(); assert t[0][3] == 3
+use_after_move ## st_asg_take ## let v = mkv(); var w = W { v: Vec.new() }; w.v = v; eat(take v); noise(); assert w.v[3] == 3
+use_after_move ## st_idx_take ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); o.push(Vec.new()); o[0] = v; eat(take v); noise(); assert o[0][3] == 3
+use_after_move ## st_push_loop_take ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); for i in 0..2 { o.push(v) ; if i == 1 { eat(take v); break } }; noise(); assert o[0][3] == 3
+use_after_move ## st_branch_store ## let v = mkv(); var w = W { v: Vec.new() }; if v.len() > 3 { w.v = v }; eat(take v); noise(); assert w.v[3] == 3
 borrowed_value_escape ## st_push_param ## let v = mkv(); var o: Vec[Vec[i64]] = Vec.new(); f_st_push_param(mut o, v); noise(); assert o[0][3] == 3 && v[3] == 3 ## fn f_st_push_param(mut o: Vec[Vec[i64]], v: Vec[i64]) { o.push(v) }
 use_after_move ## st_map_insert ## var m = Map[i64, Vec[i64]].new(); let v = mkv(); m.insert(1, v); eat(take v); noise(); m.with_get(1, |x: Vec[i64]| { assert x[3] == 3 })
 use_after_move ## st_map_insert2 ## var m = Map[i64, Vec[i64]].new(); let v = mkv(); m.insert(1, v); m.insert(2, v); noise(); let _ = m.remove(1); noise(); m.with_get(2, |x: Vec[i64]| { assert x[3] == 3 })
 use_after_move ## st_coal_rhs ## let v = mkv(); let e: Option[Vec[i64]] = .None; { let o = BV.Full(e ?? v) }; noise(); assert v[3] == 3
-cannot_move_borrowed ## st_fld_from_take ## let w = W { v: mkv() }; let x = W { v: w.v }; eat(take w.v); noise(); assert x.v[3] == 3
-cannot_move_borrowed ## st_fld_push_take ## let w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); eat(take w.v); noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_fld_push_ctor ## let w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); let b = BV.Full(w.v); noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_fld_whole ## let w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); eatw(take w); noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_fld_deep ## let w = In { w: W { v: mkv() } }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.w.v); eatw(take w.w); noise(); assert o[0][3] == 3
-cannot_move_borrowed ## st_fld_asg ## let w = W { v: mkv() }; var x = W { v: Vec.new() }; x.v = w.v; eat(take w.v); noise(); assert x.v[3] == 3
-cannot_move_borrowed ## st_fld_branch ## var w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); if w.v.len() > 3 { o.push(w.v) } else { w.v = mkv() }; eat(take w.v); noise(); assert o[0][3] == 3
+use_after_move ## st_fld_from_take ## let w = W { v: mkv() }; let x = W { v: w.v }; eat(take w.v); noise(); assert x.v[3] == 3
+use_after_move ## st_fld_push_take ## let w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); eat(take w.v); noise(); assert o[0][3] == 3
+use_after_move ## st_fld_push_ctor ## let w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); let b = BV.Full(w.v); noise(); assert o[0][3] == 3
+use_after_move ## st_fld_whole ## let w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.v); eatw(take w); noise(); assert o[0][3] == 3
+use_after_move ## st_fld_deep ## let w = In { w: W { v: mkv() } }; var o: Vec[Vec[i64]] = Vec.new(); o.push(w.w.v); eatw(take w.w); noise(); assert o[0][3] == 3
+use_after_move ## st_fld_asg ## let w = W { v: mkv() }; var x = W { v: Vec.new() }; x.v = w.v; eat(take w.v); noise(); assert x.v[3] == 3
+use_after_move ## st_fld_branch ## var w = W { v: mkv() }; var o: Vec[Vec[i64]] = Vec.new(); if w.v.len() > 3 { o.push(w.v) } else { w.v = mkv() }; eat(take w.v); noise(); assert o[0][3] == 3
 once_fn_expected ## once_fn ## let v = mkv(); twice_once_fn(move || { eat(take v); 1 }) ## fn twice_once_fn(f: fn() -> i64) { let a = f(); let b = f() }

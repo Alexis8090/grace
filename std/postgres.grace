@@ -4382,11 +4382,15 @@ fn pg_prepared_data(mut c: PgConn, boff: i64, blen: i64, meta: PgRowMeta, mut ro
     true
 }
 
+// Row metadata stays readable while a result is decoded, even if the server invalidates the statement meanwhile
+@inline
+fn pg_row_meta(c: PgConn, sid: i64) -> PgRowMeta { __mem.ptr_of(c.stmt_row_meta[sid]) as PgRowMeta }
+
 // Share immutable prepared column metadata (names, OIDs, name index) across results
 // and omit slab allocation entirely for fixed-width projections (0 metadata allocs!).
 @inline
 fn pg_prepared_rows(c: PgConn, sid: i64) -> PgRows {
-    let meta = c.stmt_row_meta[sid]
+    let meta = pg_row_meta(c, sid)
     let ccnt = meta.oids.len()
     var est = c.stmt_last_rows[sid]
     if est < 1 { est = 1 }
@@ -4398,11 +4402,11 @@ fn pg_prepared_rows(c: PgConn, sid: i64) -> PgRows {
         if scap > 16777216 { scap = 16777216 }
         Bytes.with_capacity(scap)
     } else {
-        meta.empty_slab
+        __mem.ptr_of(meta.empty_slab) as Bytes
     }
     PgRows {
         nrows: 0, ncols: ccnt, affected: 0,
-        col_names: meta.names, col_oids: meta.oids, col_name_map: meta.name_map,
+        col_names: (__mem.ptr_of(meta.names) as StrVec), col_oids: (__mem.ptr_of(meta.oids) as Vec), col_name_map: (__mem.ptr_of(meta.name_map) as StrMap),
         vals: Vec.with_capacity(cells),
         tags: Bytes.with_capacity(cells),
         slab: slab,
@@ -5198,7 +5202,7 @@ impl PgStmt {
         pg_clear_err(mut self.conn)
         if !pg_send_stmt_exec(mut self.conn, self.sid, mut self.params, self.eff_nparams()) { return pg_rows_empty() }
 
-        let meta = self.conn.stmt_row_meta[self.sid]
+        let meta = pg_row_meta(self.conn, self.sid)
         var rows = pg_prepared_rows(self.conn, self.sid)
 
         while true {
@@ -5240,11 +5244,11 @@ impl PgStmt {
         pg_clear_err(mut self.conn)
         if !pg_send_stmt_exec(mut self.conn, self.sid, mut self.params, self.eff_nparams()) { return false }
 
-        let meta = self.conn.stmt_row_meta[self.sid]
+        let meta = pg_row_meta(self.conn, self.sid)
         rows.ncols = meta.oids.len()
-        rows.col_names = meta.names
-        rows.col_oids = meta.oids
-        rows.col_name_map = meta.name_map
+        rows.col_names = (__mem.ptr_of(meta.names) as StrVec)
+        rows.col_oids = (__mem.ptr_of(meta.oids) as Vec)
+        rows.col_name_map = (__mem.ptr_of(meta.name_map) as StrMap)
 
         while true {
             let mt = pg_read_msg_fast(mut self.conn)
@@ -5460,13 +5464,12 @@ impl PgStmt {
 
         let cstart = self.conn.stmt_c_start[self.sid]
         let ccnt = self.conn.stmt_c_count[self.sid]
-        var meta = self.conn.stmt_row_meta[self.sid]
+        var meta = pg_row_meta(self.conn, self.sid)
         if meta.json_koff.len() == 0 && ccnt > 0 {
             var koff = Vec.with_capacity(ccnt + 1)
             let kbuf = json_keys(meta.names, 0, ccnt, mut koff)
             meta.json_kbuf = kbuf
             meta.json_koff = koff
-            self.conn.stmt_row_meta[self.sid] = meta
         }
         let kbuf = meta.json_kbuf
         let koff = meta.json_koff
@@ -5751,10 +5754,10 @@ impl PgCursor {
         self.conn.tx_buf.push(72); self.conn.tx_buf.push_u32_be(4) // 'H' Flush
         if !pg_flush_tx(mut self.conn) { self.done = true; return false }
 
-        let meta = self.conn.stmt_row_meta[self.sid]
+        let meta = pg_row_meta(self.conn, self.sid)
         var rows = PgRows {
             nrows: 0, ncols: meta.oids.len(), affected: 0,
-            col_names: meta.names, col_oids: meta.oids, col_name_map: meta.name_map,
+            col_names: (__mem.ptr_of(meta.names) as StrVec), col_oids: (__mem.ptr_of(meta.oids) as Vec), col_name_map: (__mem.ptr_of(meta.name_map) as StrMap),
             vals: Vec.with_capacity((if lim > 1024 { 1024 } else { lim }) * (if meta.oids.len() > 0 { meta.oids.len() } else { 1 })),
             tags: Bytes.with_capacity((if lim > 1024 { 1024 } else { lim }) * (if meta.oids.len() > 0 { meta.oids.len() } else { 1 })),
             slab: if meta.has_varlen { Bytes.with_capacity((if lim > 1024 { 1024 } else { lim }) * 16) } else { Bytes.new() },
@@ -5782,8 +5785,9 @@ impl PgCursor {
                 let _ = pg_handle_async_msg(mut self.conn, mt, boff, blen)
             }
         }
+        let any = rows.nrows > 0
         self.cur_rows = rows
-        rows.nrows > 0
+        any
     }
 
     /// Returns the batch fetched by the last `fetch()` call.
@@ -5854,7 +5858,7 @@ impl PgPipeline {
         }
         if self.sids.len() == 0 { pg_clear_err(mut self.conn) }
         let scratch = self.conn.tx_buf
-        self.conn.tx_buf = self.pending
+        self.conn.tx_buf = (__mem.ptr_of(self.pending) as Bytes)
         let ok = pg_write_bind(mut self.conn, stmt.sid, stmt.params, stmt.eff_nparams(), "")
         if ok { pg_write_execute(mut self.conn, 0) }
         self.conn.tx_buf = scratch
@@ -5904,7 +5908,7 @@ impl PgPipeline {
         }
         pg_clear_err(mut self.conn)
         let scratch = self.conn.tx_buf
-        self.conn.tx_buf = self.pending
+        self.conn.tx_buf = (__mem.ptr_of(self.pending) as Bytes)
         pg_write_sync(mut self.conn)
         self.failed = !pg_flush_tx(mut self.conn)
         self.conn.tx_buf = scratch
@@ -6001,7 +6005,7 @@ impl PgPipeline {
         if self.failed || self.read_idx >= self.sids.len() { return false }
         if !self.sync() { return false }
         let sid = self.sids[self.read_idx]
-        let meta = self.conn.stmt_row_meta[sid]
+        let meta = pg_row_meta(self.conn, sid)
         var rows = pg_prepared_rows(self.conn, sid)
         self.cur_affected = 0
         while true {
@@ -6285,7 +6289,7 @@ impl PgBinaryReader {
         }
         if hint.unlikely(p != end) { return false }
         self.conn.rx_pos = end
-        self.data = buf
+        self.data = (__mem.ptr_of(buf) as Bytes)
         self.data_ptr = base
         self.count += 1
         true
@@ -6316,7 +6320,7 @@ impl PgBinaryReader {
             self.buf.shift_front(self.pos)
             self.pos = 0
         }
-        self.data = self.buf
+        self.data = (__mem.ptr_of(self.buf) as Bytes)
         if !self.need(2) { return false }
         let n = self.buf.read_u16_be(self.pos)
         self.pos += 2
@@ -6522,7 +6526,7 @@ impl PgBinaryCopy {
         if owned && self.buf.cap() <= 294912 && self.buf.cap() >= self.conn.tx_buf.cap() {
             let scratch = self.conn.tx_buf
             self.buf.clear()
-            self.conn.tx_buf = self.buf
+            self.conn.tx_buf = (__mem.ptr_of(self.buf) as Bytes)
             self.buf = scratch
         }
         __rt.bytes_drop_buf(self.buf)
@@ -6549,7 +6553,7 @@ impl PgBinaryCopy {
             self.buf.push_u32_be(4)
         }
         let scratch = self.conn.tx_buf
-        self.conn.tx_buf = self.buf
+        self.conn.tx_buf = (__mem.ptr_of(self.buf) as Bytes)
         let ok = pg_flush_tx(mut self.conn)
         self.conn.tx_buf = scratch
         if ok && !final_chunk {
@@ -7917,9 +7921,7 @@ impl PgPool {
             }
             let now = time.now_ns()
             while self.idle.len() > 0 {
-                let idx = self.idle.len() - 1
-                let slot = self.idle[idx]
-                self.idle.set_len(idx)
+                let slot = self.idle.pop()
                 var c = slot.conn
                 let idle_expired = self.max_idle_ms > 0 && time.ns_to_millis(now - slot.last_used_ns) >= self.max_idle_ms
                 let life_expired = self.max_lifetime_ms > 0 && time.ns_to_millis(now - slot.created_ns) >= self.max_lifetime_ms
@@ -8040,9 +8042,8 @@ impl PgPool {
         self.mu.lock()
         self.closed = true
         while self.idle.len() > 0 {
-            let idx = self.idle.len() - 1
-            var c = self.idle[idx].conn
-            self.idle.set_len(idx)
+            let slot = self.idle.pop()
+            var c = slot.conn
             c.close()
         }
         self.mu.unlock()

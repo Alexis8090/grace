@@ -23,6 +23,9 @@ extern "C" {
     fn pthread_attr_destroy(attr: i64) -> i64
     fn pthread_create(thread: i64, attr: i64, start: i64, arg: i64) -> i64
     fn pthread_join(thread: i64, result: i64) -> i64
+    fn pthread_key_create(key: i64, dtor: i64) -> i64
+    fn pthread_setspecific(key: i64, val: i64) -> i64
+    fn pthread_getspecific(key: i64) -> i64
 }
 
 // Intel macOS uses 4 KiB pages and Apple Silicon uses 16 KiB pages.
@@ -39,12 +42,44 @@ const CLOCK_MONOTONIC: i64 = 6
 // Only the low 32 bits hold the result of a C int function.
 fn darwin_int(x: i64) -> i64 { (x << 32) >> 32 }
 
+static mut g_darwin_tls_key: i64 = 0
+static mut g_darwin_tls_ready: i64 = 0
+static mut g_darwin_main_tls: i64 = 0
+
+// Restores the current thread's Grace TLS pointer when C code calls back into a
+// Grace `extern "C" fn` or `@export` function after clobbering callee-saved x28 / R15.
+// Must never allocate or read `__cpu.thread_ptr()`.
+@noinline
+pub fn grace_darwin_tls_get() -> i64 {
+    if g_darwin_tls_ready != 0 {
+        let p = pthread_getspecific(g_darwin_tls_key)
+        if p != 0 { return p }
+    }
+    g_darwin_main_tls
+}
+
 pub fn os_init_args(argc: i64, argv: i64, envp: i64) {
+    let tls = __cpu.thread_ptr()
+    g_darwin_main_tls = tls
+    if g_darwin_tls_ready == 0 {
+        let key_slot = __mem.stack_alloc(8)
+        __mem.store_i64(key_slot, 0, 0)
+        if darwin_int(pthread_key_create(key_slot, 0)) == 0 {
+            let key = __mem.load_i64(key_slot, 0)
+            g_darwin_tls_key = key
+            g_darwin_tls_ready = 1
+            let _ = pthread_setspecific(key, tls)
+        }
+    }
+    let _ = grace_darwin_tls_get()
     grace_rt_set_args(argc, argv, envp)
 }
 
 pub fn os_set_thread_ptr(base: i64) -> i64 {
     __cpu.set_thread_ptr(base)
+    if g_darwin_tls_ready != 0 {
+        let _ = pthread_setspecific(g_darwin_tls_key, base)
+    }
     0
 }
 
@@ -153,9 +188,10 @@ pub fn os_yield() { let _ = sched_yield() }
 // The shared entry initializes the TLS record and stores the closure result.
 fn darwin_thread_start(h: i64) -> i64 {
     let saved = __cpu.thread_ptr()
-    __cpu.set_thread_ptr(h + 40)
+    let _ = os_set_thread_ptr(h + 40)
     let _ = pthread_threadid_np(0, h)
     let result = __mem.call_fn_ptr1(__mem.load_i64(h, 32), h)
+    if g_darwin_tls_ready != 0 { let _ = pthread_setspecific(g_darwin_tls_key, 0) }
     __cpu.set_thread_ptr(saved)
     result
 }

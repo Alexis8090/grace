@@ -1,7 +1,7 @@
 //! Direct Windows ARM64 PE32+ linker. Share section layout, import grouping
 //! and base relocations with the AMD64 linker. Supports direct ARM64 COFF
 //! `.o`/`.obj` and `ar`/`.lib` static archive linking with zero ABI thunks
-//! (Windows ARM64 uses AAPCS64 with x18 reserved for TEB and x28 for Grace TLS).
+//! (Windows ARM64 uses AAPCS64 with x18 TEB and `[x18, #0x28]` for Grace TLS).
 
 use std.collections.{StrMap}
 use std.fs
@@ -20,11 +20,13 @@ const IMAGE_FILE_MACHINE_ARM64: i64 = 0xaa64
 
 fn startup_args(mut a: Arm64Asm) {
     // The Windows runtime reads the command line and environment itself.
+    // Store the aligned main-thread TLS pointer in NT_TIB.ArbitraryUserPointer (`[x18, #0x28]`)
+    // so C callbacks never see a clobbered TLS register.
     a64_mov(mut a, 0, 31)
     a64_mov(mut a, 1, 31)
     a64_mov(mut a, 2, 31)
-    a64_addr(mut a, 28, 31, 0)
-    a64_mov(mut a, 3, 28)
+    a64_addr(mut a, 3, 31, 0)
+    a64_mem(mut a, true, MW_I64, 3, 18, 0x28)
 }
 
 fn emit_start(mut a: Arm64Asm, entry: i64, init: i64, returns_void: bool) {
@@ -50,18 +52,21 @@ fn emit_start(mut a: Arm64Asm, entry: i64, init: i64, returns_void: bool) {
 }
 
 // The getter returns the address immediately after its RET. CreateThread
-// supplies the join record in x0. Keep Windows' x18 untouched and preserve
-// its nonvolatile x28 while the worker uses x28 as the Grace thread pointer.
+// supplies the join record in x0. Preserve NT_TIB.ArbitraryUserPointer (`[x18, #0x28]`)
+// across the worker call while pointing it at the worker's Grace thread record.
 fn emit_thread_start(mut a: Arm64Asm) {
     a64_emit(mut a, 0x10000040) // adr x0, .+8
     a64_emit(mut a, 0xD65F03C0)
     a64_emit(mut a, 0xA9BE7BFD) // stp fp, lr, [sp, #-32]!
     a64_addr(mut a, 29, 31, 0)
-    a64_mem(mut a, true, MW_I64, 28, 31, 16)
-    a64_addr(mut a, 28, 0, 40)
+    a64_mem(mut a, false, MW_I64, 17, 18, 0x28)
+    a64_mem(mut a, true, MW_I64, 17, 31, 16)
+    a64_addr(mut a, 17, 0, 40)
+    a64_mem(mut a, true, MW_I64, 17, 18, 0x28)
     a64_mem(mut a, false, MW_I64, 16, 0, 32)
     a64_emit(mut a, 0xD63F0200) // blr x16
-    a64_mem(mut a, false, MW_I64, 28, 31, 16)
+    a64_mem(mut a, false, MW_I64, 17, 31, 16)
+    a64_mem(mut a, true, MW_I64, 17, 18, 0x28)
     a64_emit(mut a, 0xA8C27BFD) // ldp fp, lr, [sp], #32
     a64_emit(mut a, 0xD65F03C0)
 }

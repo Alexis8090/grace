@@ -352,7 +352,7 @@ x! ## x_retnew ## var v = f_x_retnew(); v.push("x"); println(v[0] + "!") ## fn f
 200 ## x_clarg8 ## let g = |v: Vec[u8]| v[1] as i64; println("${g([1, 200])}")
 2.5 ## x_fnel2 ## let fs: Vec[fn(Vec[f64]) -> f64] = [|v| v[0], |v| v[1]]; println("${fs[1]([1.5, 2.5])}")
 5 ## x_tupfn ## let t = (|x: i64| x + 1, 2); println("${t.0(4)}")
-1.5 ## x_genmeth ## var b: Bx_x_genmeth[Vec[f64]] = Bx_x_genmeth { xs: Vec.new() }; b.add([1.5]); println("${b.xs[0][0]}") ## struct Bx_x_genmeth[T] { xs: Vec[T] }\nimpl[T] Bx_x_genmeth[T] { fn add(mut self, x: T) { self.xs.push(x) } }
+1.5 ## x_genmeth ## var b: Bx_x_genmeth[Vec[f64]] = Bx_x_genmeth { xs: Vec.new() }; b.add([1.5]); println("${b.xs[0][0]}") ## struct Bx_x_genmeth[T] { xs: Vec[T] }\nimpl[T] Bx_x_genmeth[T] { fn add(mut self, take x: T) { self.xs.push(x) } }
 2.5 ## x_optret ## match f_x_optret() { .Some(v) => println("${v[1]}"), .None => println("no") } ## fn f_x_optret() -> Option[Vec[f64]] { .Some([1.5, 2.5]) }
 2.5 ## x_optretif ## match f_x_optretif(true) { .Some(v) => println("${v[1]}"), .None => println("no") } ## fn f_x_optretif(c: bool) -> Option[Vec[f64]] { if c { .Some([1.5, 2.5]) } else { .None } }
 s1! ## x_optvs ## let o: Option[Vec[str]] = .Some([s(1)]); if o is .Some(v) { println(v[0] + "!") }

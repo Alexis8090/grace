@@ -96,6 +96,7 @@ Typed errors use `throws E` (sugar for `with Fail[E]`), compiling directly to st
 
 - `throw err` aborts the current function with an error value.
 - `expr?` propagates errors upward to the enclosing `throws` function.
+- An error that leaves `main` ends the program with exit code 101 and `uncaught_error`, naming the error's type. Pending `defer` blocks run first.
 - `expr catch e => fallback` handles errors inline.
 - `check cond else throw err` validates a condition, throws on failure, and injects `cond` into the DBM verifier.
 - `defer { ... }` runs LIFO on **every** exit (normal return, early `return`, `break`, or `throw`).

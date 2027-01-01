@@ -5,7 +5,7 @@
 | [`std.ann`](ann.md) | 48 | Grace Pure-Grace SIMD Approximate Nearest Neighbor & Vector Search Engine (`std.ann`). |
 | [`std.bigint`](bigint.md) | 53 | Grace Arbitrary-Precision Signed Integers (`std.bigint`). |
 | [`std.bits`](bits.md) | 43 | Grace Bitsets & Canonical Bit Codecs (`std.bits`). |
-| [`std.bytes`](bytes.md) | 4 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
+| [`std.bytes`](bytes.md) | 5 | Grace Dense Byte Buffers, Inline Wide Codecs & Zero-Copy Slices (`std.bytes`). |
 | [`std.cli`](cli.md) | 31 | Grace CLI Argument Parser & ANSI Terminal Styling (`std.cli`). |
 | [`std.collections`](collections.md) | 130 | Grace High-Performance Zero-RC Collections (`std.collections`). |
 | [`std.collections_ext`](collections_ext.md) | 86 | Grace Extended Pure-Grace Ordered & Specialized Collections (`std.collections_ext`). |
@@ -33,7 +33,7 @@
 | [`std.net`](net.md) | 55 | Grace Zero-Dependency Async Networking & OS Event Loop (`std.net`). |
 | [`std.ops`](ops.md) | 12 | Grace Standard Algebraic Operator Overloading Traits (`std.ops`). |
 | [`std.postgres`](postgres.md) | 395 | PostgreSQL client using the version 3 wire protocol over std.net and std.tls. |
-| [`std.prelude`](prelude.md) | 95 | Grace Standard Library Prelude (`std.prelude`). |
+| [`std.prelude`](prelude.md) | 96 | Grace Standard Library Prelude (`std.prelude`). |
 | [`std.prop`](prop.md) | 22 | Grace Property-Based Testing with Choice-Tape Shrinking (`std.prop`). |
 | [`std.rand`](rand.md) | 12 | Grace Fast Deterministic PRNG (`std.rand`). |
 | [`std.regex`](regex.md) | 19 | Grace Extended Regular Expressions (`std.regex`). |
@@ -56,7 +56,7 @@
 | [`std.url`](url.md) | 45 | URL parsing, reference resolution and query parameters in Grace. |
 | [`std.uuid`](uuid.md) | 45 | Grace Pure-Grace RFC 9562 UUID (v4 & v7) and Crockford Base32 ULID (`std.uuid`). |
 | [`std.verify`](verify.md) | 32 | Grace Bounded Finite-State Model Checker (`std.verify`). |
-| [`std.wasm_sandbox`](wasm_sandbox.md) | 8 | Pure-Grace In-Process Wasm32 SFI Sandbox Runtime (`std.wasm_sandbox`). |
+| [`std.wasm_sandbox`](wasm_sandbox.md) | 9 | Pure-Grace In-Process Wasm32 SFI Sandbox Runtime (`std.wasm_sandbox`). |
 | [`std.web`](web.md) | 40 | Grace SSR HTML, CSS, Markdown, Syntax Highlighting & WASM Islands (`std.web`). |
 | [`std.ws`](ws.md) | 34 | Pure-Grace RFC 6455 WebSockets (`std.ws`) with Hardware SIMD Masking. |
 | [`std.yaml`](yaml.md) | 43 | Grace Pure-Grace Zero-Copy SIMD YAML 1.2 Parser & Serializer (`std.yaml`). |

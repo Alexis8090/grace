@@ -49,9 +49,11 @@ for target in linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl \
     esac
 done
 
-echo "==> WebAssembly module"
+echo "==> WebAssembly modules"
 "$GRACE" build examples/wasm_math.grace --target wasm32 -o "$OUT/math.wasm" >/dev/null
 check_format "$OUT/math.wasm" 'WebAssembly'
+"$GRACE" build tests/wasm_target.grace --target wasm32 --release -o "$OUT/language.wasm" >/dev/null
+check_format "$OUT/language.wasm" 'WebAssembly'
 
 echo "==> Full-stack web bundle"
 "$GRACE" build examples/fullstack_app.grace --target web --release -o "$OUT/web-app" >/dev/null

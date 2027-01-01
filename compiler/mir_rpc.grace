@@ -3,7 +3,7 @@
 use std.str
 use compiler.ast.*
 use compiler.mir.*
-use compiler.native_target.{NATIVE_WEB}
+use compiler.native_target.{NATIVE_WEB, target_wasm}
 use compiler.parser.{g_link_platform}
 use compiler.mir_lower.{
     MlCtx, ml_const_fn, ml_const_i64, ml_const_str,
@@ -207,7 +207,7 @@ fn rpc_handler(mut ml: MlCtx, mut m: MirMod, f: i64, sym: str, sig: str) -> i64 
 }
 
 pub fn mir_rpc_register(mut ml: MlCtx, mut m: MirMod, root: i64) {
-    if g_link_platform == NATIVE_WEB { return }
+    if target_wasm(g_link_platform) { return }
     var i = 0
     while i < ast_clen(root) {
         let f = ast_child(root, i)

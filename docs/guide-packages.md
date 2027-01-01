@@ -47,8 +47,38 @@ Package {
 | `test_caps` | Additional host capabilities granted only inside `test "..." { ... }` blocks |
 | `libs` | Optional list of native system libraries to link (e.g., `["m"]`) |
 | `deps` | Map of local import alias (`"slug"`) to `Dep { ... }` source specification |
+| `ffi` | Root FFI policy: `.Deny`, `.SandboxWasm`, or `.TrustedNative(["lib"])` |
+| `grants` | Transitive dependency grants: `Grant { via: ["a", "b"], caps: [...], ffi: ... }` |
+| `arith` | `.Trap` enables checked integer overflow in `grace run` / `grace build` / `grace test` / `grace web build` (`.Wrap` leaves the default wrapping behavior) |
+| `hash` | `.Secure` makes the checker reject unkeyed `std.collections` hash containers (`HashMap`, `HashSet`, `StrMap`, `Dict`, `Map[K, V]`, `Set[T]`, `IndexMap[K, V]`, `IndexSet[T]`) with `error[insecure_hash_default]`, directing user code to `std.collections.SecureMap` (`i64 -> i64`, keyed SipHash-1-3) or `std.collections_ext.BTreeMap`/`BTreeSet` |
+
+Manifests are parsed with a strict token-level AST parser and schema validator: unknown/duplicate/conflicting fields (`caps` + `capabilities`, `entry` + `main`), invalid field value kinds or enum variants, embedded NUL escapes, unterminated strings/comments, and trailing tokens fail closed with `error[manifest_parse]` across all compiler, `pkg`, `lint`, `audit`, and `lsp` commands rather than being skipped as an empty (unrestricted) grant set. `package "name" { ... }` and lowercase `package { ... }` / `workspace { ... }` are accepted as compatibility aliases for `Package { ... }` / `Workspace { ... }`, and `capabilities: [...]` as an alias for `caps: [...]`.
 
 > When `caps` is present, ambient host calls outside a `with` handler must be granted by `caps` (or `test_caps` in tests). Pure local handlers like `with MemFs.new()` and `with task.deterministic(seed)` still pass under `caps: []`, while `with fs.scoped_dir(root, read_only)` requires the caller's existing `fs.Read` (or `fs.Read + fs.Write`) capability so it can only attenuate, never escalate.
+
+### Least-privilege dependency grants (v0.5.5)
+
+A dependency can only restrict, never escalate, the root manifest's permissions:
+
+```grace
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    entry: "src/main.grace"
+    caps: [.FsRead, .FsWrite]
+    ffi: .SandboxWasm
+    deps: {
+        "mathkit": Dep { path: "../mathkit", caps: [.FsRead], ffi: .Deny }
+    }
+    grants: [
+        Grant { via: ["mathkit", "codec"], caps: [.FsRead], ffi: .SandboxWasm }
+    ]
+}
+```
+
+- `Dep.caps` restricts ambient host effects declared by that direct dependency's modules (`error[undeclared_capability]`). Omitting `caps` leaves the dependency unconstrained by a dep-specific list; `caps: []` forbids all ambient effects. Root-package submodules (`src/*.grace`) are governed by root `caps` / `test_caps` and enclosing `with` handlers, never by dependency grants.
+- `Dep.ffi` restricts `extern` declarations in that dependency to `.Deny`, `.SandboxWasm`, or specific `.TrustedNative(["lib"])` libraries (`error[ffi_policy_denied]`), intersected with the root `ffi:` policy. Omitting `Dep.ffi` defaults to `.Deny`. Under `.TrustedNative([...])`, every linked library must appear in both root and dependency allowlists, `.TrustedNative([])` denies all native FFI, and unannotated `extern "C"` blocks without a library name are rejected.
+- `Grant.via` grants capabilities and FFI to transitive dependencies by their full dependency chain (e.g. `["mathkit", "codec"]`). Any transitive dependency without a matching root `Grant` fails closed with zero ambient capabilities (`caps: []`) and `ffi: .Deny`. Under `grace audit --strict-prod`, each granted path's root dependency must be content-pinned in `grace.lock` with a matching installed digest, and git dependencies must pin a 40-character commit SHA (`error[grant_lock_attestation]`).
 
 > Local aliases prevent global name collisions: if two dependencies share a repo name, give each its own alias in `deps` (or pass `--as <alias>` to `grace add`).
 

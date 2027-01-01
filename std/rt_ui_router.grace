@@ -80,6 +80,14 @@ struct RouteFrame {
     ctx: NuiCtx,
 }
 
+// Another frame for the same route. The route tree keeps the node.
+fn frame_copy(f: RouteFrame) -> RouteFrame {
+    RouteFrame {
+        node: (__mem.ptr_of(f.node) as NuiRoute), ordinal: f.ordinal, start: f.start,
+        entry: (__mem.ptr_of(f.entry) as RouteLoad), ctx: (__mem.ptr_of(f.ctx) as NuiCtx),
+    }
+}
+
 struct RouteParam { name: str, value: str }
 
 struct RouteBranch {
@@ -355,7 +363,7 @@ fn match_node(b: RouteBranch, node: NuiRoute, ordinal: i64, pos: i64, mut chain:
         if chain.len() > best.len() || (chain.len() == best.len() && node.not_found != 0) {
             best.clear()
             var i: i64 = 0
-            while i < chain.len() { best.push(chain[i]); i += 1 }
+            while i < chain.len() { best.push(frame_copy(chain[i])); i += 1 }
         }
     }
     var priority: i64 = 0
@@ -416,7 +424,7 @@ fn match_tree(root: NuiRoute, mut b: RouteBranch) {
         b.matched = true
         var frames = b.frames
         frames.clear()
-        for i in 0..chain.len() { frames.push(chain[i]) }
+        for i in 0..chain.len() { frames.push(frame_copy(chain[i])) }
     } else if b.frames.len() == 0 {
         var frames = b.frames
         frames.push(RouteFrame { node: root, ordinal: 0, start: 0, entry: 0 as RouteLoad, ctx: 0 as NuiCtx })

@@ -72,6 +72,11 @@ pub const FFI_POL_DENY: i64           = 1
 pub const FFI_POL_SANDBOX_WASM: i64   = 2
 pub const FFI_POL_TRUSTED_NATIVE: i64 = 3
 
+// Module origin classification (g_mod_origin[mid])
+pub const MOD_ORIGIN_ROOT: i64       = 0
+pub const MOD_ORIGIN_DIRECT_DEP: i64 = 1
+pub const MOD_ORIGIN_TRANS_DEP: i64  = 2
+
 // Struct / Enum flags (bitmask in NK_STRUCT.i0 / NK_ENUM.i0; bit 0 remains is_pub)
 pub const STRUCT_PUB: i64    = 1
 pub const STRUCT_PACKED: i64 = 2
@@ -428,6 +433,8 @@ pub static mut SYM_SET_LEN: i64 = 0
 pub static mut SYM_PARSE: i64 = 0
 pub static mut SYM_PUSH: i64 = 0
 pub static mut SYM_POP: i64 = 0
+pub static mut SYM_REMOVE: i64 = 0
+pub static mut SYM_SWAP_REMOVE: i64 = 0
 pub static mut SYM_GET: i64 = 0
 pub static mut SYM_SET: i64 = 0
 pub static mut SYM_MOD_STD_STR: i64 = 0
@@ -471,6 +478,7 @@ pub static mut SYM_GET_STR: i64 = 0
 pub static mut SYM_AT_STR: i64 = 0
 pub static mut SYM_GET_PATH: i64 = 0
 pub static mut SYM_TO_STR: i64 = 0
+pub static mut SYM_TO_STR_LOSSY: i64 = 0
 pub static mut SYM_SLICE_STR: i64 = 0
 pub static mut SYM_SLICE_COPY: i64 = 0
 pub static mut SYM_TRIM: i64 = 0
@@ -571,6 +579,8 @@ pub static mut g_mod_root: Vec            = 0 // mod_id -> NK_MODULE AST node ID
 pub static mut g_mod_key_sym: Vec         = 0 // mod_id -> SymId of canonical module key
 pub static mut g_mod_is_std: Vec          = 0 // mod_id -> 1 if std.* or std/
 pub static mut g_mod_is_rt: Vec           = 0 // mod_id -> 1 if std.rt_*
+pub static mut g_mod_origin: Vec          = 0 // mod_id -> MOD_ORIGIN_ROOT | DIRECT_DEP | TRANS_DEP
+pub static mut g_mod_dep_chain: StrVec    = 0 // mod_id -> "" (root), "alias" (direct), or "a/b" (transitive)
 pub static mut g_mod_intrinsics: Vec      = 0 // mod_id -> bitmask of opted-in intrinsics (`use __mem`, ...)
 pub static mut g_mod_pfx_empty: Vec       = 0 // mod_id -> 1 if prefix is ""
 pub static mut g_mod_by_key: StrMap       = 0 // key -> mod_id
@@ -656,6 +666,18 @@ pub static mut g_verify_proofs: i64     = 0
 pub static mut g_refine_unproved: HashSet  = 0
 pub static mut g_refine_checked: HashSet   = 0
 pub static mut g_chk_f64_vecs: HashSet     = 0
+pub const CL_ONCE: i64 = 1 // it gives away something it captured
+pub const CL_LOCAL: i64 = 2 // it has a name
+pub const CL_VALUE: i64 = 4 // ... which is used for more than calling it
+pub const CL_OLD: i64 = 8 // not a closure but `w.f` in `let t = w.f`: once `w.f` is assigned the old value is `t`'s
+pub const CL_MOVED: i64 = 16 // not a closure but a name or field whose value goes to a new owner here
+pub const CL_KEPT: i64 = 32 // a value that goes into a struct or tuple but still belongs to somebody else
+pub const CL_VIEW: i64 = 64 // a struct literal given something like that, which only names a local or is an argument
+pub const CL_TAKEN: i64 = 128 // a name in a pattern that takes its value over when what it was matched from gets a new one
+pub static mut g_chk_ret_view: HashMap     = 0 // function, or call of one -> the struct literal that stands for what it returns: a struct that does not own all it has
+pub static mut g_chk_no_drop: HashSet      = 0 // structs without a destructor of their own, by node, or by the type node of a field or -1 - its name
+pub static mut g_chk_closures: HashMap     = 0 // node -> CL_*
+pub static mut g_chk_view_copy: HashSet    = 0 // `v[i]` in a `let`, or a `for`, whose struct must be copied: `v` changes while it is in use
 pub static mut g_chk_vec_elems: HashMap    = 0
 pub static mut g_chk_ran: i64              = 0
 
@@ -1106,6 +1128,8 @@ pub fn sym_init() {
     SYM_PARSE = sym_intern_str("parse")
     SYM_PUSH = sym_intern_str("push")
     SYM_POP = sym_intern_str("pop")
+    SYM_REMOVE = sym_intern_str("remove")
+    SYM_SWAP_REMOVE = sym_intern_str("swap_remove")
     SYM_GET = sym_intern_str("get")
     SYM_SET = sym_intern_str("set")
     SYM_MOD_STD_STR = sym_intern_str("std.str")
@@ -1142,6 +1166,7 @@ pub fn sym_init() {
     SYM_AT_STR = sym_intern_str("at_str")
     SYM_GET_PATH = sym_intern_str("get_path")
     SYM_TO_STR = sym_intern_str("to_str")
+    SYM_TO_STR_LOSSY = sym_intern_str("to_str_lossy")
     SYM_SLICE_STR = sym_intern_str("slice_str")
     SYM_SLICE_COPY = sym_intern_str("slice_copy")
     SYM_TRIM = sym_intern_str("trim")
@@ -1389,7 +1414,8 @@ pub fn sym_init() {
     let _ = sym_add_flag("write_f32_le", SYMF_MUTATING_MTH)
     let _ = sym_add_flag("write_f64_le", SYMF_MUTATING_MTH)
     let _ = sym_add_flag("copy_from", SYMF_MUTATING_MTH)
-    let _ = sym_add_flag("truncate", SYMF_SHRINKING_MTH)
+    let _ = sym_add_flag("truncate", SYMF_MUTATING_MTH | SYMF_SHRINKING_MTH)
+    let _ = sym_add_flag("swap_remove", SYMF_MUTATING_MTH | SYMF_SHRINKING_MTH)
     let _ = sym_add_flag("resize", SYMF_SHRINKING_MTH)
     let _ = sym_add_flag("drain", SYMF_SHRINKING_MTH)
 
@@ -1443,6 +1469,7 @@ pub fn sym_init() {
     let _ = sym_add_flag("get_str", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("get_path", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("to_str", SYMF_MTH_RET_STR)
+    let _ = sym_add_flag("to_str_lossy", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("body", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("param", SYMF_MTH_RET_STR)
     let _ = sym_add_flag("help_text", SYMF_MTH_RET_STR)
@@ -1615,6 +1642,8 @@ pub fn ast_init() {
         g_mod_key_sym.clear()
         g_mod_is_std.clear()
         g_mod_is_rt.clear()
+        g_mod_origin.clear()
+        g_mod_dep_chain.clear()
         g_mod_intrinsics.clear()
         g_mod_pfx_empty.clear()
         g_mod_by_key.clear()
@@ -1687,6 +1716,9 @@ pub fn ast_init() {
         g_refine_checked.clear()
         g_chk_f64_vecs.clear()
         g_chk_vec_elems.clear()
+        g_chk_view_copy.clear()
+        g_chk_closures.clear()
+        g_chk_no_drop.clear()
         g_chk_ran = 0
         if g_ast_has_derive != 0 {
             g_derive_map.clear()
@@ -1758,6 +1790,8 @@ pub fn ast_init() {
     g_mod_key_sym         = Vec.with_capacity(32)
     g_mod_is_std          = Vec.with_capacity(32)
     g_mod_is_rt           = Vec.with_capacity(32)
+    g_mod_origin          = Vec.with_capacity(32)
+    g_mod_dep_chain       = StrVec.with_capacity(32)
     g_mod_intrinsics      = Vec.with_capacity(32)
     g_mod_pfx_empty       = Vec.with_capacity(32)
     g_mod_by_key          = StrMap.with_capacity(32)
@@ -1834,6 +1868,9 @@ pub fn ast_init() {
     g_refine_checked   = HashSet.with_capacity(8)
     g_chk_f64_vecs     = HashSet.with_capacity(8)
     g_chk_vec_elems    = HashMap.with_capacity(8)
+    g_chk_view_copy    = HashSet.with_capacity(8)
+    g_chk_closures     = HashMap.with_capacity(8)
+    g_chk_no_drop      = HashSet.with_capacity(8)
     g_chk_ran          = 0
     g_ast_has_derive       = 0
     g_ast_has_derive_json  = 0
@@ -2151,6 +2188,8 @@ pub fn mod_register_module(key: str) -> i64 {
     g_mod_key_sym.push(sym_intern_str(key))
     g_mod_is_std.push(if str.starts_with(key, "std.") { 1 } else { 0 })
     g_mod_is_rt.push(if str.starts_with(key, "std.rt_") { 1 } else { 0 })
+    g_mod_origin.push(MOD_ORIGIN_ROOT)
+    g_mod_dep_chain.push("")
     g_mod_intrinsics.push(0)
     g_mod_pfx_empty.push(if str.len(pfx) == 0 { 1 } else { 0 })
     g_mod_by_key.insert(key, id)
@@ -2159,9 +2198,17 @@ pub fn mod_register_module(key: str) -> i64 {
 
 pub fn mod_set_fpath(mid: i64, fpath: str) {
     g_mod_fpath.set(mid, fpath)
+    // A runtime module that is compiled on its own still is one
+    if str.starts_with(fpath, "std/rt_") || str.contains(fpath, "/std/rt_") { g_mod_is_rt[mid] = 1 }
     if g_mod_is_std[mid] == 0 && (str.starts_with(fpath, "std/") || str.find(fpath, "/std/") >= 0) {
         g_mod_is_std[mid] = 1
     }
+}
+
+pub fn mod_set_origin(mid: i64, origin: i64, dep_chain: str) {
+    if mid < 0 || mid >= g_mod_origin.len() { return }
+    g_mod_origin[mid] = origin
+    g_mod_dep_chain.set(mid, dep_chain)
 }
 
 pub fn mod_intrinsic_bit(sym: i64) -> i64 {
@@ -2531,6 +2578,17 @@ fn index_lines_range(buf: Bytes, off: i64, len: i64, mut offsets: Vec) {
     offsets.push(len + 1)
 }
 
+/// Builds line indexes for all registered sources up front, so read-only
+/// location queries (`ast_format_loc_ro`) are safe and fast from parallel
+/// MIR lowering workers without mutating shared globals.
+pub fn ast_prepare_line_indexes() {
+    var si: i64 = 0
+    while si < g_src_path.len() {
+        ensure_line_index(si)
+        si += 1
+    }
+}
+
 fn ensure_line_index(si: i64) {
     if g_src_line_base[si] >= 0 { return }
     let base = g_line_offsets.len()
@@ -2584,6 +2642,76 @@ pub fn ast_format_loc_ro(raw_st: i64) -> str {
         i += 1
     }
     str.concat(g_src_path.get(si), str.concat(":", str.from_i64(line)))
+}
+
+/// Returns `file:line | <source line>` for read-only parallel lowering.
+/// The snippet is bounded so trap diagnostics stay short, valid UTF-8, and deterministic.
+pub fn ast_format_loc_ctx_ro(raw_st: i64) -> str {
+    let loc = ast_format_loc_ro(raw_st)
+    let si = source_for_offset(raw_st)
+    if si < 0 || str.len(loc) == 0 { return loc }
+    let local_off = raw_st - g_src_base[si]
+    if g_src_line_base[si] < 0 { return loc }
+    let line = line_for_offset(g_line_offsets, g_src_line_base[si], g_src_line_count[si], local_off)
+    let b = g_src_line_base[si]
+    var ls = g_line_offsets[b + line]
+    let le = g_line_offsets[b + line + 1]
+    let soff = g_src_slab_off[si]
+    var snippet = ""
+    if soff >= 0 {
+        let slen = g_src_slab_len[si]
+        var end = if le < slen { le } else { slen }
+        if ls < 0 { ls = 0 }
+        if end < ls { end = ls }
+        while end > ls {
+            let ch = g_src_slab[soff + end - 1]
+            if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
+        }
+        while ls < end {
+            let ch = g_src_slab[soff + ls]
+            if ch == 32 || ch == 9 { ls += 1 } else { break }
+        }
+        if ls < end {
+            var cap_end = if end - ls > 100 { ls + 100 } else { end }
+            if cap_end < end {
+                while cap_end > ls && (g_src_slab[soff + cap_end] & 0xC0) == 0x80 {
+                    cap_end -= 1
+                }
+            }
+            var sb = StringBuilder.with_capacity(cap_end - ls)
+            var p = ls
+            while p < cap_end {
+                sb.push_byte(g_src_slab[soff + p])
+                p += 1
+            }
+            snippet = sb.finish()
+        }
+    } else {
+        let text = g_src_text.get(si)
+        let tlen = str.len(text)
+        var end = if le < tlen { le } else { tlen }
+        if ls < 0 { ls = 0 }
+        if end < ls { end = ls }
+        while end > ls {
+            let ch = str.byte_at(text, end - 1)
+            if ch == 10 || ch == 13 || ch == 32 || ch == 9 { end -= 1 } else { break }
+        }
+        while ls < end {
+            let ch = str.byte_at(text, ls)
+            if ch == 32 || ch == 9 { ls += 1 } else { break }
+        }
+        if ls < end {
+            var cap_end = if end - ls > 100 { ls + 100 } else { end }
+            if cap_end < end {
+                while cap_end > ls && (str.byte_at(text, cap_end) & 0xC0) == 0x80 {
+                    cap_end -= 1
+                }
+            }
+            snippet = str.slice(text, ls, cap_end)
+        }
+    }
+    if str.len(snippet) == 0 { return loc }
+    str.concat(loc, str.concat(" | ", snippet))
 }
 
 pub fn ast_format_loc(raw_st: i64) -> str {

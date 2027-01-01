@@ -139,7 +139,7 @@ test "postgres extended: binary typed arrays, ISO-8601 JSON dates, binary COPY t
     bv.push(true); bv.push(false); bv.push(true)
     var byv = Vec[Bytes].new()
     var b1 = Bytes.zeroed(2); b1[0] = 0xCA; b1[1] = 0xFE
-    byv.push(b1); byv.push(Bytes.from_str("hi"))
+    byv.push(b1.slice_copy(0, 2)); byv.push(Bytes.from_str("hi"))
     var uv = StrVec.new()
     uv.push("550e8400-e29b-41d4-a716-446655440000")
     uv.push("6ba7b810-9dad-11d1-80b4-00c04fd430c8")

@@ -97,8 +97,13 @@ impl Bytes {
     pub fn count_byte(self, byte: i64) -> i64
     /// Fills every byte in the buffer with `byte`.
     pub fn fill(mut self, byte: i64)
-    /// Copies the buffer contents into a newly owned UTF-8 `str`.
+    /// Copies the buffer contents into a newly owned `str` without checking them.
+    /// The result is not valid UTF-8 if the bytes are not, and ends at the first NUL byte.
+    /// For bytes from outside the program use `bytes.to_str_checked(b)` or `to_str_lossy()`.
     pub fn to_str(self) -> str
+    /// Copies the buffer into a newly owned, always valid UTF-8 `str`: each NUL byte and each
+    /// byte that is not part of well-formed UTF-8 becomes U+FFFD.
+    pub fn to_str_lossy(self) -> str
     /// Returns byte length.
     pub fn len(self) -> i64
     /// Clears all bytes without releasing capacity.
@@ -288,7 +293,6 @@ pub trait Default {
 
 /// Linear resource finalizer consumed by value (`take self`).
 pub trait Close {
-    type Error
     fn close(take self)
 }
 

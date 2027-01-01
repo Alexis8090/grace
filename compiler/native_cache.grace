@@ -14,7 +14,7 @@ use std.thread.{Thread}
 use compiler.par.{par_worker_count, par_run}
 use compiler.ast.*
 use compiler.gmeta.{gmeta_cache_root_ro, gmeta_unescape}
-use compiler.native_target.{NATIVE_WEB}
+use compiler.native_target.{target_wasm}
 use compiler.pkg.{pkg_find_root}
 
 // Compiler processes can build several programs (e.g. grace test). Compute
@@ -541,7 +541,7 @@ pub fn native_cache_fast_restore(
     if !fast_lookup_manifest(path, src, level, checked, tests, target, triple, false, mut resolved) {
         return false
     }
-    if !native_cache_restore_ex(resolved.cache, out, target != NATIVE_WEB) {
+    if !native_cache_restore_ex(resolved.cache, out, !target_wasm(target)) {
         return false
     }
     hit.srv_fns = resolved.srv_fns

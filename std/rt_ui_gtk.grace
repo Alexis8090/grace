@@ -172,7 +172,7 @@ struct GtkWindow {
 
 static mut gtk_windows: GtkWindow = 0
 
-fn gtk_host(win: NuiWindow) -> GtkWindow {
+fn gtk_host(win: NuiWindow) -> GtkWindow of(static) {
     var host = gtk_windows
     while __mem.ptr_of(host) != 0 {
         if __mem.ptr_of(host.win) == __mem.ptr_of(win) { return host }

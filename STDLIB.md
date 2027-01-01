@@ -31,7 +31,7 @@ Save the example as `inventory.grace` and run `grace run inventory.grace`. It pr
 | `std.prelude`, `std.ops`, `std.effects` | Core traits, algebraic operator overloading (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Bit*`, `Index`), `Option[T]`/`Result[T, E]`, and effect declarations |
 | `std.iter` | Lazy zero-silent-clone iterator pipelines (`Iter[T]`, `EnumIter[T]`, `.map`, `.filter`, `.take`, `.skip`, `.enumerate`, `.fold`, `.collect`) and `for x in it` protocol |
 | `std.str` | 24-byte 23B-SSO `Str`, zero-copy 16-byte `StrSlice` (`s[a..b]`/`s[a..=b]`), UTF-8 validation, search, splitting, formatting and parsing. Use `StringBuilder` for incremental text and `StrVec` for lists of strings. |
-| `std.bytes` | Search, count, compare or fill bytes. The built-in `Bytes` type also has endian-aware integer reads and writes, `copy_from` and `slice_copy`. |
+| `std.bytes` | Search, count, compare or fill bytes, and convert them to a checked `str` (`to_str_checked`). The built-in `Bytes` type also has endian-aware integer reads and writes, `copy_from` and `slice_copy`. |
 | `std.collections` | Generic `Map[K, V]`, `Set[T]`, insertion-order-preserving `IndexMap[K, V]` & `IndexSet[T]`, plus monomorphic `HashMap`, `SecureMap`, `HashSet`, `StrMap`, `Dict`, `Deque` and `BinaryHeap`. Use `Vec[T]` for indexed sequences. |
 | `std.collections_ext` | `BTreeMap`, `BTreeSet`, `LruCache`, `RingBuf`, `BloomFilter` and `DynBitSet` |
 | `std.sort` | Ascending and descending integer, float and string sorts, comparator sorting, selection, binary search and lower and upper bounds |
@@ -44,7 +44,7 @@ Save the example as `inventory.grace` and run `grace run inventory.grace`. It pr
 
 | Module | Main interfaces |
 | --- | --- |
-| `std.json` | `JsonDoc` and `JsonBuilder`, validation, minification, path queries and O(1) flat-tape node cursors (`node_*`, `obj_find`, `obj_get_*`) |
+| `std.json` | `JsonDoc` and `JsonBuilder`, strict UTF-8 validation, minification, path queries and O(1) flat-tape node cursors (`node_*`, `obj_find`, `obj_get_*`) |
 | `std.toml`, `std.yaml` | `TomlDoc`, `YamlDoc`, builders, path lookup and JSON conversion |
 | `std.csv` | `CsvDoc` and `CsvWriter` with headers, custom delimiters and TSV support |
 | `std.enc` | Hex, Base32, Base64 and Base64URL. The Base64 decoder accepts either alphabet. The URL decoder rejects standard-only characters. Invalid input yields an empty buffer. |
@@ -76,7 +76,7 @@ The [database guide](docs/guide-databases.md) includes complete examples for bot
 | [`std.sqlite`](std/sqlite.grace) | In-memory queries and compatible SQLite 3 files, prepared statements, composite keys, outer joins, correlated subqueries, window functions, row triggers, transactions and savepoints. The engine supports a subset of SQLite SQL and schemas. File-backed handles use snapshots, byte-range locks and a rollback journal or write-ahead log (WAL). `Sqlite.open_snapshot` loads a file once for read-only queries from memory. |
 | [`std.postgres`](std/postgres.grace) | `PgConfig`, `PgConn`, `PgStmt`, `PgRows`, `PgArray`, `PgBinaryCopy`, `PgBinaryReader`, `PgCursor`, `PgPipeline` and `PgPool`. Supports IPv4 and IPv6, SCRAM channel binding, prepared statement caching and streaming COPY in both directions. This client speaks the PostgreSQL wire protocol to a running server. Connections perform blocking I/O. The default `sslmode=prefer` can fall back to plaintext. Use `verify-full` for certificate and hostname checks over TCP. |
 
-SQLite allows one writer at a time. Clean handles refresh on a new SELECT. Use `begin_immediate()` to reserve the writer before reading. A deferred write based on a stale snapshot can fail with `SQLITE_BUSY`. Call `busy_timeout(ms)` to limit lock waits. In WAL mode, Grace appends changed pages to a verified log and periodically checkpoints committed frames. A live external WAL connection can block publication or an explicit `checkpoint()`.
+SQLite allows one writer at a time. Clean handles refresh on a new SELECT. Use `begin_immediate()` to reserve the writer before reading. A deferred write based on a stale snapshot can fail with `SQLITE_BUSY`. Call `busy_timeout(ms)` to limit lock waits. In WAL mode, Grace appends changed pages to a verified log and periodically checkpoints committed frames. Grace also commits while SQLite connections in other processes stay open on the same WAL database. They can still block an explicit `checkpoint()`.
 
 ## Networking and applications
 

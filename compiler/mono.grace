@@ -1581,6 +1581,13 @@ fn mono_ty_is_must(ty: i64, cur_mod: i64, depth: i64) -> bool {
     false
 }
 
+/// Read-only lookup from a monomorphized struct/enum `SymId` to its original
+/// generic template AST node ID (or `-1` if not monomorphized). Safe under `par_run`.
+pub fn mono_origin_tmpl_ro(csym: i64) -> i64 {
+    if g_m_inited == 0 || csym <= 0 { return -1 }
+    g_m_origin_tmpl.get_or(csym, -1)
+}
+
 fn mono_record_origin(csym: i64, tmpl_id: i64, cargs: Vec) {
     let st = g_m_origin_args.len()
     var i: i64 = 0
@@ -2253,7 +2260,12 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
         let op: i64 = g_n_i0[e]
         if op >= BOP_EQ && op <= BOP_OR { return g_m_ty_bool }
         let lt = mono_infer_expr_ty(g_n_i1[e], cur_mod)
-        if op == BOP_COALESCE { return lt }
+        if op == BOP_COALESCE {
+            // `Option[T] ?? x` is a `T`, `fails() ?? x` what the call returns
+            let en = mono_is_enum_ty(lt, cur_mod)
+            if en >= 0 && ast_clen(en) == 2 && g_n_i0[ast_child(en, 0)] == 0 && ast_clen(ast_child(en, 1)) == 1 { return g_n_i0[ast_child(ast_child(en, 1), 0)] }
+            return lt
+        }
         let rt = mono_infer_expr_ty(g_n_i2[e], cur_mod)
         if mono_is_float_ty(lt) != 0 { return lt }
         if mono_is_float_ty(rt) != 0 { return rt }
@@ -2463,7 +2475,7 @@ fn mono_infer_expr_ty(e: i64, cur_mod: i64) -> i64 {
                 let rs: i64 = g_n_sym1[rt]
                 let mf = g_m_conc_impl_mth.get_or(mono_key(rs, msym), -1)
                 if mf >= 0 { return g_n_i1[mf] }
-                if rs == SYM_VEC && msym == SYM_POP && ast_clen(rt) > 0 { return ast_child(rt, 0) }
+                if rs == SYM_VEC && (msym == SYM_POP || msym == SYM_REMOVE || msym == SYM_SWAP_REMOVE) && ast_clen(rt) > 0 { return ast_child(rt, 0) }
                 if rs == SYM_STRVEC && (msym == SYM_GET || msym == SYM_POP) { return g_m_ty_str }
             }
             let cm = mono_mangle_ty(rty, cur_mod)
@@ -3053,8 +3065,7 @@ fn mono_clone_view_node(vn: i64, cur_mod: i64, snames: Vec, stys: Vec) -> i64 {
         return ast_new_sym(k, st, en, mono_clone_expr(g_n_i0[vn], cur_mod, snames, stys, -1), 0, 0, 0, 0, 0)
     }
     if k == NK_VNODE_STMT {
-        var dummy_extra = Vec.with_capacity(1)
-        let ns = mono_clone_stmt(g_n_i0[vn], cur_mod, snames, stys, mut dummy_extra)
+        let ns = mono_clone_stmt(g_n_i0[vn], cur_mod, snames, stys)
         return ast_new_sym(NK_VNODE_STMT, st, en, ns, 0, 0, 0, 0, 0)
     }
     if k == NK_VATTR {
@@ -3099,17 +3110,7 @@ fn mono_clone_view_node(vn: i64, cur_mod: i64, snames: Vec, stys: Vec) -> i64 {
     ast_new_sym(k, st, en, g_n_i0[vn], g_n_i1[vn], g_n_i2[vn], g_n_i3[vn], g_n_sym0[vn], g_n_sym1[vn])
 }
 
-fn mono_tuple_has_struct_elem(ty: i64, cur_mod: i64) -> bool {
-    if ty < 0 || g_n_kind[ty] != NK_TY_TUPLE { return false }
-    var i: i64 = 0
-    while i < ast_clen(ty) {
-        if mono_is_struct_ty(ast_child(ty, i), cur_mod) >= 0 { return true }
-        i += 1
-    }
-    false
-}
-
-fn mono_clone_stmt(s: i64, cur_mod: i64, snames: Vec, stys: Vec, mut extra_stmts: Vec) -> i64 {
+fn mono_clone_stmt(s: i64, cur_mod: i64, snames: Vec, stys: Vec) -> i64 {
     if s < 0 { return -1 }
     let k: i64 = g_n_kind[s]
     let st: i64 = g_n_start[s]
@@ -3127,40 +3128,6 @@ fn mono_clone_stmt(s: i64, cur_mod: i64, snames: Vec, stys: Vec, mut extra_stmts
         let var_ty = if new_ty >= 0 { new_ty } else { mono_infer_expr_ty(new_init, cur_mod) }
         let pat: i64 = g_n_i3[s]
         let bsym: i64 = g_n_sym0[s]
-
-        // Tuple destructuring with a struct element: expand to `let __mtup = init; let a: T0 = __mtup.0; ...`
-        // so `mir_lower` preserves `stype` on destructured struct locals!
-        if pat >= 0 && g_n_kind[pat] == NK_PAT_TUPLE && var_ty >= 0 && mono_tuple_has_struct_elem(var_ty, cur_mod) {
-            var all_ident = true
-            var pi: i64 = 0
-            while pi < ast_clen(pat) {
-                let sp = ast_child(pat, pi)
-                if g_n_kind[sp] != NK_PAT_IDENT && g_n_kind[sp] != NK_PAT_WILD { all_ident = false; break }
-                pi += 1
-            }
-            if all_ident && ast_clen(pat) == ast_clen(var_ty) {
-                let tsym = mono_fresh_sym("__mtup_")
-                let tpat = ast_new_sym(NK_PAT_IDENT, st, en, 0, 0, 0, 0, tsym, 0)
-                let first_s = ast_new_sym(NK_STMT_LET, st, en, mono_clone_ty_exact(var_ty), new_init, 0, tpat, tsym, 0)
-                pi = 0
-                while pi < ast_clen(pat) {
-                    let sp = ast_child(pat, pi)
-                    let ety = ast_child(var_ty, pi)
-                    if g_n_kind[sp] == NK_PAT_IDENT {
-                        let esym: i64 = g_n_sym0[sp]
-                        let is_mut_p: i64 = g_n_i0[sp]
-                        let sk = if k == NK_STMT_VAR || is_mut_p != 0 { NK_STMT_VAR } else { NK_STMT_LET }
-                        let base_p = ast_new_sym(NK_PATH, st, en, 0, 0, 0, 0, tsym, tsym)
-                        let fa = ast_new_sym(NK_FIELD_ACCESS, st, en, base_p, 0, 0, 0, sym_intern_str(str.from_i64(pi)), 0)
-                        let npat = ast_new_sym(NK_PAT_IDENT, g_n_start[sp], g_n_end[sp], is_mut_p, 0, 0, 0, esym, 0)
-                        extra_stmts.push(ast_new_sym(sk, g_n_start[sp], g_n_end[sp], mono_clone_ty_exact(ety), fa, 0, npat, esym, 0))
-                        mono_loc_push(esym, ety)
-                    }
-                    pi += 1
-                }
-                return first_s
-            }
-        }
 
         if ast_clen(s) > 0 {
             let else_blk = mono_clone_block(ast_child(s, 0), cur_mod, snames, stys, -1)
@@ -3199,11 +3166,8 @@ fn mono_clone_block(blk: i64, cur_mod: i64, snames: Vec, stys: Vec, expected_ty:
     var skids = Vec.with_capacity(n + 2)
     var i: i64 = 0
     while i < n {
-        var extra = Vec.with_capacity(2)
-        let ns = mono_clone_stmt(ast_child(blk, i), cur_mod, snames, stys, mut extra)
+        let ns = mono_clone_stmt(ast_child(blk, i), cur_mod, snames, stys)
         skids.push(ns)
-        var ei: i64 = 0
-        while ei < extra.len() { skids.push(extra[ei]); ei += 1 }
         i += 1
     }
     let tail: i64 = g_n_i0[blk]
@@ -4478,10 +4442,7 @@ fn mono_clone_expr(e: i64, cur_mod: i64, snames: Vec, stys: Vec, expected_ty: i6
                         let ch = ast_child(h, ci)
                         let ck: i64 = g_n_kind[ch]
                         if ck == NK_STMT_VAR || ck == NK_STMT_LET {
-                            var extra = Vec.with_capacity(2)
-                            let ns = mono_clone_stmt(ch, cur_mod, snames, stys, mut extra)
-                            var xi: i64 = 0
-                            while xi < extra.len() { mkids.push(extra[xi]); xi += 1 }
+                            let ns = mono_clone_stmt(ch, cur_mod, snames, stys)
                             mkids.push(ns)
                         } else if ck == NK_FN {
                             let nfn = mono_clone_fn_header(ch, g_n_sym0[ch], g_n_sym1[ch], cur_mod, snames, stys)
@@ -5171,6 +5132,13 @@ pub fn mono_module(mod_node: i64) -> i64 {
     // =========================================================================
     // Pass 4: Rewrite concrete bodies & drain fixed-point monomorph worklist
     // =========================================================================
+    // A std module that only imports a generic (`std.bytes` returning `Option[str]`)
+    // needs its bodies rewritten just like one that declares some.
+    i = 0
+    while i < g_mod_imp_src.len() {
+        if std_gen_keys.contains(mono_key(g_mod_imp_src[i], g_mod_imp_sym[i])) { std_gen_mods.insert(g_mod_imp_cur[i]) }
+        i += 1
+    }
     i = 0
     while i < conc_globals.len() {
         let g = conc_globals[i]

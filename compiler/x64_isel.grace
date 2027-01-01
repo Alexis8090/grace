@@ -1143,8 +1143,37 @@ fn try_emit_shrinkwrap_fast_ret(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegA
     }
 }
 
+fn x64_find_darwin_tls_fn(m: MirMod) -> i64 {
+    var i: i64 = 0
+    while i < m.fn_names.len() {
+        let nm = m.fn_names.get(i)
+        if str.eq(nm, "grace_darwin_tls_get") || str.ends_with(nm, "__grace_darwin_tls_get") {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn x64_fn_needs_darwin_tls(a: X64Asm, m: MirMod, fid: i64) -> bool {
+    a.darwin && a.darwin_tls_fn >= 0 && fid != a.darwin_tls_fn &&
+        fid < m.fn_flags.len() && (m.fn_flags[fid] & (MF_C_ABI | MF_EXPORT)) != 0 &&
+        (fid >= m.fn_names.len() || !str.eq(m.fn_names.get(fid), "main"))
+}
+
+fn x64_sse_movups_rsp(mut a: X64Asm, reg: i64, disp: i64, load: bool) {
+    a.code.push(0x0f)
+    a.code.push(if load { 0x10 } else { 0x11 })
+    a.code.push(0x84 | ((reg & 7) << 3))
+    a.code.push(0x24)
+    a.code.push_u32_le(disp)
+}
+
 fn emit_prologue(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegAllocResult) {
-    try_emit_shrinkwrap_fast_ret(mut a, m, fid, mut ra)
+    let restore_tls = x64_fn_needs_darwin_tls(a, m, fid)
+    if !restore_tls {
+        try_emit_shrinkwrap_fast_ret(mut a, m, fid, mut ra)
+    }
     if ra.push_pop_frame {
         var n_pushed: i64 = 0
         var ci: i64 = 0
@@ -1177,6 +1206,42 @@ fn emit_prologue(mut a: X64Asm, m: MirMod, fid: i64, mut ra: RegAllocResult) {
         if ra.jtab_hoist_reg >= 0 && ra.jtab_hoist_off != 0 {
             mov_mr(mut a, RBP, ra.jtab_hoist_off, ra.jtab_hoist_reg)
         }
+    }
+
+    // On Darwin x64, C code may reuse callee-saved R15 before invoking a Grace callback.
+    // R15 was already pushed by the RBP prologue above; reload Grace's thread pointer via
+    // pthread_getspecific without disturbing any incoming SysV argument registers.
+    if restore_tls {
+        sub_ri(mut a, RSP, 192)
+        mov_mr(mut a, RSP, 0, RDI)
+        mov_mr(mut a, RSP, 8, RSI)
+        mov_mr(mut a, RSP, 16, RDX)
+        mov_mr(mut a, RSP, 24, RCX)
+        mov_mr(mut a, RSP, 32, R8)
+        mov_mr(mut a, RSP, 40, R9)
+        mov_mr(mut a, RSP, 48, RAX)
+        var xi: i64 = 0
+        while xi < 8 {
+            x64_sse_movups_rsp(mut a, xi, 64 + xi * 16, false)
+            xi += 1
+        }
+        call_fn(mut a, a.darwin_tls_fn)
+        a.code.push(0x48); a.code.push(0x85); a.code.push(0xC0) // test rax, rax
+        a.code.push(0x74); a.code.push(0x03)                   // jz +3
+        a.code.push(0x49); a.code.push(0x89); a.code.push(0xC7) // mov r15, rax
+        xi = 0
+        while xi < 8 {
+            x64_sse_movups_rsp(mut a, xi, 64 + xi * 16, true)
+            xi += 1
+        }
+        mov_rm(mut a, RDI, RSP, 0)
+        mov_rm(mut a, RSI, RSP, 8)
+        mov_rm(mut a, RDX, RSP, 16)
+        mov_rm(mut a, RCX, RSP, 24)
+        mov_rm(mut a, R8, RSP, 32)
+        mov_rm(mut a, R9, RSP, 40)
+        mov_rm(mut a, RAX, RSP, 48)
+        add_ri(mut a, RSP, 192)
     }
 
     // Move all incoming System V AMD64 parameters into their allocated locations
@@ -2793,8 +2858,178 @@ fn tail_args_fit(m: MirMod, fid: i64, bytes: i64, needs_ymm: bool) -> bool {
     size >= bytes && (!needs_ymm || aligned_ymm)
 }
 
+fn x64_win_int_reg(idx: i64) -> i64 {
+    if idx == 0 { return RCX }
+    if idx == 1 { return RDX }
+    if idx == 2 { return R8 }
+    R9
+}
+
+// Windows x64 indirect `extern "C" fn(...)` call (`MOP_CALL_IND` with `in_sub & 1 != 0`).
+// On Windows x64, function pointers to `extern "C" fn` / `@export` (and foreign C pointers)
+// use the Microsoft x64 ABI (RCX/RDX/R8/R9, 32-byte shadow space, pointer-passed 16B structs,
+// and hidden RCX sret pointer for 9..16B struct returns).
+fn isel_win64_cfn_call_ind(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64) {
+    let dst = m.in_dst[iid]
+    let st = m.in_aux_start[iid]
+    let ln = m.in_aux_len[iid]
+    let has_sret = (m.in_sub[iid] & CALL_SUB_PAIR_RET) != 0
+
+    var c_kind = Vec[i64].with_capacity(ln)
+    var c_av0 = Vec[i64].with_capacity(ln)
+    var c_av1 = Vec[i64].with_capacity(ln)
+    var c_pidx = Vec[i64].with_capacity(ln)
+    var num_pairs: i64 = 0
+    var k: i64 = 0
+    while k < ln {
+        if m.aux_b[st + k] != 0 && k + 1 < ln {
+            c_kind.push(2)
+            c_av0.push(m.aux_a[st + k])
+            c_av1.push(m.aux_a[st + k + 1])
+            c_pidx.push(num_pairs)
+            num_pairs += 1
+            k += 2
+        } else {
+            let av = m.aux_a[st + k]
+            let ty = m.vreg_ty[av]
+            c_kind.push(if x64_ty_is_xmm(ty) { 1 } else { 0 })
+            c_av0.push(av)
+            c_av1.push(-1)
+            c_pidx.push(-1)
+            k += 1
+        }
+    }
+
+    let num_c = c_kind.len()
+    let sret_slots = if has_sret { 1 } else { 0 }
+    let win_n = sret_slots + num_c
+    let out_bytes = align_up(if win_n > 4 { win_n * 8 } else { 32 }, 16)
+    let sret_off = out_bytes
+    let pairs_base = out_bytes + (if has_sret { 16 } else { 0 })
+    let stk_alloc = align_up(pairs_base + num_pairs * 16, 16)
+
+    emit_stack_reserve(mut a, stk_alloc)
+
+    // 1. Copy 16-byte struct pair args into `[rsp + pairs_base + p*16]`
+    var ci: i64 = 0
+    while ci < num_c {
+        if c_kind[ci] == 2 {
+            let boff = pairs_base + c_pidx[ci] * 16
+            let av0 = c_av0[ci]
+            let av1 = c_av1[ci]
+            if ra.vreg_remat_kind[av0] == 1 {
+                mov_ri64(mut a, SCRATCH_GPR, ra.vreg_remat_val[av0])
+                mov_mr(mut a, RSP, boff, SCRATCH_GPR)
+            } else {
+                let r0 = load_gpr(mut a, ra, av0, SCRATCH_GPR)
+                mov_mr(mut a, RSP, boff, r0)
+            }
+            if ra.vreg_remat_kind[av1] == 1 {
+                mov_ri64(mut a, SCRATCH_GPR, ra.vreg_remat_val[av1])
+                mov_mr(mut a, RSP, boff + 8, SCRATCH_GPR)
+            } else {
+                let r1 = load_gpr(mut a, ra, av1, SCRATCH_GPR)
+                mov_mr(mut a, RSP, boff + 8, r1)
+            }
+        }
+        ci += 1
+    }
+
+    // 2. Store Win64 stack arguments (`wi >= 4`)
+    ci = 0
+    while ci < num_c {
+        let wi = sret_slots + ci
+        if wi >= 4 {
+            let ck = c_kind[ci]
+            if ck == 2 {
+                lea_rm(mut a, SCRATCH_GPR, RSP, pairs_base + c_pidx[ci] * 16)
+                mov_mr(mut a, RSP, wi * 8, SCRATCH_GPR)
+            } else if ck == 1 {
+                let ax = load_xmm(mut a, m, ra, c_av0[ci], SCRATCH_XMM0)
+                vmovsd_mx(mut a, RSP, wi * 8, ax)
+            } else if ra.vreg_remat_kind[c_av0[ci]] == 1 {
+                mov_ri64(mut a, SCRATCH_GPR, ra.vreg_remat_val[c_av0[ci]])
+                mov_mr(mut a, RSP, wi * 8, SCRATCH_GPR)
+            } else {
+                let ar = load_gpr(mut a, ra, c_av0[ci], SCRATCH_GPR)
+                mov_mr(mut a, RSP, wi * 8, ar)
+            }
+        }
+        ci += 1
+    }
+
+    // 3. Marshal register args (`wi < 4`, non-pair) and `fp` -> R10 in parallel
+    pc_clear(mut ra.pc)
+    ci = 0
+    while ci < num_c {
+        let wi = sret_slots + ci
+        if wi < 4 {
+            let ck = c_kind[ci]
+            if ck == 0 {
+                let av = c_av0[ci]
+                pc_add(mut ra.pc, PC_GPR, x64_win_int_reg(wi), pc_vreg_kind(m, ra, av), pc_vreg_val(ra, av))
+            } else if ck == 1 {
+                let av = c_av0[ci]
+                pc_add(mut ra.pc, PC_XMM64, wi, pc_vreg_kind(m, ra, av), pc_vreg_val(ra, av))
+            }
+        }
+        ci += 1
+    }
+    let fp = m.in_a[iid]
+    pc_add(mut ra.pc, PC_GPR, R10, pc_vreg_kind(m, ra, fp), pc_vreg_val(ra, fp))
+    x64_emit_parallel_copies_mut(mut a, mut ra.pc)
+
+    // 4. Materialize sret pointer and pair arg pointers into `wi < 4`
+    if has_sret {
+        lea_rm(mut a, RCX, RSP, sret_off)
+    }
+    ci = 0
+    while ci < num_c {
+        let wi = sret_slots + ci
+        if wi < 4 && c_kind[ci] == 2 {
+            lea_rm(mut a, x64_win_int_reg(wi), RSP, pairs_base + c_pidx[ci] * 16)
+        }
+        ci += 1
+    }
+
+    if ra.uses_ymm { vzeroupper(mut a) }
+    call_r(mut a, R10)
+
+    if has_sret {
+        mov_rm(mut a, RAX, RSP, sret_off)
+        mov_rm(mut a, RDX, RSP, sret_off + 8)
+    }
+    add_ri(mut a, RSP, stk_alloc)
+
+    if has_sret && m.in_b[iid] >= 0 {
+        let rslot = m.in_b[iid]
+        let rdef = m.vreg_def[rslot]
+        if rdef >= 0 && m.in_op[rdef] == MOP_ALLOCA && m.in_sub[rdef] <= 16 && ra.alloca_off[rdef] != 0 {
+            let roff = ra.alloca_off[rdef]
+            mov_mr(mut a, RBP, roff, RAX)
+            mov_mr(mut a, RBP, roff + 8, RDX)
+        } else {
+            let sr = load_gpr(mut a, ra, rslot, SCRATCH_GPR)
+            mov_mr(mut a, sr, 0, RAX)
+            mov_mr(mut a, sr, 8, RDX)
+        }
+    }
+
+    if dst >= 0 {
+        if x64_ty_is_xmm(m.in_ty[iid]) {
+            store_xmm(mut a, m, ra, dst, XMM0)
+        } else {
+            store_gpr(mut a, ra, dst, RAX)
+        }
+    }
+}
+
 fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail: bool) {
     let op = m.in_op[iid]
+    if a.windows && op == MOP_CALL_IND && !is_tail && (m.in_sub[iid] & 1) != 0 {
+        isel_win64_cfn_call_ind(mut a, m, mut ra, iid)
+        return
+    }
     let dst = m.in_dst[iid]
     let st = m.in_aux_start[iid]
     let ln = m.in_aux_len[iid]
@@ -2864,7 +3099,7 @@ fn isel_call(mut a: X64Asm, m: MirMod, mut ra: RegAllocResult, iid: i64, is_tail
 
     // The allocator keeps a frame for calls with stack arguments. The return
     // address at [rbp + 8] remains in place across the tail jump.
-    if is_tail && tail_args_fit(m, ra.fid, stk_bytes, stack_ymm) {
+    if is_tail && !x64_fn_needs_darwin_tls(a, m, ra.fid) && tail_args_fit(m, ra.fid, stk_bytes, stack_ymm) {
         var si = 0
         while si < ra.stk_vregs.len() {
             let av = ra.stk_vregs[si]
@@ -6870,10 +7105,11 @@ fn x64_merge_shard(mut dst: X64Asm, src: X64Asm, fid_lo: i64, fid_hi: i64) {
     }
 }
 
-fn x64_new_shard(windows: bool, darwin: bool, est_code: i64, est_rel: i64) -> X64Asm {
+fn x64_new_shard(windows: bool, darwin: bool, darwin_tls_fn: i64, est_code: i64, est_rel: i64) -> X64Asm {
     var s = x64_new()
     s.windows = windows
     s.darwin = darwin
+    s.darwin_tls_fn = darwin_tls_fn
     if est_code > 4096 { s.code.reserve(est_code) }
     if est_rel > 64 {
         s.rel_pos.reserve(est_rel)
@@ -6888,6 +7124,9 @@ fn x64_new_shard(windows: bool, darwin: bool, est_code: i64, est_rel: i64) -> X6
 /// Uses deterministic balanced multi-threaded sharding on large modules via the
 /// persistent compiler worker pool, producing bit-for-bit identical machine code.
 pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
+    if a.darwin && a.darwin_tls_fn < 0 {
+        a.darwin_tls_fn = x64_find_darwin_tls_fn(m)
+    }
     let nfns = m.fn_entry_bb.len()
     let ninsts = m.in_op.len()
     if ninsts > 512 {
@@ -6945,10 +7184,11 @@ pub fn x64_codegen_module_into(m: MirMod, mut a: X64Asm) {
     let est_r = (ninsts / 8) / n_shards
     let win = a.windows
     let dar = a.darwin
+    let dtls = a.darwin_tls_fn
     var shards_asm = Vec[X64Asm].with_capacity(n_shards)
     var w: i64 = 0
     while w < n_shards {
-        shards_asm.push(x64_new_shard(win, dar, est_c, est_r))
+        shards_asm.push(x64_new_shard(win, dar, dtls, est_c, est_r))
         w += 1
     }
     par_run(n_shards, |wid: i64| {
@@ -7025,6 +7265,10 @@ pub fn x64_codegen_from_shards_into(
     let nw = par_worker_count(ns, 1)
     let win = a.windows
     let dar = a.darwin
+    if dar && a.darwin_tls_fn < 0 && ns > 0 {
+        a.darwin_tls_fn = x64_find_darwin_tls_fn(shards[0])
+    }
+    let dtls = a.darwin_tls_fn
     var max_vr: i64 = 64
     var max_in: i64 = 64
     var max_bb: i64 = 64
@@ -7044,7 +7288,7 @@ pub fn x64_codegen_from_shards_into(
     var shard_asms = Vec[X64Asm].with_capacity(nw)
     var w: i64 = 0
     while w < nw {
-        shard_asms.push(x64_new_shard(win, dar, 0, 0))
+        shard_asms.push(x64_new_shard(win, dar, dtls, 0, 0))
         w += 1
     }
 
@@ -7085,7 +7329,7 @@ pub fn x64_codegen_from_shards_into(
     let cur_s = AtomicI64.new(0)
     par_run(nw, |wid: i64| {
         let tw0 = if prof { time.now_ns() } else { 0 }
-        shard_asms[wid] = x64_new_shard(win, dar, est_c, est_r)
+        shard_asms[wid] = x64_new_shard(win, dar, dtls, est_c, est_r)
         var ra = x64_regalloc_new_sized(max_vr, max_in, max_bb)
         ra.fast_o0 = fast_o0
         ra.prof_en = prof && wid == 0

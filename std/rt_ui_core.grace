@@ -95,7 +95,7 @@ pub fn grace_nui_app_window(mut a: NuiApp, title: str, width: i64, height: i64) 
     let wp = (__mem.ptr_of(w) as NuiWindow)
     if __mem.ptr_of(a.last) == 0 { a.first = wp }
     else { a.last.next = wp }
-    a.last = wp
+    a.last = (__mem.ptr_of(wp) as NuiWindow)
     a.last
 }
 
@@ -248,7 +248,7 @@ fn nui_sync_meta(mut w: NuiWindow) {
 pub fn grace_nui_window_set_router(mut w: NuiWindow, router: NuiRouter) {
     let rp = (__mem.ptr_of(router) as NuiRouter)
     w.router = rp
-    w.app.router = rp
+    w.app.router = (__mem.ptr_of(rp) as NuiRouter)
     if __mem.ptr_of(router) != 0 {
         nui_route_hydrate(mut w.router, w.app.ssr_data)
         nui_sync_meta(mut w)

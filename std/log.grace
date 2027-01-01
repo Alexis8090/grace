@@ -82,6 +82,10 @@ fn log_is_finite_f64(v: f64) -> bool {
 }
 
 fn log_push_json_str(mut out: Bytes, s: str) {
+    if !str.is_valid_utf8(s) {
+        log_push_json_str(mut out, Bytes.from_str(s).to_str_lossy())
+        return
+    }
     out.push(34) // '"'
     let n = str.len(s)
     var i: i64 = 0

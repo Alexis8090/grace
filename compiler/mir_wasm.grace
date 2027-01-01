@@ -10,7 +10,9 @@ use std.collections.{StrMap}
 const WASM_TLS: i64 = 1024
 const WASM_DATA: i64 = 4096
 const WASM_STACK: i64 = 8388608
+const WASM_SLOT_BYTES: i64 = 106496 // SLOTS in std/rt_island.grace, as i64
 const WASM_I64: i64 = 0x7e
+const WASM_I32: i64 = 0x7f
 const WASM_F64: i64 = 0x7c
 const WASM_F32: i64 = 0x7d
 const WASM_VEC: i64 = 0x7b
@@ -150,6 +152,12 @@ struct Wasm {
     pc: i64,
     tmp: i64,
     frame: i64,
+    // A standalone module has no `start` export and omits what it does not use.
+    standalone: bool,
+    has_stack: bool,
+    has_table: bool,
+    has_tls: bool,
+    slots: i64, // address of the storage behind grace_wasm_slots, or -1
 }
 
 fn take_bytes(take b: Bytes) -> Bytes { b }
@@ -204,7 +212,7 @@ impl Wasm {
     }
 }
 
-fn new_wasm(m: MirMod) -> Wasm {
+fn new_wasm(m: MirMod, standalone: bool) -> Wasm {
     let nv = m.vreg_ty.len()
     let nb = m.bb_first.len()
     Wasm {
@@ -253,6 +261,7 @@ fn new_wasm(m: MirMod) -> Wasm {
         st_order: Vec[i64].with_capacity(64),
         st_pos: Vec[i64].with_capacity(64),
         stack_vreg: -1, pc: 0, tmp: 0, frame: 0,
+        standalone: standalone, has_stack: !standalone, has_table: !standalone, has_tls: !standalone, slots: -1,
     }
 }
 
@@ -320,14 +329,50 @@ fn raw_name(s: str) -> str {
 }
 
 fn intrinsic(s: str) -> bool {
-    s == "grace_wasm_memory_grow" || s == "grace_wasm_memory_size"
+    s == "grace_wasm_memory_grow" || s == "grace_wasm_memory_size" || s == "grace_wasm_slots"
+}
+
+const ISLAND_PREFIX: str = "grace_env_"
+
+// Parameters of an import that belongs to the island runtime: `s` is an
+// address and a length as i32, `l` an i64. Empty for any other import.
+fn island_params(sym: str) -> str {
+    if !str.starts_with(sym, ISLAND_PREFIX) { return "" }
+    match str.slice(sym, str.len(ISLAND_PREFIX), str.len(sym)) {
+        "dom_set_text" | "dom_set_html" => "ss",
+        "dom_set_i64" | "dom_set_width_pct" => "sl",
+        "dom_set_fixed1" => "sls",
+        "dom_set_attr" | "dom_set_style" => "sss",
+        "dom_set_class" => "ssl",
+        "canvas_clear" => "lls",
+        "canvas_circle" => "llls",
+        "canvas_rect" | "canvas_glow" => "lllls",
+        "canvas_round_rect" | "canvas_stroke_rect" | "canvas_alpha_rect" | "canvas_line" => "llllls",
+        "canvas_text" | "canvas_text_right" => "lllss",
+        "canvas_text_i64" => "lllsl",
+        "log_i64" => "l",
+        _ => "",
+    }
+}
+
+// Whether argument `i` of an island import is an address or a length.
+fn island_narrow(params: str, i: i64) -> bool {
+    var at = 0
+    var k = 0
+    while k < str.len(params) {
+        let words = if params[k] == 's' { 2 } else { 1 }
+        if i < at + words { return words == 2 }
+        at += words
+        k += 1
+    }
+    false
 }
 
 // Trace calls and address-taken functions from the public roots. Unreferenced
 // externs, global initializers and literals must not leak into the client.
 fn trace(mut w: Wasm, m: MirMod, entry: i64, init: i64) {
-    enqueue(mut w, m, entry)
-    if init >= 0 { enqueue(mut w, m, init) }
+    if entry >= 0 { enqueue(mut w, m, entry) }
+    if init >= 0 && !w.standalone { enqueue(mut w, m, init) }
     var i = 0
     while i < m.fn_names.len() {
         if (m.fn_flags[i] & MF_EXPORT) != 0 { enqueue(mut w, m, i) }
@@ -350,9 +395,17 @@ fn trace(mut w: Wasm, m: MirMod, entry: i64, init: i64) {
                     if rid >= 0 { w.ro[rid] = 0 }
                 } else if op == MOP_CONST_STR {
                     w.ro[id] = 0
-                } else if op == MOP_CALL_EXT && w.import_id[id] < 0 && !intrinsic(m.ext_syms.get(id)) {
-                    w.import_id[id] = w.imports.len()
-                    w.imports.push(ins)
+                } else if op == MOP_CALL_EXT && w.import_id[id] < 0 {
+                    if !intrinsic(m.ext_syms.get(id)) {
+                        w.import_id[id] = w.imports.len()
+                        w.imports.push(ins)
+                    } else if m.ext_syms.get(id) == "grace_wasm_slots" { w.slots = 0 }
+                } else if op == MOP_CALL_IND || op == MOP_TAILCALL_IND { w.has_table = true }
+                else if op == MOP_ALLOCA { w.has_stack = true }
+                else if op == MOP_THREAD_PTR {
+                    // The runtime is in use, so its state needs setting up.
+                    w.has_tls = true
+                    if init >= 0 { enqueue(mut w, m, init) }
                 }
                 ins = m.in_next[ins]
             }
@@ -396,6 +449,10 @@ fn layout(mut w: Wasm, m: MirMod) {
         }
         pass += 1
     }
+    if w.slots >= 0 {
+        w.slots = align(pos, 16)
+        pos = w.slots + WASM_SLOT_BYTES
+    }
     w.stack_base = align(pos, 65536)
     if w.stack_base + WASM_STACK > 4294967296 { fail("static data exceeds Wasm32 memory") }
 }
@@ -412,11 +469,12 @@ fn signature(mut w: Wasm, m: MirMod, fid: i64, ins: i64, result: i64) -> i64 {
     var n = 0
     if fid >= 0 { n = m.fn_nparams[fid] }
     else if ins >= 0 { n = m.in_aux_len[ins] }
+    let island = if ins >= 0 && m.in_op[ins] == MOP_CALL_EXT { island_params(m.ext_syms.get(m.in_imm[ins])) } else { "" }
     var key = StringBuilder.with_capacity(n + 4)
     var i = 0
     while i < n {
         let ty = if fid >= 0 { param_type(m, fid, i) } else { m.vreg_ty[m.aux_a[m.in_aux_start[ins] + i]] }
-        key.push_byte(val_type(ty))
+        key.push_byte(if str.len(island) > 0 && island_narrow(island, i) { WASM_I32 } else { val_type(ty) })
         if ty == MT_V256 { key.push_byte(WASM_VEC) }
         i += 1
     }
@@ -1076,6 +1134,7 @@ fn call(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64, result: i64) {
     let id = m.in_imm[ins]
     let n = m.in_aux_len[ins]
     let direct = op == MOP_CALL || op == MOP_TAILCALL
+    let island = if op == MOP_CALL_EXT { island_params(m.ext_syms.get(id)) } else { "" }
     if direct && n != m.fn_nparams[id] {
         fail("wrong argument count for " + m.fn_names.get(id))
         return
@@ -1087,7 +1146,8 @@ fn call(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64, result: i64) {
             fail("wrong argument type for " + m.fn_names.get(id) + " at index " + str.from_i64(i))
             return
         }
-        read_value(mut out, mut w, m, v)
+        if str.len(island) > 0 && island_narrow(island, i) { addr(mut out, mut w, m, v) }
+        else { read_value(mut out, mut w, m, v) }
         i += 1
     }
     if op == MOP_CALL_IND || op == MOP_TAILCALL_IND {
@@ -1098,7 +1158,7 @@ fn call(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64, result: i64) {
     } else if op == MOP_CALL_EXT {
         let sym = m.ext_syms.get(id)
         if intrinsic(sym) {
-            let nargs = if sym == "grace_wasm_memory_size" { 0 } else { 1 }
+            let nargs = if sym == "grace_wasm_memory_grow" { 1 } else { 0 }
             if n != nargs || !same_type(result, MT_I64) ||
                (n == 1 && !same_type(m.vreg_ty[m.aux_a[m.in_aux_start[ins]]], MT_I64)) {
                 fail("invalid signature for " + sym)
@@ -1112,12 +1172,16 @@ fn call(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64, result: i64) {
             out.push(0xa7)
             opcode(mut out, 0x40, 0)
             out.push(0xac) // sign-extend -1 on failure
+        } else if sym == "grace_wasm_slots" {
+            iconst(mut out, w.slots)
         } else {
             let first = w.imports[w.import_id[id]]
             if first != ins && signature(mut w, m, -1, first, m.in_ty[first]) != signature(mut w, m, -1, ins, result) {
                 fail("inconsistent import signature for " + sym)
             }
             opcode(mut out, 0x10, w.import_id[id])
+            // A host is free to return from an exit it cannot carry out.
+            if w.standalone && sym == "grace_js_exit" { out.push(0x00) }
         }
     } else {
         let actual = m.fn_ret_ty[id]
@@ -2206,7 +2270,8 @@ fn floating(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64) {
 }
 
 fn unsupported(m: MirMod, ins: i64) {
-    fail("unsupported " + mir_op_name(m.in_op[ins]) + " in " + m.fn_names.get(m.bb_fn[m.in_bb[ins]]))
+    let why = if m.in_op[ins] == MOP_FIBER_SWAP { " (`ctl` effects and tasks need fibers, which WebAssembly does not have)" } else { "" }
+    fail("unsupported " + mir_op_name(m.in_op[ins]) + " in " + m.fn_names.get(m.bb_fn[m.in_bb[ins]]) + why)
 }
 
 fn instruction(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64) {
@@ -2267,6 +2332,8 @@ fn instruction(mut out: Bytes, mut w: Wasm, m: MirMod, ins: i64) {
     else { unsupported(m, ins) }
 }
 
+// Runs the initialization of the runtime. Calls `entry` afterwards, unless it
+// is negative: a standalone module has the engine run this on instantiation.
 fn emit_start(mut code: Bytes, w: Wasm, m: MirMod, entry: i64, init: i64) {
     var body = Bytes.new()
     body.push(0)
@@ -2285,8 +2352,10 @@ fn emit_start(mut code: Bytes, w: Wasm, m: MirMod, entry: i64, init: i64) {
         if m.fn_ret_ty[init] != MT_VOID { body.push(0x1a) }
         if m.fn_ret_ty[init] == MT_V256 { body.push(0x1a) }
     }
-    if m.fn_nparams[entry] != 0 { fail("entry function must take no arguments"); return }
-    opcode(mut body, 0x10, fn_index(w, entry))
+    if entry >= 0 {
+        if m.fn_nparams[entry] != 0 { fail("entry function must take no arguments"); return }
+        opcode(mut body, 0x10, fn_index(w, entry))
+    }
     body.push(0x0b)
     blob(mut code, body)
 }
@@ -2294,7 +2363,7 @@ fn emit_start(mut code: Bytes, w: Wasm, m: MirMod, entry: i64, init: i64) {
 fn emit_exports(mut out: Bytes, w: Wasm, m: MirMod) {
     var exports = Bytes.new()
     var names = StrMap.with_capacity(16)
-    var count = 2
+    var count = if w.standalone { 1 } else { 2 }
     var i = 0
     while i < w.functions.len() {
         let fid = w.functions[i]
@@ -2304,9 +2373,11 @@ fn emit_exports(mut out: Bytes, w: Wasm, m: MirMod) {
     uleb(mut exports, count)
     name(mut exports, "memory")
     opcode(mut exports, 2, 0)
-    name(mut exports, "start")
-    opcode(mut exports, 0, w.imports.len() + w.functions.len())
-    names.insert("start", 1)
+    if !w.standalone {
+        name(mut exports, "start")
+        opcode(mut exports, 0, w.imports.len() + w.functions.len())
+        names.insert("start", 1)
+    }
     names.insert("memory", 1)
     i = 0
     while i < w.functions.len() {
@@ -2324,16 +2395,19 @@ fn emit_exports(mut out: Bytes, w: Wasm, m: MirMod) {
 }
 
 fn emit_memory(mut out: Bytes, w: Wasm) {
-    var table = Bytes.new()
-    table.push(1)
-    table.push(0x70)
-    opcode(mut table, 0, w.functions.len() + 1)
-    section(mut out, 4, table)
-    let stack_top = w.stack_base + WASM_STACK
+    if w.has_table {
+        var table = Bytes.new()
+        table.push(1)
+        table.push(0x70)
+        opcode(mut table, 0, w.functions.len() + 1)
+        section(mut out, 4, table)
+    }
+    let stack_top = if w.has_stack { w.stack_base + WASM_STACK } else { w.stack_base }
     var mem = Bytes.new()
     mem.push(1)
     opcode(mut mem, 0, stack_top / 65536)
     section(mut out, 5, mem)
+    if !w.has_stack && !w.has_tls { return }
     var globals = Bytes.new()
     globals.push(2)
     opcode(mut globals, WASM_I64, 1)
@@ -2352,9 +2426,163 @@ fn segment(mut out: Bytes, base: i64) {
     out.push(0x0b)
 }
 
+// A standalone module has no one to tell why it trapped unless it prints, and
+// then the message would be the only reason for an import. Decides which of the
+// two holds from the calls that `m` can reach, before optimization:
+// - printing programs keep the message and end it in a WebAssembly trap
+// - any other program traps at the failed check and drops the message
+pub fn wasm_lower_traps(mut m: MirMod) {
+    let nf = m.fn_names.len()
+    // By function: whether it only reports a failure and ends the program
+    var traps = Vec[i64].zeroed(nf)
+    for name in ["grace_trap", "grace_trap_at", "grace_assert_fail"] {
+        let f = mir_find_fn(m, name)
+        if f >= 0 { traps[f] = 1 }
+    }
+    var seen = Vec[i64].zeroed(nf)
+    var work = Vec[i64].new()
+    var f = 0
+    while f < nf {
+        if m.fn_entry_bb[f] >= 0 && (m.fn_flags[f] & MF_EXPORT) != 0 { seen[f] = 1; work.push(f) }
+        f += 1
+    }
+    var prints = false
+    while work.len() > 0 {
+        var bb = m.fn_bb_first[work.pop()]
+        while bb >= 0 {
+            var ins = m.bb_first[bb]
+            while ins >= 0 {
+                let op = m.in_op[ins]
+                let id = m.in_imm[ins]
+                if op == MOP_CALL_EXT && m.ext_syms.get(id) == "grace_js_write" { prints = true }
+                else if (op == MOP_CALL || op == MOP_TAILCALL || op == MOP_CONST_FN) && traps[id] == 0 &&
+                        seen[id] == 0 && m.fn_entry_bb[id] >= 0 {
+                    seen[id] = 1
+                    work.push(id)
+                }
+                ins = m.in_next[ins]
+            }
+            bb = m.bb_fn_next[bb]
+        }
+    }
+    var uses = Vec[i64].zeroed(m.vreg_ty.len())
+    f = 0
+    while f < nf {
+        if m.fn_entry_bb[f] >= 0 {
+            if traps[f] == 0 { if !prints { drop_messages(mut m, f, traps, mut uses) } }
+            else if prints { end_in_trap(mut m, f) }
+            else { trap_only(mut m, f) }
+        }
+        f += 1
+    }
+}
+
+// Ends `fid` in `unreachable` where it asked the host to exit.
+fn end_in_trap(mut m: MirMod, fid: i64) {
+    var bb = m.fn_bb_first[fid]
+    while bb >= 0 {
+        var ins = m.bb_first[bb]
+        while ins >= 0 {
+            let next = m.in_next[ins]
+            let op = m.in_op[ins]
+            if op == MOP_CALL && raw_name(m.fn_names.get(m.in_imm[ins])) == "os_exit" { mir_remove_inst(mut m, ins) }
+            else if op == MOP_RET {
+                mir_remove_inst(mut m, ins)
+                let _ = mir_emit(mut m, bb, MOP_UNREACHABLE, MT_VOID, 0, -1, -1, -1, -1, 0)
+            }
+            ins = next
+        }
+        bb = m.bb_fn_next[bb]
+    }
+}
+
+fn trap_only(mut m: MirMod, fid: i64) {
+    let entry = m.fn_entry_bb[fid]
+    var bb = m.fn_bb_first[fid]
+    while bb >= 0 {
+        if bb != entry { mir_mark_bb_dead(mut m, bb) }
+        bb = m.bb_fn_next[bb]
+    }
+    var ins = m.bb_last[entry]
+    while ins >= 0 && m.in_op[ins] != MOP_ARG {
+        let prev = m.in_prev[ins]
+        mir_remove_inst(mut m, ins)
+        ins = prev
+    }
+    let _ = mir_emit(mut m, entry, MOP_UNREACHABLE, MT_VOID, 0, -1, -1, -1, -1, 0)
+}
+
+// Removes calls of the trap functions in front of `unreachable`, and then the
+// string constants and copies that only they used. `uses` is zero for every register of
+// `fid` on entry.
+fn drop_messages(mut m: MirMod, fid: i64, traps: Vec[i64], mut uses: Vec[i64]) {
+    var changed = false
+    var bb = m.fn_bb_first[fid]
+    while bb >= 0 {
+        var ins = m.bb_first[bb]
+        while ins >= 0 {
+            let next = m.in_next[ins]
+            if m.in_op[ins] == MOP_CALL && traps[m.in_imm[ins]] != 0 &&
+               next >= 0 && m.in_op[next] == MOP_UNREACHABLE {
+                mir_remove_inst(mut m, ins)
+                changed = true
+            }
+            ins = next
+        }
+        bb = m.bb_fn_next[bb]
+    }
+    if !changed { return }
+    bb = m.fn_bb_first[fid]
+    while bb >= 0 {
+        var ins = m.bb_first[bb]
+        while ins >= 0 {
+            let mask = mir_op_vreg_mask(m.in_op[ins])
+            if (mask & 1) != 0 && m.in_a[ins] >= 0 { uses[m.in_a[ins]] += 1 }
+            if (mask & 2) != 0 && m.in_b[ins] >= 0 { uses[m.in_b[ins]] += 1 }
+            if (mask & 4) != 0 && m.in_c[ins] >= 0 { uses[m.in_c[ins]] += 1 }
+            if (mask & 8) != 0 {
+                let phi = m.in_op[ins] == MOP_PHI
+                var i = m.in_aux_start[ins]
+                let end = i + m.in_aux_len[ins]
+                while i < end {
+                    let v = if phi { m.aux_b[i] } else { m.aux_a[i] }
+                    if v >= 0 { uses[v] += 1 }
+                    i += 1
+                }
+            }
+            ins = m.in_next[ins]
+        }
+        bb = m.bb_fn_next[bb]
+    }
+    bb = m.fn_bb_first[fid]
+    while bb >= 0 {
+        // Backwards, so that a copy goes before the constant it copies
+        var ins = m.bb_last[bb]
+        while ins >= 0 {
+            let prev = m.in_prev[ins]
+            let op = m.in_op[ins]
+            if (op == MOP_CONST_STR || op == MOP_COPY) && uses[m.in_dst[ins]] == 0 {
+                if op == MOP_COPY { uses[m.in_a[ins]] -= 1 }
+                mir_remove_inst(mut m, ins)
+            }
+            ins = prev
+        }
+        bb = m.bb_fn_next[bb]
+    }
+}
+
 pub fn wasm_codegen_mir(m: MirMod, entry_fn: i64, init_fn: i64) -> Bytes {
+    encode(new_wasm(m, false), m, entry_fn, init_fn)
+}
+
+// Emits a module whose exports are the functions marked `MF_EXPORT`. The
+// engine runs `init_fn` on instantiation if the module uses the runtime.
+pub fn wasm_codegen_standalone(m: MirMod, init_fn: i64) -> Bytes {
+    encode(new_wasm(m, true), m, -1, init_fn)
+}
+
+fn encode(take w: Wasm, m: MirMod, entry_fn: i64, init_fn: i64) -> Bytes {
     g_wasm_mir_error = ""
-    var w = new_wasm(m)
     trace(mut w, m, entry_fn, init_fn)
     if str.len(g_wasm_mir_error) != 0 { return Bytes.new() }
     layout(mut w, m)
@@ -2363,8 +2591,14 @@ pub fn wasm_codegen_mir(m: MirMod, entry_fn: i64, init_fn: i64) -> Bytes {
     var i = 0
     while i < w.imports.len() {
         let ins = w.imports[i]
-        name(mut imports, "grace")
-        name(mut imports, m.ext_syms.get(m.in_imm[ins]))
+        let sym = m.ext_syms.get(m.in_imm[ins])
+        if str.starts_with(sym, ISLAND_PREFIX) {
+            name(mut imports, "env")
+            name(mut imports, str.slice(sym, str.len(ISLAND_PREFIX), str.len(sym)))
+        } else {
+            name(mut imports, "grace")
+            name(mut imports, sym)
+        }
         opcode(mut imports, 0, signature(mut w, m, -1, ins, m.in_ty[ins]))
         i += 1
     }
@@ -2377,8 +2611,10 @@ pub fn wasm_codegen_mir(m: MirMod, entry_fn: i64, init_fn: i64) -> Bytes {
     var stk_kind = Vec[i64].with_capacity(32)
     var stk_end = Vec[i64].with_capacity(32)
     var stk_target = Vec[i64].with_capacity(32)
-    uleb(mut functions, n + 1)
-    uleb(mut code, n + 1)
+    let starts = !w.standalone || (w.has_tls && init_fn >= 0)
+    let nfuncs = if starts { n + 1 } else { n }
+    uleb(mut functions, nfuncs)
+    uleb(mut code, nfuncs)
     segment(mut elements, 1)
     uleb(mut elements, n)
     i = 0
@@ -2391,8 +2627,10 @@ pub fn wasm_codegen_mir(m: MirMod, entry_fn: i64, init_fn: i64) -> Bytes {
         blob(mut code, body)
         i += 1
     }
-    uleb(mut functions, signature(mut w, m, -1, -1, m.fn_ret_ty[entry_fn]))
-    emit_start(mut code, w, m, entry_fn, init_fn)
+    if starts {
+        uleb(mut functions, signature(mut w, m, -1, -1, if entry_fn >= 0 { m.fn_ret_ty[entry_fn] } else { MT_VOID }))
+        emit_start(mut code, w, m, entry_fn, init_fn)
+    }
 
     var out = Bytes.with_capacity(code.len() + w.data.len() + 256)
     out.push_u32_le(0x6d736100)
@@ -2405,7 +2643,12 @@ pub fn wasm_codegen_mir(m: MirMod, entry_fn: i64, init_fn: i64) -> Bytes {
     section(mut out, 3, functions)
     emit_memory(mut out, w)
     emit_exports(mut out, w, m)
-    section(mut out, 9, elements)
+    if w.standalone && starts {
+        var start = Bytes.new()
+        uleb(mut start, w.imports.len() + n)
+        section(mut out, 8, start)
+    }
+    if w.has_table { section(mut out, 9, elements) }
     section(mut out, 10, code)
     if w.data.len() > 0 {
         var data = Bytes.new()
@@ -2782,6 +3025,12 @@ fn comp_wit_ty(ty: i64) -> str {
     "s64"
 }
 
+// The compiler marks what it exports with `FN_EXPORT`. That includes a `main`
+// that is not public, which is an entry point and not part of the interface.
+fn wit_lists(f: i64) -> bool {
+    (g_n_i0[f] & FN_EXPORT) != 0 && (g_n_sym0[f] != SYM_MAIN || (g_n_i0[f] & FN_PUB) != 0)
+}
+
 /// Generates a Wasm Interface Type (WIT) world description for exported functions in `mod_node`.
 pub fn wasm_generate_wit(mod_node: i64, world_name: str) -> str {
     var sb = StringBuilder.with_capacity(256)
@@ -2795,7 +3044,7 @@ pub fn wasm_generate_wit(mod_node: i64, world_name: str) -> str {
         var i: i64 = 0
         while i < n {
             let it = ast_child(mod_node, i)
-            if g_n_kind[it] == NK_FN && g_n_mod[it] == 0 && (g_n_i0[it] & (FN_EXPORT | FN_PUB)) != 0 {
+            if g_n_kind[it] == NK_FN && g_n_mod[it] == 0 && wit_lists(it) {
                 let nm = sym_str(g_n_sym0[it])
                 sb.push_str("    export ")
                 sb.push_str(nm)

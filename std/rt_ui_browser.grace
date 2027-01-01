@@ -94,11 +94,10 @@ pub fn grace_nui_app_fetch_post(mut a: NuiApp, url: str, body: str, cb: i64) {
 @export
 pub fn grace_web_fetch_done(mut a: NuiApp, id: i64, status: i64, response: i64) {
     for i in 0..a.fetches.len() {
-        var request = a.fetches[i]
+        let request = a.fetches[i]
         if request.id == id && request.response == 0 && !a.quit {
-            request.status = status
-            request.response = response
-            a.fetches[i] = request
+            a.fetches[i].status = status
+            a.fetches[i].response = response
             // A fetch started before App.run can complete without a window.
             if !a.running { nui_ssr_step(mut a) }
             return
@@ -110,15 +109,12 @@ pub fn grace_web_fetch_done(mut a: NuiApp, id: i64, status: i64, response: i64) 
 pub fn nui_ssr_step(mut a: NuiApp) {
     var i = 0
     while i < a.fetches.len() {
-        let request = a.fetches[i]
-        if request.response == 0 { i += 1; continue }
+        if a.fetches[i].response == 0 { i += 1; continue }
         // Remove before invoking user code. A callback can grow the vector.
+        let request = a.fetches.swap_remove(i)
         let cb = request.cb
         let status = request.status
         let body = request.response
-        let last = a.fetches.len() - 1
-        if last != i { a.fetches[i] = a.fetches[last] }
-        let _ = a.fetches.pop()
         if cb != 0 && !a.quit { let _ = __mem.call_closure2(cb, status, body) }
         grace_free(body)
     }

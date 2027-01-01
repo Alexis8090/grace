@@ -15,6 +15,8 @@ pub const NATIVE_WEB: i64 = 7
 pub const NATIVE_IOS_ARM64: i64 = 8
 pub const NATIVE_IOS_SIM: i64 = 9
 pub const NATIVE_ANDROID_ARM64: i64 = 10
+// A WebAssembly module without a browser host (`--target wasm32`).
+pub const NATIVE_WASM: i64 = 11
 
 pub fn native_host() -> i64 {
     let arch = sys.arch()
@@ -35,6 +37,7 @@ pub fn native_host() -> i64 {
 
 pub fn native_target(triple: str) -> i64 {
     if str.eq(triple, "web") { return NATIVE_WEB }
+    if str.eq(triple, "wasm32") { return NATIVE_WASM }
     if str.eq(triple, "x86_64-apple-darwin") { return NATIVE_MAC_X64 }
     if str.eq(triple, "aarch64-pc-windows-gnu") || str.eq(triple, "aarch64-pc-windows-msvc") { return NATIVE_WINDOWS_ARM64 }
     if str.eq(triple, "native") { return native_host() }
@@ -56,6 +59,7 @@ pub fn target_label(target: i64) -> str {
     if target == NATIVE_MAC_X64 { return "macos-x64" }
     if target == NATIVE_WINDOWS_ARM64 { return "windows-arm64" }
     if target == NATIVE_WEB { return "web" }
+    if target == NATIVE_WASM { return "wasm32" }
     if target == NATIVE_IOS_ARM64 { return "ios-arm64" }
     if target == NATIVE_IOS_SIM { return "ios-sim" }
     if target == NATIVE_ANDROID_ARM64 { return "android-arm64" }
@@ -91,19 +95,25 @@ pub fn target_arm64(target: i64) -> bool {
         target == NATIVE_IOS_ARM64 || target == NATIVE_IOS_SIM || target == NATIVE_ANDROID_ARM64
 }
 
+pub fn target_wasm(target: i64) -> bool {
+    target == NATIVE_WEB || target == NATIVE_WASM
+}
+
 pub fn target_ui_unsupported(target: i64) -> bool {
-    target_windows(target) || target_mobile(target)
+    target_windows(target) || target_mobile(target) || target == NATIVE_WASM
 }
 
 pub fn platform_module(target: i64, key: str) -> str {
-    if target == NATIVE_WEB {
+    if target_wasm(target) {
         if str.eq(key, "std.rt_os") || str.eq(key, "std.rt_fs_sys_time") { return "std.rt_web" }
         if str.eq(key, "std.rt_sqlite_pager") { return "std.rt_web" }
+        if str.eq(key, "std.rt_arch") { return "std.rt_arch_wasm" }
+    }
+    if target == NATIVE_WEB {
         if str.eq(key, "std.rt_ui_platform") { return "std.rt_ui_web" }
         if str.eq(key, "std.rt_ui_ssr") { return "std.rt_ui_browser" }
     }
     if str.eq(key, "std.rt_arch") {
-        if target == NATIVE_WEB { return "std.rt_arch_wasm" }
         if target_arm64(target) { return "std.rt_arch_arm64" }
         return "std.rt_arch_x64"
     }

@@ -105,7 +105,7 @@ fn nui_track(source: NuiSource) {
     if source.last_pass == w.pass { return }
     var observed = source
     observed.last_pass = w.pass
-    w.reads.push(NuiRead { source: source, version: source.version })
+    w.reads.push(NuiRead { source: (__mem.ptr_of(source) as NuiSource), version: source.version })
 }
 
 fn nui_notify(mut source: NuiSource, value: i64) {

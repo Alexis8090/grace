@@ -94,31 +94,51 @@ test "a vector emptied under another name still traps" {
     var src = StrVec.new()
     var pick = StrVec.new()
     var names = StrVec.new()
-    src.push(str.slice(ALIASES, 0, cut))
+    var moved = StrVec.new()
+    let prelude = str.slice(ALIASES, 0, cut)
+    src.push(prelude)
     for line in str.lines(str.slice(ALIASES, cut, str.len(ALIASES))) {
         let col = str.split(line + " ## ", " ## ")
         if col.len() < 4 { continue }
+        // `!`: the second name becomes the owner, and using the first one is an error
+        let gone = str.ends_with(col[0], "!")
+        let kind = str.strip_suffix(col[0], "!")
         for form in 0..4 {
-            let name = col[0] + "_" + col[1] + "_" + str.from_i64(form)
+            if gone && form > 0 { continue }
+            let name = kind + "_" + col[1] + "_" + str.from_i64(form)
             var body = ""
-            if col[0] == "local" { body = local_case(form, col[2], col[3]) }
+            var decls = ""
+            if kind == "local" { body = local_case(form, col[2], col[3]) }
+            else if kind == "shared" {
+                decls = "@noinline\nfn s_" + name + "(v: Vec[i64], i: i64) -> i64 { " + str.replace_all(local_case(form, col[2], col[3]), OWN, "") + " }\n"
+                body = OWN + "s_" + name + "(v, i)"
+            }
             else {
                 let uses = str.contains(col[2], "return ")
                 if uses && form > 0 { continue }
                 let own = "struct OWNER { FIELD: Vec[i64] }\nimpl OWNER { @noinline fn wipe(mut self) { self.FIELD.clear() } }\n"
-                src.push(str.replace_all(str.replace_all(own + "@noinline fn wipe_FIELD(mut b: OWNER) { b.FIELD.clear() }\n" + col[3] + "\n", "OWNER", "B_" + name), "FIELD", "f_" + name))
+                decls = str.replace_all(str.replace_all(own + "@noinline fn wipe_FIELD(mut b: OWNER) { b.FIELD.clear() }\n" + col[3] + "\n", "OWNER", "B_" + name), "FIELD", "f_" + name)
                 body = "var b = OWNER { FIELD: Vec.new() }; b.FIELD.push(1); b.FIELD.push(2); var s: i64 = 0; " + col[2]
                 if !uses { body = body + "; if i >= 0 && i < w.len() { " + field_change(form) + "; return s + w[i] }" }
                 body = str.replace_all(str.replace_all(body + "; 0", "OWNER", "B_" + name), "FIELD", "f_" + name)
             }
-            src.push("@noinline\nfn t_" + name + "(i: i64) -> i64 { " + body + " }\n")
+            let code = decls + "@noinline\nfn t_" + name + "(i: i64) -> i64 { " + body + " }\n"
+            if gone { moved.push(code); continue }
+            src.push(code)
             pick.push("    if name == \"" + name + "\" { return t_" + name + "(1) }\n")
             names.push(name)
         }
     }
     src.push("fn run(name: str) -> i64 {\n" + pick.join("") + "    0\n}\npub fn main() -> i64 { let _ = run(sys.arg(1)); 0 }\n")
-    assert names.len() > 350
+    assert names.len() > 280
     let f = fs.path_join(d, "a.grace")
+    assert moved.len() > 15
+    for code in moved {
+        assert fs.write_text(f, prelude + code + "fn main() { let _ = 1 }\n")
+        let rc = run3(grace_bin(), "check", f)
+        let err = sys.last_stderr() + sys.last_stdout()
+        assert(rc != 0 && (str.contains(err, "error[use_after_move]") || str.contains(err, "error[cannot_move_borrowed]")), code + err)
+    }
     assert fs.write_text(f, src.join(""))
     for mode in 0..2 {
         let bin = fs.path_join(d, "a" + str.from_i64(mode))

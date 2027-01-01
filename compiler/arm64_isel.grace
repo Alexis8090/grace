@@ -60,6 +60,8 @@ struct A64Frame {
     long_br: bool,
     short_br: bool,
     epilogue_lbl: i64,
+    restore_tls: bool,
+    tls_save_off: i64,
 }
 
 struct A64Args {
@@ -198,9 +200,26 @@ fn block_needs_phi_scratch(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, r: i64) -> bo
     false
 }
 
+pub fn a64_find_darwin_tls_fn(m: MirMod) -> i64 {
+    var i = 0
+    while i < m.fn_names.len() {
+        let nm = m.fn_names.get(i)
+        if str.eq(nm, "grace_darwin_tls_get") || str.ends_with(nm, "__grace_darwin_tls_get") {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
 // Layout at increasing addresses: outgoing arguments, register saves, locals,
 // parallel-copy scratch, previous FP + LR, incoming stack arguments.
-fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool) -> A64Frame {
+fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool, darwin_tls_fn: i64, entry_fn: i64) -> A64Frame {
+    let fid = cfg.fid
+    let is_main = fid == entry_fn || (fid < m.fn_names.len() && str.eq(m.fn_names.get(fid), "main"))
+    let restore_tls = darwin && darwin_tls_fn >= 0 && fid != darwin_tls_fn &&
+        fid < m.fn_flags.len() && (m.fn_flags[fid] & (MF_C_ABI | MF_EXPORT)) != 0 &&
+        !is_main
     var incoming = arg_start(darwin, -1)
     var i = 0
     while i < m.fn_nparams[cfg.fid] {
@@ -227,7 +246,7 @@ fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool) -> A64Frame 
             if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_EXT ||
                 op == MOP_TAILCALL || op == MOP_TAILCALL_IND {
                 let n = arg_size(m, iid, darwin)
-                if (op != MOP_TAILCALL && op != MOP_TAILCALL_IND) || n > incoming_size {
+                if (op != MOP_TAILCALL && op != MOP_TAILCALL_IND) || n > incoming_size || restore_tls {
                     if n > outgoing { outgoing = n }
                     have_call = true
                 }
@@ -253,13 +272,15 @@ fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool) -> A64Frame 
         if phis > 1 && bytes > max_phi && block_needs_phi_scratch(m, cfg, ra, i) { max_phi = bytes }
         i += 1
     }
+    if restore_tls { have_call = true }
     var save_bytes = 0
     var saved = ra.saved_mask | simd_mask
     while saved != 0 {
         save_bytes += 8
         saved &= saved - 1
     }
-    let locals = outgoing + align16(save_bytes)
+    let tls_save_off = outgoing + align16(save_bytes)
+    let locals = tls_save_off + (if restore_tls { 16 } else { 0 })
     let phi = locals + align16(ra.frame_size)
     let size = phi + align16(max_phi)
     A64Frame {
@@ -269,6 +290,8 @@ fn plan_frame(m: MirMod, cfg: MirCfg, ra: Arm64Alloc, darwin: bool) -> A64Frame 
         long_br: count > 8192,
         short_br: count <= 256,
         epilogue_lbl: -1,
+        restore_tls: restore_tls,
+        tls_save_off: tls_save_off,
     }
 }
 
@@ -320,10 +343,44 @@ fn enter_frame(mut a: Arm64Asm, ra: Arm64Alloc, f: A64Frame) {
         }
     } else { a64_addr(mut a, 31, 31, -f.size) }
     save_regs(mut a, ra, f, true)
+    // On Darwin ARM64, C code may reuse callee-saved x28 before invoking a Grace callback.
+    // Preserve C's x28 and reload Grace's thread pointer via pthread_getspecific without
+    // disturbing any incoming AAPCS64 argument registers (x0..x8, v0..v7) or stack args.
+    if f.restore_tls {
+        a64_mem(mut a, true, MW_I64, 28, 31, f.tls_save_off)
+        a64_addr(mut a, 31, 31, -208)
+        var r = 0
+        while r <= 8 {
+            a64_mem(mut a, true, MW_I64, r, 31, r * 8)
+            r += 1
+        }
+        r = 0
+        while r < 8 {
+            a64_mem(mut a, true, MW_V128, r, 31, 80 + r * 16)
+            r += 1
+        }
+        a64_call(mut a, a.darwin_tls_fn, false, false)
+        a64_emit(mut a, 0xB4000040) // cbz x0, .+8
+        a64_mov(mut a, 28, 0)
+        r = 0
+        while r < 8 {
+            a64_mem(mut a, false, MW_V128, r, 31, 80 + r * 16)
+            r += 1
+        }
+        r = 0
+        while r <= 8 {
+            a64_mem(mut a, false, MW_I64, r, 31, r * 8)
+            r += 1
+        }
+        a64_addr(mut a, 31, 31, 208)
+    }
 }
 
 fn leave_frame(mut a: Arm64Asm, ra: Arm64Alloc, f: A64Frame) {
     if !f.framed { return }
+    if f.restore_tls {
+        a64_mem(mut a, false, MW_I64, 28, 31, f.tls_save_off)
+    }
     save_regs(mut a, ra, f, false)
     if f.size != 0 { a64_emit(mut a, 0x910003BF) } // mov sp, fp
     a64_emit(mut a, 0xA8C17BFD)
@@ -444,7 +501,7 @@ fn emit_call(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid: i64) 
     let op = m.in_op[iid]
     let var_start = call_var_start(m, iid, a.darwin)
     let tail = op == MOP_TAILCALL || op == MOP_TAILCALL_IND
-    let jump = tail && arg_size(m, iid, a.darwin) <= f.incoming
+    let jump = tail && !f.restore_tls && arg_size(m, iid, a.darwin) <= f.incoming
     let indirect = op == MOP_CALL_IND || op == MOP_TAILCALL_IND
     // Stack arguments first. This leaves x0..x7 and v0..v7 available for
     // assembling spilled pairs without disturbing already assigned arguments.
@@ -1563,7 +1620,8 @@ fn emit_instruction(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid
     } else if op == MOP_FIBER_SWAP {
         emit_fiber(mut a, m, ra, f, iid)
     } else if op == MOP_THREAD_PTR {
-        if a.windows || a.darwin || a.android { a64_mov(mut a, d, 28) }
+        if a.windows { a64_mem(mut a, false, MW_I64, d, 18, 0x28) }
+        else if a.darwin || a.android { a64_mov(mut a, d, 28) }
         else {
             a64_emit(mut a, 0xD53BD040 | d) // mrs xD, tpidr_el0
             if a.dynamic_tls { a64_mem(mut a, false, MW_I64, d, d, 16) }
@@ -1571,7 +1629,8 @@ fn emit_instruction(mut a: Arm64Asm, m: MirMod, ra: Arm64Alloc, f: A64Frame, iid
         commit_reg(mut a, m, ra, f, dst, d)
     } else if op == MOP_SET_THREAD_PTR {
         let x = source(mut a, m, ra, f, m.in_a[iid], 4)
-        if a.windows || a.darwin || a.android { a64_mov(mut a, 28, x) }
+        if a.windows { a64_mem(mut a, true, MW_I64, x, 18, 0x28) }
+        else if a.darwin || a.android { a64_mov(mut a, 28, x) }
         else if a.dynamic_tls {
             a64_emit(mut a, 0xD53BD051) // mrs x17, tpidr_el0
             a64_mem(mut a, true, MW_I64, x, 17, 16)
@@ -2364,7 +2423,7 @@ fn codegen_function(mut a: Arm64Asm, m: MirMod, mut ra: Arm64Alloc, mut use_cnt:
     let cfg = mir_analyze_cfg(m, fid, CFG_LOOPS)
     if cfg.n_rpo == 0 { a.error = "empty AArch64 function"; return false }
     arm64_regalloc_into(m, cfg, mut ra)
-    var frame = plan_frame(m, cfg, ra, a.darwin)
+    var frame = plan_frame(m, cfg, ra, a.darwin, a.darwin_tls_fn, a.entry_fn)
     count_fn_uses(m, cfg, mut use_cnt, 1)
     while (a.code.len() & 15) != 0 { a64_emit(mut a, 0xD503201F) }
     a.fn_offs[fid] = a.code.len()
@@ -2383,7 +2442,9 @@ fn codegen_function(mut a: Arm64Asm, m: MirMod, mut ra: Arm64Alloc, mut use_cnt:
             frame.epilogue_lbl = a64_label(mut a)
         }
     }
-    try_emit_shrinkwrap_fast_ret(mut a, m, fid, cfg, frame)
+    if !frame.restore_tls {
+        try_emit_shrinkwrap_fast_ret(mut a, m, fid, cfg, frame)
+    }
     enter_frame(mut a, ra, frame)
     emit_args(mut a, m, ra, frame, fid)
     i = 0
@@ -2427,6 +2488,8 @@ pub fn arm64_codegen(mut a: Arm64Asm, m: MirMod, darwin: bool) -> bool {
         return false
     }
     a.darwin = darwin
+    if darwin && a.darwin_tls_fn < 0 { a.darwin_tls_fn = a64_find_darwin_tls_fn(m) }
+    if a.entry_fn < 0 { a.entry_fn = mir_find_fn(m, "main") }
     var ra = arm64_regalloc_new(m)
     var use_cnt = Vec[i64].zeroed(m.vreg_ty.len())
     var fid = 0
@@ -2492,6 +2555,11 @@ pub fn arm64_codegen_from_shards(
     let ios = a.ios
     let android = a.android
     let windows = a.windows
+    let darwin_tls_fn = if darwin {
+        if a.darwin_tls_fn >= 0 { a.darwin_tls_fn } else if ns > 0 { a64_find_darwin_tls_fn(shards[0]) } else { -1 }
+    } else { -1 }
+    let entry_fn = a.entry_fn
+    a.darwin_tls_fn = darwin_tls_fn
     var shard_asms = Vec[Arm64Asm].with_capacity(nw)
     var w: i64 = 0
     while w < nw {
@@ -2501,6 +2569,8 @@ pub fn arm64_codegen_from_shards(
         shard_asms[w].ios = ios
         shard_asms[w].android = android
         shard_asms[w].windows = windows
+        shard_asms[w].darwin_tls_fn = darwin_tls_fn
+        shard_asms[w].entry_fn = entry_fn
         w += 1
     }
 

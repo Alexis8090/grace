@@ -1,0 +1,223 @@
+// `--target wasm32`: the whole language in a module without a browser host.
+// Builds run through the CLI. The modules run in Node and in std.wasm_sandbox.
+use std.enc
+use std.fs
+use std.math
+use std.str
+use std.sys
+use std.wasm_sandbox.{WasmSandbox}
+
+fn grace_bin() -> str {
+    let b = sys.env("GRACE_TEST_BIN")
+    if str.len(b) > 0 { b } else { "./build/grace" }
+}
+
+fn scratch(name: str) -> str with fs.Read + fs.Write {
+    let dir = fs.path_join(sys.temp_dir(), "grace_wasm32_" + name + "_" + str.from_i64(sys.pid()))
+    assert fs.mkdir_all(dir)
+    dir
+}
+
+// Returns the exit code. Output is in sys.last_stdout() and sys.last_stderr().
+fn grace(args: str) -> i64 {
+    var argv = StrVec.new()
+    argv.push(grace_bin())
+    for a in str.split(args, " ") { argv.push(a) }
+    sys.exec_capture(argv)
+}
+
+fn build(src: str, flags: str, out: str) -> Bytes with fs.Read {
+    let rc = grace("build " + src + " " + flags + " -o " + out)
+    assert(rc == 0, sys.last_stderr())
+    fs.read_bytes(out)
+}
+
+fn build_source(dir: str, name: str, text: str, flags: str) -> Bytes with fs.Read + fs.Write {
+    let src = fs.path_join(dir, name + ".grace")
+    assert fs.write_text(src, text)
+    build(src, flags, fs.path_join(dir, name + ".wasm"))
+}
+
+// Runs `script` with `mod`, the module in `path`, and `assert` in scope.
+fn node(path: str, script: str) {
+    var engine = sys.find_in_path("node")
+    if engine == "" { engine = sys.find_in_path("bun") }
+    if engine == "" { println("  skipping execution (Node/Bun unavailable)"); return }
+    var args = StrVec.new()
+    args.push(engine)
+    args.push("-e")
+    args.push("const bytes=require('fs').readFileSync(process.argv[1]),assert=require('assert').strict;const mod=new WebAssembly.Module(bytes);" + script)
+    args.push(path)
+    let rc = sys.exec_capture(args)
+    assert(rc == 0, sys.last_stderr())
+}
+
+test "wasm32 runs Vec, strings, enums, closures, destructors and growing memory at every level" {
+    let dir = scratch("language")
+    defer { let _ = fs.remove_all(dir) }
+    let out = fs.path_join(dir, "language.wasm")
+    for flags in ["-O0", "-O1", "-O2", "-O3", "-O3 --checked-arith"] {
+        let _ = build("tests/wasm_target.grace", "--target wasm32 " + flags, out)
+        node(out, include_str("tests/wasm_target.js"))
+    }
+}
+
+test "wasm32 keeps scalar modules small and free of imports, runtime and messages" {
+    let dir = scratch("scalar")
+    defer { let _ = fs.remove_all(dir) }
+    let out = fs.path_join(dir, "math.wasm")
+    for flags in ["-O0", "-O3"] {
+        let image = build("examples/wasm_math.grace", "--target wasm32 " + flags, out)
+        assert(image.len() < 320, str.from_i64(image.len()))
+        node(out, "const e=new WebAssembly.Instance(mod).exports;" +
+            "assert.deepEqual(Object.keys(e).sort(),['factorial','fib','gcd','memory']);" +
+            "assert.equal(e.memory.buffer.byteLength,65536);" +
+            "assert.equal(e.fib(50n),12586269025n);assert.equal(e.gcd(48n,18n),6n);assert.equal(e.factorial(20n),2432902008176640000n)")
+    }
+    // Failed checks need neither text nor a host, in code with and without a runtime
+    let traps = build_source(dir, "traps",
+        "pub fn div(a: i64, b: i64) -> i64 { a / b }\npub fn pos(a: i64) -> i64 { assert a > 0, \"must be positive\"; a }\n", "--target wasm32")
+    assert(traps.len() < 200, str.from_i64(traps.len()))
+    assert !str.contains(enc.hex_encode_bytes(traps), enc.hex_encode_str("positive"))
+    node(fs.path_join(dir, "traps.wasm"), "const e=new WebAssembly.Instance(mod).exports;" +
+        "assert.equal(e.div(9n,2n),4n);assert.equal(e.pos(2n),2n);" +
+        "assert.throws(()=>e.div(1n,0n),WebAssembly.RuntimeError);assert.throws(()=>e.pos(0n),WebAssembly.RuntimeError)")
+    let _ = build_source(dir, "vec", "pub fn at(i: i64) -> i64 { var v = Vec[i64].new(); v.push(4); v[i] }\n", "--target wasm32")
+    node(fs.path_join(dir, "vec.wasm"), "assert.deepEqual(WebAssembly.Module.imports(mod),[]);" +
+        "const e=new WebAssembly.Instance(mod).exports;assert.equal(e.at(0n),4n);assert.throws(()=>e.at(1n),WebAssembly.RuntimeError)")
+}
+
+test "wasm32 imports the host functions a program uses and prints why it traps if it prints at all" {
+    let dir = scratch("host")
+    defer { let _ = fs.remove_all(dir) }
+    let src = "use std.sys\nfn main() -> i64 { println(\"hello\"); 7 }\n" +
+        "pub fn at(i: i64) -> i64 { let v = [1, 2, 3]; v[i] }\npub fn leave(code: i64) { sys.exit(code) }\n"
+    for flags in ["-O0", "-O3"] {
+        let _ = build_source(dir, "host", src, "--target wasm32 " + flags)
+        node(fs.path_join(dir, "host.wasm"),
+            "assert.deepEqual(WebAssembly.Module.imports(mod).map(i=>i.module+'.'+i.name).sort(),['grace.grace_js_exit','grace.grace_js_write']);" +
+            "const out=['','',''];let code;const e=new WebAssembly.Instance(mod,{grace:{" +
+            "grace_js_write(fd,p,n){out[fd]+=Buffer.from(e.memory.buffer,Number(p),Number(n));return n},grace_js_exit(c){code=c}}}).exports;" +
+            "assert.equal(e.main(),7n);assert.equal(e.main(),7n);assert.equal(out[1],'hello\\nhello\\n');" +
+            "assert.equal(e.at(2n),3n);assert.throws(()=>e.at(3n),WebAssembly.RuntimeError);" +
+            "assert(/^grace trap \\[index_oob\\]: index out of bounds.*\\n$/.test(out[2]),out[2]);" +
+            // The host may return from an exit. The program does not go on.
+            "assert.throws(()=>e.leave(3n),WebAssembly.RuntimeError);assert.equal(code,3n);assert.equal(e.at(0n),1n)")
+    }
+}
+
+test "wasm32 islands import env functions with i32 strings and keep their state" {
+    let dir = scratch("island")
+    defer { let _ = fs.remove_all(dir) }
+    let src = "pub fn mount() { wasm.state_set(1023, 7); dom.set_class(\"#a\", \"on\", true); dom.set_class(\"#a\", \"on\", 0); canvas.text(1, 2, 3, \"red\", \"hi\") }\n" +
+        "pub fn step(n: i64) -> i64 { wasm.state_set(0, wasm.state_get(0) + n); mem.store(0, n); mem.store(12287, mem.load(0) + 1)\n" +
+        "    wasm.state_get(0) * 100 + wasm.state_get(1023) * 10 + mem.load(12287) }\n" +
+        "pub fn slot(i: i64) -> i64 { wasm.state_get(i) }\n" +
+        // A name that the program defines itself is not the host's
+        "pub fn local(n: i64) -> i64 { let canvas = [n, n + 1]; canvas.len() + canvas[1] }\n"
+    for flags in ["-O0", "-O3"] {
+        let _ = build_source(dir, "island", src, "--target wasm32 " + flags)
+        node(fs.path_join(dir, "island.wasm"),
+            "const log=[];let e;const text=(p,n)=>Buffer.from(e.memory.buffer,p,n).toString();" +
+            "assert.deepEqual(WebAssembly.Module.imports(mod).map(i=>i.module+'.'+i.name).sort(),['env.canvas_text','env.dom_set_class']);" +
+            "e=new WebAssembly.Instance(mod,{env:{dom_set_class(a,b,c,d,on){log.push(text(a,b),text(c,d),on)}," +
+            "canvas_text(x,y,size,a,b,c,d){log.push(x,y,size,text(a,b),text(c,d))}}}).exports;" +
+            "e.mount();assert.deepEqual(log,['#a','on',1n,'#a','on',0n,1n,2n,3n,'red','hi']);" +
+            "assert.equal(e.step(2n),273n);assert.equal(e.step(3n),574n);assert.equal(e.local(4n),7n);" +
+            "assert.throws(()=>e.slot(1024n),WebAssembly.RuntimeError);assert.throws(()=>e.slot(-1n),WebAssembly.RuntimeError)")
+    }
+}
+
+test "wasm32 component wraps the same module and lists only the public functions" {
+    let dir = scratch("component")
+    defer { let _ = fs.remove_all(dir) }
+    let src = fs.path_join(dir, "shop.grace")
+    assert fs.write_text(src, "use std.str\ntrait Price { fn price(self) -> i64 }\nstruct Tea { n: i64 }\nimpl Price for Tea { fn price(self) -> i64 { self.n * 3 } }\n" +
+        "fn hidden(p: dyn Price) -> i64 { p.price() }\npub fn total(n: i64, vat: f64) -> f64 { hidden(Tea { n: n }) as f64 * vat }\n" +
+        "pub fn pick[T](take a: T) -> T { a }\npub fn label(n: i64) -> str { pick(\"tea\") + str.from_i64(n) }\nfn main() { let _ = total(1, 1.0) }\n")
+    let core = build(src, "--target wasm32", fs.path_join(dir, "core.wasm"))
+    // The second round comes from the build cache
+    for _ in 0..2 {
+        let wrapped = build(src, "--emit component", fs.path_join(dir, "shop.component.wasm"))
+        assert wrapped.read_u32_le(0) == 0x6d736100 && wrapped.read_u32_le(4) == 0x1000d && wrapped[8] == 1
+        assert str.contains(enc.hex_encode_bytes(wrapped), enc.hex_encode_bytes(core))
+        let hex = enc.hex_encode_bytes(wrapped)
+        let wit = "world shop {\n    export total: func(n: s64, vat: f64) -> f64;\n    export label: func(n: s64) -> string;\n}\n"
+        assert str.contains(hex, enc.hex_encode_str(wit))
+        let again = build(src, "--emit wasm", fs.path_join(dir, "core.wasm"))
+        assert enc.hex_encode_bytes(again) == enc.hex_encode_bytes(core)
+    }
+}
+
+test "wasm32 is known to check and --emit-mir, and std.ui points to --target web" {
+    let dir = scratch("cli")
+    defer { let _ = fs.remove_all(dir) }
+    assert grace("check tests/wasm_target.grace --target wasm32") == 0
+    let mir = fs.path_join(dir, "math.mir")
+    assert grace("build examples/wasm_math.grace --target wasm32 --emit-mir -o " + mir) == 0
+    assert str.contains(fs.read_text(mir), "fib")
+    let ui = fs.path_join(dir, "ui.grace")
+    assert fs.write_text(ui, "use std.ui.*\nfn main() { }\n")
+    assert grace("build " + ui + " --target wasm32 -o " + fs.path_join(dir, "ui.wasm")) != 0
+    assert str.contains(sys.last_stderr(), "--target web")
+}
+
+test "std.wasm_sandbox runs what wasm32 emits, and reports output, exits and missing imports" {
+    let dir = scratch("sandbox")
+    defer { let _ = fs.remove_all(dir) }
+    for flags in ["-O0", "-O3"] {
+        var sb = WasmSandbox.load(build("tests/wasm_target.grace", "--target wasm32 " + flags, fs.path_join(dir, "language.wasm")))
+        assert(!sb.trapped(), sb.last_trap())
+        for _ in 0..2 {
+            assert sb.call("sum_vec", [1000]) == 499500
+            assert math.f64_from_bits(sb.call("floats", [100])) == 2475.0
+            assert math.f64_from_bits(sb.call("structs", [100])) == 4975.0
+            assert sb.call("bytes", [1000]) == 124716
+            assert sb.call("nested", [50]) == 1225
+            assert sb.call("text", [3]) == 10
+            assert math.f64_from_bits(sb.call("enums", [])) == 30.0
+            assert sb.call("closures", [3]) == 28
+            assert sb.call("drops", [40]) == 41
+            assert sb.call("consts", [2]) == 7259
+            assert sb.call("map", [100]) == 9801
+            assert sb.call("tail", [100000]) == 1
+            assert(!sb.trapped(), sb.last_trap())
+            let _ = sb.call("oob", [1])
+            assert str.contains(sb.last_trap(), "unreachable")
+        }
+        let simd = build("tests/native_arm64_simd.grace", "--target wasm32 " + flags, fs.path_join(dir, "simd.wasm"))
+        var lanes = WasmSandbox.load(simd)
+        assert lanes.call("main", []) == 0
+        assert(!lanes.trapped(), lanes.last_trap())
+    }
+    let host = build_source(dir, "host",
+        "use std.sys\nuse std.time\nfn main() { println(\"hi\") }\npub fn leave() { sys.exit(4) }\npub fn now() -> i64 { time.now_ns() }\n" +
+        "pub fn deep(n: i64) -> i64 { if n == 0 { return 0 }; var v = [n]; 1 + deep(n - 1) + v[0] - n }\n", "--target wasm32")
+    var sb = WasmSandbox.load(host)
+    let _ = sb.call("main", [])
+    assert !sb.trapped() && sb.output() == "hi\n" && sb.output() == ""
+    let _ = sb.call("leave", [])
+    assert str.contains(sb.last_trap(), "exit_4")
+    let _ = sb.call("now", [])
+    assert str.contains(sb.last_trap(), "unresolved_import `grace.grace_js_monotonic_ns`")
+    assert sb.call("deep", [300]) == 300
+    let _ = sb.call("deep", [100000])
+    assert str.contains(sb.last_trap(), "call_stack_exhausted")
+}
+
+test "std.wasm_sandbox survives corrupted modules" {
+    let dir = scratch("corrupt")
+    defer { let _ = fs.remove_all(dir) }
+    let image = build("tests/wasm_target.grace", "--target wasm32 -O3", fs.path_join(dir, "language.wasm"))
+    let small = build("examples/wasm_math.grace", "--target wasm32 -O3", fs.path_join(dir, "math.wasm"))
+    var seed = 1
+    for round in 0..600 {
+        var bad = if round % 10 == 0 { image.slice_copy(0, image.len()) } else { small.slice_copy(0, small.len()) }
+        for _ in 0..1 + round % 5 {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff
+            bad[8 + (seed >> 4) % (bad.len() - 8)] = (seed >> 12) & 255
+        }
+        var sb = WasmSandbox.load(bad)
+        for name in ["gcd", "fib", "sum_vec", "text"] { let _ = sb.call(name, [7, 3]) }
+    }
+}

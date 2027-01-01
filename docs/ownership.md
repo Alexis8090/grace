@@ -99,16 +99,16 @@ fn main() -> i64 {
 
 ### Who Owns a Value After It Is Stored
 
-A value that owns memory (a `Vec`, `Bytes`, a map, anything with `__drop`, and any struct or enum containing one) has one owner. What happens to a name after you hand its value on depends on where it goes:
+A value that owns memory (a `Vec`, `Bytes`, a map, anything with `__drop`, and any struct, tuple or enum containing one) has one owner. What happens to a name after you hand its value on depends on where it goes:
 
 | Code | `v` afterwards |
 |---|---|
-| `f(take v)`, `o.push(take v)`, `take v` | Moved. Any use is `error[use_after_move]`. |
-| `B.Full(v)`, `Option.Some(v)` | Moved, with or without `take`: an enum frees its payload. |
-| `W { v: v }`, `(v, 1)`, `[v]`, `o.push(v)`, `w.v = v` | Still readable, but the new holder owns the value: moving `v` is `error[cannot_move_borrowed]` until you assign it a new value. |
-| `let w = v` | Still readable, and `w` is the owner. Moving `w` ends both names. |
+| `f(take v)`, `f(v)` where the parameter is `take`, `take v` | Moved. Any use is `error[use_after_move]` until you assign it a new value. |
+| `W { v: v }`, `(v, 1)`, `[v]`, `B.Full(v)`, `o.push(v)`, `w.v = v` | Moved, with or without `take`: the new holder drops it. |
+| `let w = v` | Still the owner. `w` is a second name for the same value, so `w` cannot be moved (`error[cannot_move_borrowed]`); move `v`, or write `let w = take v`. |
+| `let old = w.v`, then `w.v = new` | `old` takes the value over, and `w.v` has the new one. |
 
-The same holds for a struct field (`B.Full(w.v)`), for a value picked by `if`, `match`, a block, `catch` or `??` (the branch that runs gives its value away, so none of the names may be used afterwards), and for what a pattern binds (`if o is .Full(x) { eat(take x) }` takes the value out of `o`).
+The same holds for a struct field (`B.Full(w.v)` empties `w.v` until it is assigned again), for a value picked by `if`, `match`, a block, `catch` or `??` (the branch that runs gives its value away, so none of the names may be used afterwards), and for what a pattern binds (`if o is .Full(x) { eat(take x) }` takes the value out of `o`).
 
 ```grace
 enum Body { Empty, Full(Vec[i64]) }
@@ -128,11 +128,99 @@ fn main() -> i64 {
 }
 ```
 
-Some values cannot be moved because somebody else owns them (`error[cannot_move_borrowed]`): a parameter without `take`, an element reached by index (`vv[0]`; use `.pop()` or `.remove(i)`), a `static`, the item of a `for` loop over a container, and a value inside a `Map` or `IndexMap` (use `.with_get(key, |v| ...)` or `.remove(key)`). A move inside a loop needs a `break` after it or a new value before the next round.
+Some values cannot be moved because somebody else owns them (`error[cannot_move_borrowed]`): a parameter without `take`, an element reached by index (`vv[0]`; use `.pop()` or `.remove(i)`), a `static`, the item of a `for` loop over a container (`for take x in v` hands the items over), and a value inside a `Map` or `IndexMap` (use `.with_get(key, |v| ...)` or `.remove(key)`). A move inside a loop needs a `break` after it or a new value before the next round.
 
 A closure can give away what it captured only if it is a `move` closure, and it can then be called once: calling it twice is `error[use_after_move]`, and passing it where it might be called more than once is `error[once_fn_expected]`.
 
 `str` is exempt from these rules when stored or wrapped in an enum, because text is shared rather than freed with its holder.
+
+### Names That Outlive What They Name
+
+A name for a part of something (an element, a field, the item of a loop, what a pattern bound, or the result of a function that returns `of(...)`) is good for as long as that part is. Once the container is cleared, the part is replaced, or a call gets the chance to do either, using the name is an error:
+
+```grace
+// Compile error: `error[use_after_move]`: `x` may be gone: it names a part of `rows` that could have been replaced since
+fn stale(mut rows: Vec[Vec[i64]]) -> i64 {
+    let x = rows[0]
+    rows.clear()
+    x.len()
+}
+```
+
+Two cases do work, because the name takes the value over when its place gets a new one: `let old = w.v; w.v = new`, and a pattern name whose matched variable is assigned inside the branch.
+
+```grace
+enum Chain { End, Link(i64, Chain) }
+
+fn total(take c: Chain) -> i64 {
+    var rest = take c
+    var sum = 0
+    while rest is .Link(n, next) {
+        rest = next        // `next` leaves the old link, which is then dropped
+        sum += n
+    }
+    sum
+}
+
+struct Tables { pub now: Vec[i64], pub next: Vec[i64] }
+
+fn flip(mut t: Tables) {
+    let old = t.now
+    t.now = t.next
+    t.next = old
+}
+
+fn main() -> i64 {
+    assert total(Chain.Link(1, Chain.Link(2, Chain.End))) == 3
+    var t = Tables { now: [1], next: [2, 3] }
+    flip(mut t)
+    assert t.now.len() == 2 && t.next.len() == 1
+    0
+}
+```
+
+A block may not end with something that borrows from one of its own locals (`error[dangling_ref_escape]`), just as a function may not return it.
+
+### Structs That Borrow
+
+A struct built from a parameter without `take` only borrows that field: dropping the struct leaves the field alone and drops the rest. This works inside one function, and across functions when the return type says `of(...)`:
+
+```grace
+struct View {
+    pub rows: Vec[i64],
+    pub picked: Vec[i64],
+}
+
+// `rows` stays with the caller. `picked` is new and belongs to the view.
+fn view(rows: Vec[i64]) -> View of(rows) {
+    View { rows: rows, picked: [0] }
+}
+
+fn main() -> i64 {
+    let rows = [7, 8]
+    let v = view(rows)
+    assert v.rows[v.picked[0]] == 7
+    assert rows.len() == 2
+    0
+}
+```
+
+The compiler has to know what to drop, so:
+
+- A field that is borrowed cannot be assigned (`error[cannot_replace_borrowed]`). Make a new struct instead.
+- Every struct that a function returns has to borrow the same fields, and a struct that borrows cannot go where it would be owned, such as a container (`error[mixed_ownership]`). Clone the value to give the struct its own.
+
+### Closures
+
+A closure that is only called by the function that made it, or handed to functions that only call it, lives on the stack; what it captured is dropped with the locals of that function. A closure that is returned, or stored in a field or a container, keeps what it captured for the rest of the program.
+
+### Text
+
+A `str` may be shared, so Grace frees text only where it can prove that nobody else has it:
+
+- A `var` frees the text it built when it is assigned a new one and when it goes out of scope, so `s = s + part` in a loop does not grow memory.
+- A function that returns text it built (`a + b`, `s[a..b]`, an interpolated string, or a local holding one) hands it to the caller, who frees it.
+- Text kept in a struct field or a container stays until the program ends. Use `std.str`'s `Str`, or an arena, for a long-running program that replaces a lot of stored text.
 
 ## 4. Lifetime-Free Modular Provenance (`ref T of(...)`)
 
@@ -246,8 +334,12 @@ Grace separates **automatic memory cleanup** from **mandatory protocol completio
 
 ### Non-Lexical Last-Use Drops, Enum Payload RAII & Stack Unboxing
 
-- All owned containers (`Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Map[K, V]`, `Set[T]`, `HashMap`, `Dict`, `JsonDoc`, `TomlDoc`, `YamlDoc`, `Regex`, `HttpServer`, etc.), heap-owned strings, structs, and payload enums (`Option[T]`, `Result[T, E]`, custom enums) automatically run deterministic `__drop` destructors with zero GC pauses.
+- All owned containers (`Vec`, `Bytes`, `StrVec`, `StringBuilder`, `Map[K, V]`, `Set[T]`, `HashMap`, `Dict`, `JsonDoc`, `TomlDoc`, `YamlDoc`, `Regex`, `HttpServer`, etc.), heap-owned strings, structs, and payload enums (`Option[T]`, `Result[T, E]`, custom enums) automatically run deterministic `__drop` destructors with zero GC pauses. This includes the elements of a container, the fields of tuples and generic structs, and temporaries that no name was given to.
+- A container drops its elements when it is dropped, cleared or truncated, and `v[i] = x` drops the element that was there.
+- **Your own `__drop`** runs first and then the fields are dropped, so it only has to release what the compiler does not know about (a file descriptor, memory from C). A field that it frees by hand through `rt_*` or `__mem` is left alone, and it may move a field out with `take self.f`.
+- Casting an address to a struct type (`addr as Node`) turns automatic destruction of that type off, because the memory is then managed by hand. `0 as Node` for "no node" does not.
 - Two-variant enums wrapping a single non-null pointer (`Option[Struct]`, `Option[Vec[T]]`, `Option[LockGuard[T]]`, `Option[str]`) compile to a **zero-allocation direct pointer niche** (`None == 0`, `Some(ptr) == ptr`).
+- **`Option[str]`** is freed like a `str`: the text belongs to the option when every `return` of the function that made it builds `Some(...)` from a new string or forwards such an option. Literals and borrowed text returned by the same function are copied. Taking the text out (`match`, `??`, `is`, `let ... else`, `unwrap`) moves it if the option is a temporary and copies it if the option stays usable. Text the compiler cannot prove unshared, such as an option kept in a struct field or a `var`, is never freed. Neither are `str` payloads of other enums, such as `Result[str, E]`.
 - Non-escaping local `Vec` and `Bytes` headers are **stack-unboxed** (`alloca %GraceVec`), avoiding heap header allocation completely.
 - `let pat = expr else { ... }` extracts owned payloads concisely while requiring the `else` branch to diverge (`error[let_else_must_diverge]`).
 

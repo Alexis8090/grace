@@ -44,6 +44,9 @@ pub const LK_EVENT_LOOP: i64       = 39
 pub const LK_STRUCT_DROP: i64      = 72
 pub const LK_CFN: i64              = 73
 pub const LK_ENUM_DROP: i64        = 74
+// Drop list only: the elements a `for take` loop has not reached yet
+pub const LK_TAKE_REST: i64        = 75
+pub const LK_VIEW: i64             = 76 // a struct that does not own everything in it: see `ml_view_struct`
 
 // First-class portable SIMD vector & mask LocalKinds
 pub const LK_U8X16: i64            = 40
