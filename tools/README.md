@@ -113,8 +113,9 @@ The fixed cases live in `tests/prover_holes.grace` (proofs that must fail), `tes
 
 ## Additional Verification Scripts
 
-- **`ci_check.sh`** — Runs `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, `lsp_smoke.py`, `diff_fuzz.py`, `proof_fuzz.py`, `grace opt-check` and `security_baseline.sh`. `FUZZ_COUNT` and `PROOF_FUZZ_COUNT` set the number of programs.
+- **`ci_check.sh`** — Runs `grace fmt --check`, `grace lint`, `grace audit --strict-ffi`, `lsp_smoke.py`, `diff_fuzz.py`, `proof_fuzz.py`, `grace opt-check`, `security_baseline.sh`, and `release_attest.py selftest` across compiler and stdlib sources. `FUZZ_COUNT` and `PROOF_FUZZ_COUNT` set the number of programs.
 - **`security_baseline.sh`** — Reproducible security gate for TLS/crypto/SQLite/manifest guardrails: runs the focused regression suites, seeded `--crypto-audit` differential fuzzing (1852 checks across `-O0`, `--release` and Python oracles), and `grace audit <file> --strict-ffi --strict-prod` against a full production manifest.
 - **`verify_cross.sh`** — Cross-compiles the compiler across all native targets (Linux/macOS/iOS/Android/Windows x64 & ARM64), standalone `wasm32`, and full-stack `--target web`, verifying output formats with `file`.
 - **`verify_target_run.sh`** — Executes a probe binary on available real runtimes (`macos-arm64`, `macos-x64` via Rosetta 2, `linux-x64`/`linux-arm64`/`android-arm64` via Docker, and `ios-sim` via `xcrun simctl`).
-- **`lsp_smoke.py`** — End-to-end JSON-RPC 2.0 smoke test for `grace lsp` over stdio.
+- **`lsp_smoke.py`** — End-to-end JSON-RPC 2.0 smoke test for `grace lsp` over stdio (diagnostics, incremental sync, completion, rename, formatting, symbols, definition, hover).
+- **`release_attest.py`** — Deterministic release attestation: generates `SHA256SUMS.txt`, SPDX 2.3 `sbom.spdx.json` and `PROVENANCE.json`, with explicit `--require-signature` / `--sign-cmd` / `--verify-cmd` and `verify` consistency checks (stdlib only).
