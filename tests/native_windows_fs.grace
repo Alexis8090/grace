@@ -248,7 +248,7 @@ fn main() -> i64 with fs.Read + fs.Write {
     assert time.format_iso8601(-1) == "1969-12-31T23:59:59Z"
     assert time.format_http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
     check_paths()
-    let root = fs_temp_dir_create("grace fs 测试 ")
+    let root = fs.abs_path(fs_temp_dir_create("grace fs 测试 ")) // may have an 8.3 name
     assert(str.len(root) > 0 && fs.is_dir(root), "create temp directory")
     check_files(root)
     check_exec(root)
