@@ -179,7 +179,15 @@ pub fn memfs_read_bytes(path: str) -> Bytes
 
 Intercepted `fs.read_bytes` when `MemFs` or `fs.scoped_dir` is active.
 
-### `memfs_write_bytes` · [L315](https://github.com/egoist/grace/blob/master/std/memfs.grace#L315)
+### `memfs_read_head` · [L315](https://github.com/egoist/grace/blob/master/std/memfs.grace#L315)
+
+```grace
+pub fn memfs_read_head(path: str, max_bytes: i64) -> Bytes
+```
+
+Intercepted `fs.read_head` when `MemFs` or `fs.scoped_dir` is active.
+
+### `memfs_write_bytes` · [L328](https://github.com/egoist/grace/blob/master/std/memfs.grace#L328)
 
 ```grace
 pub fn memfs_write_bytes(path: str, content: Bytes) -> bool
@@ -187,7 +195,7 @@ pub fn memfs_write_bytes(path: str, content: Bytes) -> bool
 
 Intercepted `fs.write_bytes` when `MemFs` or `fs.scoped_dir` is active.
 
-### `memfs_copy_file` · [L326](https://github.com/egoist/grace/blob/master/std/memfs.grace#L326)
+### `memfs_copy_file` · [L339](https://github.com/egoist/grace/blob/master/std/memfs.grace#L339)
 
 ```grace
 pub fn memfs_copy_file(src: str, dst: str) -> bool
@@ -195,7 +203,7 @@ pub fn memfs_copy_file(src: str, dst: str) -> bool
 
 Intercepted `fs.copy_file` when `MemFs` or `fs.scoped_dir` is active.
 
-### `memfs_rename` · [L341](https://github.com/egoist/grace/blob/master/std/memfs.grace#L341)
+### `memfs_rename` · [L354](https://github.com/egoist/grace/blob/master/std/memfs.grace#L354)
 
 ```grace
 pub fn memfs_rename(from: str, to: str) -> bool
@@ -203,7 +211,7 @@ pub fn memfs_rename(from: str, to: str) -> bool
 
 Intercepted `fs.rename` when `MemFs` or `fs.scoped_dir` is active.
 
-### `memfs_list_dir` · [L357](https://github.com/egoist/grace/blob/master/std/memfs.grace#L357)
+### `memfs_list_dir` · [L370](https://github.com/egoist/grace/blob/master/std/memfs.grace#L370)
 
 ```grace
 pub fn memfs_list_dir(path: str) -> StrVec
@@ -211,7 +219,7 @@ pub fn memfs_list_dir(path: str) -> StrVec
 
 Intercepted `fs.list_dir` when `MemFs` or `fs.scoped_dir` is active.
 
-### `memfs_walk_dir` · [L366](https://github.com/egoist/grace/blob/master/std/memfs.grace#L366)
+### `memfs_walk_dir` · [L379](https://github.com/egoist/grace/blob/master/std/memfs.grace#L379)
 
 ```grace
 pub fn memfs_walk_dir(root: str) -> StrVec

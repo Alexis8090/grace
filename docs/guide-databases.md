@@ -142,10 +142,11 @@ constraint error can leave a valid connection with `ok() == false`.
 | `Sqlite.open(path)` | Read an existing file or start empty if missing. Write on each successful autocommit change or outer commit. |
 | `Sqlite.open_fast(path)` | Buffer committed changes until `flush()`, `save()` or `close()`. A successful commit alone leaves them in memory. |
 | `Sqlite.open_readonly(path)` | Require an existing file and reject writes. |
+| `Sqlite.open_snapshot(path)` | Require an existing file, load it once (including any WAL) and reject writes. Later queries run from memory and do not see commits from other handles. |
 
 The two writable file constructors require `fs.Read + fs.Write`. For either,
-`""` and `":memory:"` open an in-memory database. The read-only constructor
-requires `fs.Read`. Check `db.is_valid()` before use. Inspect `db.last_code()`
+`""` and `":memory:"` open an in-memory database. The read-only and
+snapshot constructors require `fs.Read`. Check `db.is_valid()` before use. Inspect `db.last_code()`
 and `db.last_error()` on failure. Common codes include `SQLITE_CONSTRAINT` (19),
 `SQLITE_READONLY` (8), `SQLITE_BUSY` (5) and `SQLITE_MISUSE` (21).
 
@@ -259,7 +260,8 @@ File connections default to `PRAGMA synchronous=FULL`. `EXTRA` keeps the
 same conservative directory synchronization in DELETE mode. Use
 `synchronous=NORMAL` only if losing recent commits after power loss is
 acceptable. In WAL mode it defers syncing appended frames until a
-checkpoint. Publishing a new log still syncs the log and directory.
+checkpoint. This includes the first frames of a new log, unless that commit
+also reaches the auto-checkpoint threshold.
 Rollback journaling retains full synchronization. Changes to this setting
 are connection-local and require a transaction boundary. Grace rejects
 `synchronous=OFF`.
