@@ -248,7 +248,7 @@ pub fn pager_wal_status(path: str, mut counts: Vec[i64]) -> i64 { 14 }
 pub fn pager_journal_mode_byte(path: str, ms: i64) -> i64 { -14 }
 pub fn pager_transact(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i64, checkpoint: bool, normal: bool, threshold: i64, mut mark: Bytes, mut counts: Vec[i64]) -> i64 { 14 }
 pub fn pager_transact_ex(path: str, reserved: i64, before: Bytes, after: Bytes, dirty_hint: Bytes, ms: i64, checkpoint: bool, sync_mode: i64, threshold: i64, trusted_before: bool, mut mark: Bytes, mut counts: Vec[i64]) -> i64 { 14 }
-pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 { 14 }
+pub fn pager_transact_inplace(path: str, reserved: i64, after: Bytes, dirty_hint: Bytes, old_pgs: Vec[i64], old_data: Bytes, old_hdr: Bytes, old_len: i64, old_img_ptr: i64, ms: i64, sync_mode: i64, threshold: i64, mut mark: Bytes, mut wal_buf: Bytes) -> i64 { 14 }
 pub fn pager_commit_cached(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i64, checkpoint: bool, mut mark: Bytes) -> i64 { 14 }
 pub fn pager_commit(path: str, reserved: i64, before: Bytes, after: Bytes, ms: i64, checkpoint: bool) -> i64 { 14 }
 
@@ -268,6 +268,7 @@ pub fn grace_fs_readlink(path: str) -> str { let _ = path; "" }
 pub fn grace_fs_is_symlink(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_is_executable(path: str) -> i64 { let _ = path; 0 }
 pub fn grace_fs_mtime_ns(path: str) -> i64 { let _ = path; 0 }
+pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes { let _ = path; let _ = max_bytes; Bytes.new() }
 pub fn grace_fs_read_dir_typed(path: str, mut names: StrVec, mut kinds: Bytes) -> i64 { let _ = path; names.clear(); kinds.clear(); 0 }
 pub fn grace_sys_self_exe() -> str { "" }
 pub fn grace_sys_env_entries() -> StrVec { StrVec.new() }

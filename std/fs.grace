@@ -22,6 +22,12 @@ pub fn read_bytes(path: str) -> Bytes with fs.Read {
     __rt.fs_read_bytes(path)
 }
 
+/// Reads at most `max_bytes` from the start of `path` into owned `Bytes`.
+/// Avoids reading entire multi-megabyte files when probing magic bytes or NULs.
+pub fn read_head(path: str, max_bytes: i64) -> Bytes with fs.Read {
+    __rt.fs_read_head(path, max_bytes)
+}
+
 /// Reads UTF-8 file at `path` and returns its lines as a `StrVec`.
 pub fn read_lines(path: str) -> StrVec with fs.Read {
     __rt.fs_read_lines(path)

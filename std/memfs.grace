@@ -311,6 +311,19 @@ pub fn memfs_read_bytes(path: str) -> Bytes {
     Bytes.from_str(m.get(path))
 }
 
+/// Intercepted `fs.read_head` when `MemFs` or `fs.scoped_dir` is active.
+pub fn memfs_read_head(path: str, max_bytes: i64) -> Bytes {
+    if max_bytes <= 0 { return Bytes.new() }
+    let m = memfs_current()
+    if str.len(m.scoped_root) > 0 {
+        return __rt.fs_read_head(memfs_scope_resolve(m.scoped_root, path), max_bytes)
+    }
+    let s = m.get(path)
+    let n = str.len(s)
+    let take_n = if n < max_bytes { n } else { max_bytes }
+    Bytes.from_str(str.slice(s, 0, take_n))
+}
+
 /// Intercepted `fs.write_bytes` when `MemFs` or `fs.scoped_dir` is active.
 pub fn memfs_write_bytes(path: str, content: Bytes) -> bool {
     var m = memfs_current()

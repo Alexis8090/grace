@@ -409,6 +409,25 @@ pub fn grace_fs_read_bytes(path: str) -> Bytes {
     data
 }
 
+pub fn grace_fs_read_head(path: str, max_bytes: i64) -> Bytes {
+    if max_bytes <= 0 { return Bytes.new() }
+    let fd = open_file_at(AT_FDCWD, path, O_RDONLY)
+    if fd < 0 { return Bytes.new() }
+    let init_cap = if max_bytes < 65536 { max_bytes } else { 65536 }
+    var out = Bytes.with_capacity(init_cap)
+    while out.len() < max_bytes {
+        let off = out.len()
+        let rem = max_bytes - off
+        let chunk = if rem < 65536 { rem } else { 65536 }
+        out.reserve(chunk)
+        let n = read_retry(fd, bytes_data(out) + off, chunk)
+        if n <= 0 { break }
+        out.set_len(off + n)
+    }
+    close_fd(fd)
+    out
+}
+
 pub fn grace_fs_read_text(path: str) -> str {
     let fd = open_file_at(AT_FDCWD, path, O_RDONLY)
     if fd < 0 {

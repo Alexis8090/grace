@@ -51,7 +51,8 @@ test "automatic checkpoints honor connection-local thresholds and synchronizatio
     var peer = Sqlite.open(path)
     assert peer.query_i64("PRAGMA synchronous") == 2 && peer.query_i64("PRAGMA wal_autocheckpoint") == 1000
     assert peer.query_str("SELECT v FROM t") == "first"
-    db.pragma_i64("wal_autocheckpoint", frames*2)
+    // Incremental appends in the same WAL generation omit unchanged page 1 (2+ frames per commit).
+    db.pragma_i64("wal_autocheckpoint", frames + 2)
     assert db.exec("INSERT INTO t VALUES('second')")
     assert !fs.exists(path+"-wal")
     assert peer.query_i64("SELECT count(*) FROM t") == 2
