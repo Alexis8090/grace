@@ -76,13 +76,7 @@ fn print_help() {
     println("  web build <dir> [-o out] Build Grace static or full-stack SSR+RPC website")
     println("  web dev <dir> [--port N] Build & serve Grace website locally (static or live SSR+RPC)")
     println("  doc [path] [flags]       Generate API docs from `//!` & `///` comments (HTML/MD/JSON)")
-    println("    -o <dir>                 Output directory (default: docs)")
-    println("    --format <html|md|json>  Output format (default: html)")
-    println("    --title <title>          Package or site title")
-    println("    --prefix <mod.>          Module name prefix (e.g. `std.`)")
-    println("    --repo <url>             Source repository blob URL base")
-    println("    --private                Include private items")
-    println("    --serve [--port N]       Serve generated HTML docs locally")
+    doc_print_options()
     println("  fmt [--check] <file>     Format Grace source code")
     println("  lint <file>              Run static lints & semantic checks")
     println("  audit <file>             Audit effects, capabilities & extern FFI blocks")
@@ -1264,13 +1258,27 @@ fn cmd_web_build(site_dir: str, out_dir: str, force_server: bool) -> i64 with fs
     0
 }
 
+fn print_web_usage() {
+    println("usage: grace web <build|dev> [dir] [flags]")
+    println("")
+    println("Build a Grace website, or build and serve it locally with `dev`.")
+    println("The directory defaults to `site`.")
+    println("")
+    println("    -o, --out <dir>          Output directory (default: <dir>/dist)")
+    println("    --port, -p <N>           Port for `web dev` (default: 3000)")
+    println("    --server                 Emit a live SSR + `@server` RPC server binary")
+    println("    --help, -h               Print this help")
+}
+
 fn cmd_web(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     if argc < 3 {
         io.eprintln("usage: grace web <build|dev> [dir] [-o out_dir] [--port N] [--server]")
         return 1
     }
     let sub = sys.arg(2)
+    if str.eq(sub, "--help") || str.eq(sub, "-h") { print_web_usage(); return 0 }
     var site_dir: str = "site"
+    var has_dir = false
     var out_dir: str = ""
     var port: i64 = 3000
     var force_server = false
@@ -1278,14 +1286,21 @@ fn cmd_web(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     var i: i64 = 3
     while i < argc {
         let a = sys.arg(i)
-        if str.eq(a, "-o") || str.eq(a, "--out") {
+        if str.eq(a, "--help") || str.eq(a, "-h") {
+            print_web_usage()
+            return 0
+        } else if str.eq(a, "-o") || str.eq(a, "--out") {
             if i + 1 < argc { i += 1; out_dir = sys.arg(i) }
         } else if str.eq(a, "--port") || str.eq(a, "-p") {
             if i + 1 < argc { i += 1; port = str.parse_i64_or(sys.arg(i), 3000) }
         } else if str.eq(a, "--server") {
             force_server = true
-        } else if !str.starts_with(a, "-") {
+        } else if !has_dir && !str.starts_with(a, "-") {
             site_dir = a
+            has_dir = true
+        } else {
+            io.eprintln(str.concat("error: unexpected web argument `", str.concat(a, "` (run `grace web --help`)")))
+            return 1
         }
         i += 1
     }
@@ -1345,7 +1360,7 @@ fn main() -> i64 with fs.Read + fs.Write + net.Listen {
         return cmd_pkg_add(argc, 2)
     }
     if str.eq(cmd, "install") {
-        return cmd_pkg_install(sys.cwd())
+        return cmd_pkg_install_cli(argc, 2)
     }
     if str.eq(cmd, "remove") {
         if argc < 3 { io.eprintln("usage: grace remove <alias>"); return 1 }

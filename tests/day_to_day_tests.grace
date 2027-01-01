@@ -927,6 +927,36 @@ test "native cache separates compiler images, targets, test runners and codegen 
     }
 }
 
+test "grace doc prints help and rejects unknown arguments without writing docs" {
+    let base = fs.path_join(sys.temp_dir(), "grace_doc_help_test_" + str.from_i64(sys.pid()))
+    defer { let _ = fs.remove_all(base) }
+    let src_dir = fs.path_join(base, "pkg")
+    let out = fs.path_join(base, "out")
+    assert(fs.mkdir_all(src_dir))
+    assert(fs.write_text(fs.path_join(src_dir, "store.grace"), "/// Loads.\npub fn load() -> i64 { 1 }\n"))
+    let grace_bin = sys.env("GRACE_TEST_BIN") ?? "./build/grace"
+
+    for extra in ["--help", "-h", "--fromat", "second_path"] {
+        var argv = StrVec.new()
+        argv.push(grace_bin)
+        argv.push("doc")
+        argv.push(src_dir)
+        argv.push("-o")
+        argv.push(out)
+        argv.push(extra)
+        let rc = sys.exec_capture(argv)
+        if extra == "--help" || extra == "-h" {
+            assert(rc == 0)
+            assert(sys.last_stdout().contains("usage: grace doc [path] [flags]"))
+            assert(sys.last_stdout().contains("--format <html|md|json>"))
+        } else {
+            assert(rc == 1)
+            assert(sys.last_stderr().contains("error: unexpected doc argument `" + extra + "`"))
+        }
+        assert(!fs.exists(out))
+    }
+}
+
 test "grace doc extracts //! and /// docs into HTML, Markdown, and JSON with effect badges" {
     let base = fs.path_join(sys.temp_dir(), "grace_doc_test_" + str.from_i64(sys.pid()))
     defer { let _ = fs.remove_all(base) }

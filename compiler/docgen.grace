@@ -970,6 +970,17 @@ fn doc_print_summary(fmt: str, out_dir: str, nmods: i64, total_items: i64, t0: i
     println(sum.finish())
 }
 
+/// Prints the `grace doc` option list shared by `grace --help` and `grace doc --help`.
+pub fn doc_print_options() {
+    println("    -o <dir>                 Output directory (default: docs)")
+    println("    --format <html|md|json>  Output format (default: html)")
+    println("    --title <title>          Package or site title")
+    println("    --prefix <mod.>          Module name prefix (e.g. `std.`)")
+    println("    --repo <url>             Source repository blob URL base")
+    println("    --private                Include private items")
+    println("    --serve [--port N]       Serve generated HTML docs locally")
+}
+
 pub fn cmd_doc(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     let t0 = time.now_ns()
     var target_path: str = ""
@@ -987,7 +998,16 @@ pub fn cmd_doc(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
     var i: i64 = 2
     while i < argc {
         let a = sys.arg(i)
-        if str.eq(a, "-o") || str.eq(a, "--out") || str.eq(a, "--output") {
+        if str.eq(a, "--help") || str.eq(a, "-h") {
+            println("usage: grace doc [path] [flags]")
+            println("")
+            println("Generate API docs from `//!` & `///` comments (HTML/MD/JSON).")
+            println("The path defaults to `src`, then `std`, then the current directory.")
+            println("")
+            doc_print_options()
+            println("    --help, -h               Print this help")
+            return 0
+        } else if str.eq(a, "-o") || str.eq(a, "--out") || str.eq(a, "--output") {
             if i + 1 < argc { i += 1; out_dir = sys.arg(i) }
         } else if str.eq(a, "--format") || str.eq(a, "-f") {
             if i + 1 < argc { i += 1; fmt = str.to_lower(sys.arg(i)) }
@@ -1009,6 +1029,9 @@ pub fn cmd_doc(argc: i64) -> i64 with fs.Read + fs.Write + net.Listen {
             if i + 1 < argc { i += 1; port = str.parse_i64_or(sys.arg(i), 4000) }
         } else if str.len(target_path) == 0 && !str.starts_with(a, "-") {
             target_path = a
+        } else {
+            io.eprintln(str.concat("error: unexpected doc argument `", str.concat(a, "` (run `grace doc --help`)")))
+            return 1
         }
         i += 1
     }

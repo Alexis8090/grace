@@ -114,6 +114,7 @@ Place island source files in `site/islands/*.grace` and run Grace's built-in sta
 ```bash
 grace web build site -o site/dist   # Compiles site.grace + all Wasm32 islands (~45ms)
 grace web dev site --port 8080      # Local dev server with instant rebuild
+grace web --help                    # List every option
 ```
 
 Grace's pure-Grace Wasm32 binary emitter compiles each island directly into a ~1.5–3.5 KiB `.wasm` module and ships `web.islands_runtime_js()` (`< 3 KiB`) for hydration — with zero JavaScript build tools. For full-app routing, SSR, and automatic static site generation with progressive WASM hydration (which now powers [grace.egoist.dev](https://grace.egoist.dev/) itself), see the [Native & Web UI (`std.ui`) Guide](./guide-native-ui.html).

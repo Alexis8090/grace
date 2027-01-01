@@ -998,9 +998,9 @@ Parallel Lex & Parse ──▶ @derive, @tag_literal & Concrete comptime (`deriv
 ```sh
 grace new [--lib | --workspace] <NAME>
 grace add <SPEC> [--as ALIAS] [--tag T | --branch B | --rev SHA]
-grace install
+grace install [--help]
 grace remove <ALIAS>
-grace pkg <add|install|remove|list|lock|verify|update|why>
+grace pkg <add|install|remove|list|lock|verify|update|why> [--help]
 grace check [FILE] [--target TARGET]
 grace test <FILE> [-k|--filter SUBSTR] [--seed N] [--replay TOKEN] [--release | --dev | -O1..-O3] [--checked-arith] [-l LIB]
 grace run [FILE] [--target web] [--port N] [--server] [--release|--dev] [--checked-arith] [-l LIB] [-- ARGS...]
@@ -1008,8 +1008,8 @@ grace build [FILE] [--dev|--release|-O0..-O3] [--target TARGET] [--emit exe|shar
                    [--emit-mir] [--test-runner] [--supercompile] [--checked-arith] [-l LIB] [--no-ssr] [--server] [-o PATH]
 grace bench [FILE_OR_DIR] [-k SUBSTR] [-n N | --iters N]
 grace profile <FILE>
-grace web <build|dev> [DIR] [-o OUT] [--port N] [--server]
-grace doc [PATH] [-o DIR] [--format html|md|json] [--title T] [--prefix P] [--repo URL] [--private] [--serve]
+grace web <build|dev> [DIR] [-o OUT] [--port N] [--server] [--help]
+grace doc [PATH] [-o DIR] [--format html|md|json] [--title T] [--prefix P] [--repo URL] [--private] [--serve [--port N]] [--help]
 grace fmt [--check] <FILE>
 grace lint [--fix] <FILE>
 grace audit [--strict-ffi] <FILE>

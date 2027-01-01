@@ -80,7 +80,12 @@ grace doc src -o docs_json --format json
 
 # Include private (non-pub) items
 grace doc src --private
+
+# List every option
+grace doc --help
 ```
+
+Unknown options and extra paths are errors, and nothing is written.
 
 Every generated HTML site includes:
 

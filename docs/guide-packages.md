@@ -130,6 +130,8 @@ Set `GRACE_CACHE_TRACE=1` to see hits on standard error. See [Builds and caching
 | `grace pkg update` | Refresh dependencies and update `grace.lock` |
 | `grace pkg why <alias>` | Explain why a dependency is present in the manifest / workspace |
 
+`grace install --help` and `grace pkg --help` print usage without changing anything. `grace install` rejects unknown arguments.
+
 ## Publishing Your Own Grace Package
 
 To publish a tagged release, follow these steps.

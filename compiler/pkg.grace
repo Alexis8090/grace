@@ -1176,17 +1176,59 @@ pub fn cmd_pkg_why(dep_alias: str) -> i64 with fs.Read {
     1
 }
 
+/// Parses `grace install` / `grace pkg install [dir]` arguments from `arg_start`.
+pub fn cmd_pkg_install_cli(argc: i64, arg_start: i64) -> i64 with fs.Read + fs.Write {
+    let takes_dir = arg_start > 2
+    var dir: str = ""
+    var i = arg_start
+    while i < argc {
+        let a = sys.arg(i)
+        if str.eq(a, "--help") || str.eq(a, "-h") {
+            println(if takes_dir { "usage: grace pkg install [dir]" } else { "usage: grace install" })
+            println("")
+            println("Install & lock all dependencies from `package.grace`.")
+            return 0
+        }
+        if !takes_dir || str.len(dir) > 0 || str.starts_with(a, "-") {
+            io.eprintln(str.concat("error: unexpected install argument `", str.concat(a, "`")))
+            return 1
+        }
+        dir = a
+        i += 1
+    }
+    cmd_pkg_install(if str.len(dir) > 0 { dir } else { sys.cwd() })
+}
+
+fn pkg_print_usage() {
+    println("usage: grace pkg <command> [args...]")
+    println("")
+    println("    add <spec> [flags]       Add a path, `github:owner/repo`, or git dependency")
+    println("    install [dir]            Install & lock all dependencies from `package.grace`")
+    println("    update                   Refresh dependencies and rewrite `grace.lock`")
+    println("    lock                     Regenerate `grace.lock` with content hashes")
+    println("    verify [dir]             Check dependency sources against `grace.lock`")
+    println("    why <alias>              Explain why a dependency is present")
+    println("    remove <alias>           Remove a dependency")
+    println("    list                     List declared dependencies")
+}
+
 pub fn cmd_pkg(argc: i64) -> i64 with fs.Read + fs.Write {
     if argc < 3 {
         io.eprintln("usage: grace pkg <add|install|update|lock|verify|why|remove|list> ...")
         return 1
     }
     let sub = sys.arg(2)
-    if str.eq(sub, "add") { return cmd_pkg_add(argc, 3) }
-    if str.eq(sub, "install") {
-        let dir = if argc >= 4 { sys.arg(3) } else { sys.cwd() }
-        return cmd_pkg_install(dir)
+    if str.eq(sub, "install") { return cmd_pkg_install_cli(argc, 3) }
+    // Check before dispatch: `update` deletes `grace.lock` and ignores its arguments.
+    var hi: i64 = 2
+    while hi < argc {
+        if str.eq(sys.arg(hi), "--help") || str.eq(sys.arg(hi), "-h") {
+            pkg_print_usage()
+            return 0
+        }
+        hi += 1
     }
+    if str.eq(sub, "add") { return cmd_pkg_add(argc, 3) }
     if str.eq(sub, "verify") {
         let dir = if argc >= 4 { sys.arg(3) } else { sys.cwd() }
         let pkg_root = pkg_find_root(dir)
