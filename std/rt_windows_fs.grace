@@ -25,6 +25,7 @@ extern "C" {
     fn GetFileAttributesExW(path: i64, level: i64, info: i64) -> i64
     fn GetFileInformationByHandle(h: i64, info: i64) -> i64
     fn GetFullPathNameW(path: i64, size: i64, buf: i64, part: i64) -> i64
+    fn GetFinalPathNameByHandleW(h: i64, buf: i64, size: i64, flags: i64) -> i64
     fn DeleteFileW(path: i64) -> i64
     fn RemoveDirectoryW(path: i64) -> i64
     fn CreateDirectoryW(path: i64, security: i64) -> i64
@@ -224,7 +225,59 @@ fn full_path(wide: i64) -> i64 {
     0
 }
 
+// Where the file or directory `path` really is, or "" if it cannot be opened. Junctions, symbolic links,
+// 8.3 names, `\\?\` prefixes and stream suffixes all lead to the same answer.
+fn final_path(path: str) -> str {
+    let p = wide_path(path)
+    if p == 0 { return dup_str("") }
+    let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    grace_free(p)
+    if h == -1 { return dup_str("") }
+    let buf = grace_alloc(65538)
+    let n = win_u32(GetFinalPathNameByHandleW(h, buf, 32768, 0))
+    close_handle(h)
+    if n == 0 || n >= 32768 { grace_free(buf); return dup_str("") }
+    let found = utf8(buf)
+    grace_free(buf)
+    if str.starts_with(found, "\\\\?\\UNC\\") { return str.concat("\\\\", str.slice(found, 8, str.len(found))) }
+    if str.starts_with(found, "\\\\?\\") { return str.slice(found, 4, str.len(found)) }
+    found
+}
+
+// As on other systems, links are resolved for as much of the path as exists.
 pub fn grace_fs_abs_path(path: str) -> str {
+    let full = lexical_abs(path)
+    let root = root_len(full)
+    var end = str.len(full)
+    while end > 0 {
+        let found = final_path(str.slice(full, 0, end))
+        if str.len(found) > 0 { return if end >= str.len(full) { found } else { grace_fs_path_join(found, str.slice(full, end + 1, str.len(full))) } }
+        if end <= root { break }
+        end -= 1
+        while end > root && !sep(str.byte_at(full, end)) { end -= 1 }
+    }
+    full
+}
+
+/// `[volume, file index, hard links]` of what `path` leads to
+pub fn grace_fs_identity(path: str, mut out: Vec[i64]) -> bool {
+    let p = wide_path(path)
+    if p == 0 || out.len() < 3 { return false }
+    let h = CreateFileW(p, 0, SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+    grace_free(p)
+    if h == -1 { return false }
+    let info = __mem.stack_alloc(56) // BY_HANDLE_FILE_INFORMATION
+    let ok = win_u32(GetFileInformationByHandle(h, info)) != 0
+    close_handle(h)
+    if !ok { return false }
+    out[0] = __mem.load_u32(info, 28) & 0xFFFFFFFF
+    out[1] = ((__mem.load_u32(info, 44) & 0xFFFFFFFF) << 32) | (__mem.load_u32(info, 48) & 0xFFFFFFFF)
+    out[2] = __mem.load_u32(info, 40) & 0xFFFFFFFF
+    true
+}
+
+// An absolute path without `.` and `..`, as written
+fn lexical_abs(path: str) -> str {
     if str.len(path) == 0 { return grace_sys_cwd() }
     let raw = win_utf8_to_utf16(__mem.ptr_of(path))
     if raw == 0 { return dup_str("") }
